@@ -5,6 +5,7 @@ use crate::config::{
     CHAIN_ID, COIN, DEFAULT_RPC_PORT, MAX_SUPPLY, MIN_RELAY_TX_FEE, SYMBOL, TOKEN_DECIMALS,
     TOKEN_NAME,
 };
+use crate::consensus::dividend::GlobalDividendDistributor;
 use crate::consensus::tokenomics::TokenomicsEngine;
 use crate::crypto::hash::constant_time_eq;
 use crate::dex::LiquidityPool;
@@ -98,6 +99,7 @@ pub struct RpcSharedState {
     pub finalized_height: u64,
     pub peer_count: usize,
     pub pending_p2p_relays: VecDeque<Transaction>,
+    pub dividend_engine: GlobalDividendDistributor,
     pub required_api_bearer_token: Option<String>,
     pub tx_height_index: HashMap<[u8; 32], u64>,
 }
@@ -144,6 +146,8 @@ impl RpcSharedState {
             finalized_height,
             peer_count,
             pending_p2p_relays: VecDeque::new(),
+            pending_p2p_relays: VecDeque::new(),
+            dividend_engine: GlobalDividendDistributor::new(),
             required_api_bearer_token: None,
             tx_height_index: initial_tx_index,
         }
@@ -912,6 +916,102 @@ Connection: close\r\n\r\n{}",
                 }
             }
 
+            "eqx_getDexLpPosition" => {
+                let Some(provider) = Self::extract_first_string_param(&req.params) else {
+                    return JsonRpcResponse::error(req_id, -32602, "Missing provider EQX address");
+                };
+                let provider_trim = provider.trim();
+                let user_shares = state
+                    .dex_pool
+                    .lp_balances
+                    .get(provider_trim)
+                    .copied()
+                    .unwrap_or(0);
+                let total_shares = state.dex_pool.total_lp_shares;
+                let share_percent_fp12 = if total_shares > 0 {
+                    (user_shares as u128 * 1_000_000_000_000) / total_shares
+                } else {
+                    0
+                };
+                JsonRpcResponse::success(
+                    req_id,
+                    json!({
+                        "provider": provider_trim,
+                        "lp_balance_atomic": user_shares.to_string(),
+                        "total_lp_shares_atomic": total_shares.to_string(),
+                        "share_percent_fp12": share_percent_fp12.to_string(),
+                        "reserve_a_atomic": state.dex_pool.reserve_a.to_string(),
+                        "reserve_b_atomic": state.dex_pool.reserve_b.to_string(),
+                        "token_a": state.dex_pool.token_a,
+                        "token_b": state.dex_pool.token_b
+                    }),
+                )
+            }
+
+            "eqx_removeDexLiquidity" => {
+                let Some(provider) = Self::extract_first_string_param(&req.params) else {
+                    return JsonRpcResponse::error(req_id, -32602, "Missing provider EQX address");
+                };
+                let shares_to_burn = req
+                    .params
+                    .as_array()
+                    .and_then(|a| a.get(1))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                match state
+                    .dex_pool
+                    .remove_liquidity(provider.trim(), shares_to_burn as u128)
+                {
+                    Ok((out_a, out_b)) => {
+                        let _ = state.dex_pool.save_to_file("dex_state.dat");
+                        JsonRpcResponse::success(
+                            req_id,
+                            json!({
+                                "status": "LIQUIDITY_REMOVED_ON_CHAIN",
+                                "provider": provider.trim(),
+                                "burned_lp_shares": shares_to_burn.to_string(),
+                                "withdrawn_eqx_atomic": out_a.to_string(),
+                                "withdrawn_usdt_atomic": out_b.to_string(),
+                                "new_reserve_eqx_atomic": state.dex_pool.reserve_a.to_string(),
+                                "new_reserve_usdt_atomic": state.dex_pool.reserve_b.to_string()
+                            }),
+                        )
+                    }
+                    Err(e) => JsonRpcResponse::error(req_id, -32018, e),
+                }
+            }
+
+            "eqx_getDividendInfo" => {
+                let Some(holder) = Self::extract_first_string_param(&req.params) else {
+                    return JsonRpcResponse::error(req_id, -32602, "Missing holder EQX address");
+                };
+                let holder_trim = holder.trim();
+                let pending = state.dividend_engine.calculate_pending_dividend(holder_trim);
+                let vaulted = state
+                    .dividend_engine
+                    .positions
+                    .get(holder_trim)
+                    .map(|p| p.vaulted_balance_atomic)
+                    .unwrap_or(0);
+                let claimed = state
+                    .dividend_engine
+                    .positions
+                    .get(holder_trim)
+                    .map(|p| p.total_claimed_atomic)
+                    .unwrap_or(0);
+                JsonRpcResponse::success(
+                    req_id,
+                    json!({
+                        "holder": holder_trim,
+                        "vaulted_balance_atomic": vaulted.to_string(),
+                        "pending_dividend_atomic": pending.to_string(),
+                        "claimed_dividend_atomic": claimed.to_string(),
+                        "global_reward_index_fp12": state.dividend_engine.global_reward_index_fp12.to_string(),
+                        "total_vaulted_supply_atomic": state.dividend_engine.total_vaulted_supply_atomic.to_string()
+                    }),
+                )
+            }
+
             "eqx_getDexQuote" => {
                 let token_in = Self::extract_first_string_param(&req.params)
                     .unwrap_or_else(|| SYMBOL.to_string());
@@ -1084,6 +1184,33 @@ mod tests {
             assert!(limiter.check_and_increment("203.0.113.5", 1_000));
         }
         assert!(!limiter.check_and_increment("203.0.113.5", 1_000));
+    }
+
+    #[test]
+    fn test_rpc_dex_lp_position_removal_and_dividend_info() {
+        let shared = Arc::new(Mutex::new(RpcSharedState::new(
+            UtxoSet::new(),
+            Mempool::new(),
+            None,
+            100,
+            90,
+            8,
+        )));
+
+        // Non-existent LP position returns zero shares
+        let lp_pos_req = r#"{"jsonrpc":"2.0","id":1,"method":"eqx_getDexLpPosition","params":["Eunknownaddress"]}"#;
+        let lp_pos_resp = RpcServer::process_json_rpc_payload(lp_pos_req, &shared);
+        assert_eq!(lp_pos_resp.result.as_ref().unwrap()["lp_balance_atomic"].as_str().unwrap(), "0");
+
+        // Remove liquidity from non-existent provider should error
+        let remove_req = r#"{"jsonrpc":"2.0","id":2,"method":"eqx_removeDexLiquidity","params":["Eunknownaddress", "100"]}"#;
+        let remove_resp = RpcServer::process_json_rpc_payload(remove_req, &shared);
+        assert!(remove_resp.error.is_some());
+
+        // Dividend info for non-existent holder should show zero pending
+        let div_req = r#"{"jsonrpc":"2.0","id":3,"method":"eqx_getDividendInfo","params":["Eunknownaddress"]}"#;
+        let div_resp = RpcServer::process_json_rpc_payload(div_req, &shared);
+        assert_eq!(div_resp.result.as_ref().unwrap()["pending_dividend_atomic"].as_str().unwrap(), "0");
     }
 }
 

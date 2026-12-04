@@ -1,22 +1,19 @@
 ﻿#![allow(dead_code)]
 // src/wallet/address.rs
 // Equinox (EQX) L1 — Audit-Grade Base58Check Address Generator, Strict 25-Byte Payload Validator,
-// Deterministic Genesis Vault Address Generator & Public-Key Ownership Verifier.
+// Network-Isolated Prefixes (`eqx` Mainnet / `teqx` Testnet), Deterministic Genesis Vault Address Generator
+// & Public-Key Ownership Verifier.
 
-use crate::config::ADDRESS_VERSION_BYTE;
+use crate::config::{
+    Network, NetworkConfig, ADDRESS_VERSION_BYTE, MAINNET_ADDRESS_PREFIX,
+    MAINNET_ADDRESS_VERSION_BYTE, TESTNET_ADDRESS_PREFIX, TESTNET_ADDRESS_VERSION_BYTE,
+};
 use crate::crypto::hash::{constant_time_eq, hash160, sha256d, sha256d_tagged, Hash160};
 use crate::crypto::keys::{KeyPair, PublicKeyBytes};
 
-/// পাবলিক কি থেকে Base58Check এনকোডেড Equinox ওয়ালেট অ্যাড্রেস তৈরি করে (সর্বদা 'E' দিয়ে শুরু হবে)
-pub fn pubkey_to_address(pubkey: &PublicKeyBytes) -> String {
-    let pub_hash: Hash160 = hash160(pubkey);
-    hash160_to_address(&pub_hash)
-}
-
-/// ২০-বাইট Hash160 পেলোড থেকে Base58Check অ্যাড্রেস তৈরি করে
-pub fn hash160_to_address(pub_hash: &Hash160) -> String {
+fn encode_base58check(version_byte: u8, pub_hash: &Hash160) -> String {
     let mut payload = [0u8; 21];
-    payload[0] = ADDRESS_VERSION_BYTE;
+    payload[0] = version_byte;
     payload[1..21].copy_from_slice(pub_hash);
 
     let checksum = sha256d(&payload);
@@ -27,6 +24,74 @@ pub fn hash160_to_address(pub_hash: &Hash160) -> String {
     bs58::encode(full_bytes).into_string()
 }
 
+fn decode_base58check(encoded: &str, expected_version: u8) -> Result<Hash160, String> {
+    if encoded.len() < 26 || encoded.len() > 35 {
+        return Err("Invalid Base58Check address length".to_string());
+    }
+    let decoded = bs58::decode(encoded)
+        .into_vec()
+        .map_err(|_| "Invalid Base58 encoding".to_string())?;
+    if decoded.len() != 25 || decoded[0] != expected_version {
+        return Err("Invalid address payload length or version byte".to_string());
+    }
+
+    let payload = &decoded[0..21];
+    let expected_checksum = &decoded[21..25];
+    let actual_checksum = sha256d(payload);
+    if !constant_time_eq(&actual_checksum[..4], expected_checksum) {
+        return Err("Address checksum mismatch".to_string());
+    }
+
+    let mut h160 = [0u8; 20];
+    h160.copy_from_slice(&decoded[1..21]);
+    Ok(h160)
+}
+
+/// Decodes any supported Equinox address (`eqx...`, `teqx...`, or legacy `E...`)
+/// into its `(Network, Hash160)` pair while strictly verifying the 4-byte checksum.
+pub fn decode_address_payload(address: &str) -> Result<(Network, Hash160), String> {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return Err("Empty address".to_string());
+    }
+
+    if let Some(body) = trimmed.strip_prefix(TESTNET_ADDRESS_PREFIX) {
+        let h160 = decode_base58check(body, TESTNET_ADDRESS_VERSION_BYTE)?;
+        return Ok((Network::Testnet, h160));
+    }
+
+    if let Some(body) = trimmed.strip_prefix(MAINNET_ADDRESS_PREFIX) {
+        let h160 = decode_base58check(body, MAINNET_ADDRESS_VERSION_BYTE)?;
+        return Ok((Network::Mainnet, h160));
+    }
+
+    let h160 = decode_base58check(trimmed, ADDRESS_VERSION_BYTE)?;
+    Ok((Network::Mainnet, h160))
+}
+
+/// পাবলিক কি থেকে Base58Check এনকোডেড Equinox ওয়ালেট অ্যাড্রেস তৈরি করে (সর্বদা 'E' দিয়ে শুরু হবে)
+pub fn pubkey_to_address(pubkey: &PublicKeyBytes) -> String {
+    let pub_hash: Hash160 = hash160(pubkey);
+    hash160_to_address(&pub_hash)
+}
+
+/// ২০-বাইট Hash160 পেলোড থেকে Base58Check অ্যাড্রেস তৈরি করে
+pub fn hash160_to_address(pub_hash: &Hash160) -> String {
+    encode_base58check(ADDRESS_VERSION_BYTE, pub_hash)
+}
+
+/// Derives a network-prefixed Equinox address (`eqx...` on Mainnet, `teqx...` on Testnet).
+pub fn pubkey_to_address_for_network(pubkey: &PublicKeyBytes, config: &NetworkConfig) -> String {
+    let pub_hash: Hash160 = hash160(pubkey);
+    hash160_to_address_for_network(&pub_hash, config)
+}
+
+/// Encodes a 20-byte Hash160 payload into a network-prefixed Equinox address.
+pub fn hash160_to_address_for_network(pub_hash: &Hash160, config: &NetworkConfig) -> String {
+    let body = encode_base58check(config.address_version_byte, pub_hash);
+    format!("{}{}", config.address_prefix, body)
+}
+
 /// কোনো হার্ডকোডেড স্ট্রিং ছাড়াই প্রটোকলের জেনেসিস ভল্টের জন্য ১০০% বৈধ ক্রিপ্টোগ্রাফিক অ্যাড্রেস তৈরি করে
 pub fn derive_deterministic_genesis_address(vault_role_tag: &str) -> String {
     let seed = sha256d_tagged(b"EQX_OFFICIAL_GENESIS_VAULT_KEY_V1", vault_role_tag.as_bytes());
@@ -34,26 +99,25 @@ pub fn derive_deterministic_genesis_address(vault_role_tag: &str) -> String {
     pubkey_to_address(&kp.public_key())
 }
 
-/// ওয়ালেট অ্যাড্রেস ফরম্যাট, ভার্সন বাইট (0x21) ও ৪-বাইট চেকসাম কঠোরভাবে যাচাই করে
+/// Derives a deterministic genesis vault address scoped to a specific `NetworkConfig`.
+pub fn derive_deterministic_genesis_address_for_network(
+    vault_role_tag: &str,
+    config: &NetworkConfig,
+) -> String {
+    let scoped_tag = format!("{}:{}", config.network.as_str(), vault_role_tag);
+    let seed = sha256d_tagged(b"EQX_OFFICIAL_GENESIS_VAULT_KEY_V1", scoped_tag.as_bytes());
+    let kp = KeyPair::from_secret_bytes(seed);
+    pubkey_to_address_for_network(&kp.public_key(), config)
+}
+
+/// ওয়ালেট অ্যাড্রেস ফরম্যাট, ভার্সন বাইট ও ৪-বাইট চেকসাম কঠোরভাবে যাচাই করে
 pub fn is_valid_address(address: &str) -> bool {
-    let trimmed = address.trim();
-    if trimmed.is_empty() || trimmed.len() < 26 || trimmed.len() > 35 {
-        return false;
-    }
+    decode_address_payload(address).is_ok()
+}
 
-    let Ok(decoded) = bs58::decode(trimmed).into_vec() else {
-        return false;
-    };
-
-    if decoded.len() != 25 || decoded[0] != ADDRESS_VERSION_BYTE {
-        return false;
-    }
-
-    let payload = &decoded[0..21];
-    let expected_checksum = &decoded[21..25];
-    let actual_checksum = sha256d(payload);
-
-    constant_time_eq(&actual_checksum[..4], expected_checksum)
+/// Validates an address and ensures it belongs to the specified network (`Mainnet` vs `Testnet`).
+pub fn is_valid_address_for_network(address: &str, network: Network) -> bool {
+    matches!(decode_address_payload(address), Ok((addr_net, _)) if addr_net == network)
 }
 
 /// কঠোর স্ট্রিং অ্যাড্রেস ভ্যালিডেশন
@@ -64,13 +128,42 @@ pub fn validate_address_strict(address: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Strict address validation scoped to a specific network.
+pub fn validate_address_strict_for_network(address: &str, network: Network) -> Result<(), String> {
+    if !is_valid_address_for_network(address, network) {
+        return Err(format!(
+            "Invalid Equinox {} address: {}",
+            network.as_str(),
+            address
+        ));
+    }
+    Ok(())
+}
+
 /// ক্রিপ্টোগ্রাফিক মালিকানা যাচাই: প্রদত্ত পাবলিক কি আসলেই এই ওয়ালেট অ্যাড্রেসের মালিক কি না তা পরীক্ষা করে
 pub fn verify_address_ownership(address: &str, pubkey: &PublicKeyBytes) -> Result<bool, String> {
-    if !is_valid_address(address) {
-        return Err(format!("অবৈধ অ্যাড্রেস: {}", address));
+    let (_net, decoded_h160) = decode_address_payload(address)
+        .map_err(|_| format!("অবৈধ অ্যাড্রেস: {}", address))?;
+    let expected_h160 = hash160(pubkey);
+    Ok(constant_time_eq(&decoded_h160, &expected_h160))
+}
+
+/// Verifies address ownership and enforces that the address belongs to `network`.
+pub fn verify_address_ownership_for_network(
+    address: &str,
+    pubkey: &PublicKeyBytes,
+    network: Network,
+) -> Result<bool, String> {
+    let (addr_net, decoded_h160) = decode_address_payload(address)
+        .map_err(|_| format!("অবৈধ অ্যাড্রেস: {}", address))?;
+    if addr_net != network {
+        return Err(format!(
+            "Address network mismatch: expected {}",
+            network.as_str()
+        ));
     }
-    let expected_addr = pubkey_to_address(pubkey);
-    Ok(constant_time_eq(expected_addr.as_bytes(), address.as_bytes()))
+    let expected_h160 = hash160(pubkey);
+    Ok(constant_time_eq(&decoded_h160, &expected_h160))
 }
 
 #[cfg(test)]
@@ -87,6 +180,43 @@ mod tests {
         assert!(validate_address_strict(&addr).is_ok());
         assert!(verify_address_ownership(&addr, &kp.public_key()).unwrap());
         assert!(!is_valid_address("EQXInvalidAddressStringWithBadChecksum"));
+    }
+
+    #[test]
+    fn test_network_prefixed_addresses_and_isolation() {
+        let kp = KeyPair::generate();
+        let mainnet_cfg = NetworkConfig::mainnet();
+        let testnet_cfg = NetworkConfig::testnet();
+
+        let main_addr = pubkey_to_address_for_network(&kp.public_key(), &mainnet_cfg);
+        let test_addr = pubkey_to_address_for_network(&kp.public_key(), &testnet_cfg);
+
+        assert!(main_addr.starts_with("eqx"));
+        assert!(test_addr.starts_with("teqx"));
+        assert_ne!(main_addr, test_addr);
+
+        assert!(is_valid_address(&main_addr));
+        assert!(is_valid_address(&test_addr));
+
+        assert!(is_valid_address_for_network(&main_addr, Network::Mainnet));
+        assert!(!is_valid_address_for_network(&main_addr, Network::Testnet));
+        assert!(is_valid_address_for_network(&test_addr, Network::Testnet));
+        assert!(!is_valid_address_for_network(&test_addr, Network::Mainnet));
+
+        assert!(verify_address_ownership(&main_addr, &kp.public_key()).unwrap());
+        assert!(verify_address_ownership(&test_addr, &kp.public_key()).unwrap());
+        assert!(verify_address_ownership_for_network(
+            &test_addr,
+            &kp.public_key(),
+            Network::Testnet
+        )
+        .unwrap());
+        assert!(verify_address_ownership_for_network(
+            &test_addr,
+            &kp.public_key(),
+            Network::Mainnet
+        )
+        .is_err());
     }
 
     #[test]

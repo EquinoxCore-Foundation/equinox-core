@@ -11,6 +11,7 @@ bip39 = { version = "2.0", features = ["std", "rand"] }
 k256 = { version = "0.13", features = ["ecdsa", "arithmetic", "expose-field"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 hmac = "0.12"
+pbkdf2 = "0.12"
 sha2 = "0.10"
 sha3 = "0.10"
 ripemd = "0.1"

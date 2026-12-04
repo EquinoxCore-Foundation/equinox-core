@@ -1,7 +1,10 @@
 ﻿// File: src/consensus/fork_choice.rs
 #![forbid(unsafe_code)]
 
-use crate::config::{BFT_FINALITY_CHECKPOINT_INTERVAL, CHAIN_ID, MAX_ALLOWED_REORG_DEPTH};
+use crate::config::{
+    NetworkConfig, BFT_FINALITY_CHECKPOINT_INTERVAL, CHAIN_ID, DAA_AVERAGING_WINDOW,
+    MAX_ALLOWED_REORG_DEPTH,
+};
 use crate::consensus::pow::ProofOfWorkEngine;
 use crate::crypto::hash::{constant_time_eq, sha256d_tagged, Hash256, ZERO_HASH};
 use crate::crypto::keys::{verify_signature, PublicKeyBytes, SignatureBytes};
@@ -37,6 +40,7 @@ pub struct ReorgPlan {
 
 #[derive(Clone, Debug)]
 pub struct ForkResolver {
+    pub chain_id: u64,
     /// Active canonical chain headers by height (100% compatible with src/main.rs)
     pub headers_by_height: BTreeMap<u64, BlockHeader>,
     /// All known candidate & competing fork blocks by block_hash
@@ -55,6 +59,14 @@ pub struct ForkResolver {
 
 impl ForkResolver {
     pub fn new(genesis_header: BlockHeader) -> Self {
+        Self::new_with_chain_id(genesis_header, CHAIN_ID)
+    }
+
+    pub fn new_for_network(genesis_header: BlockHeader, config: &NetworkConfig) -> Self {
+        Self::new_with_chain_id(genesis_header, config.chain_id)
+    }
+
+    pub fn new_with_chain_id(genesis_header: BlockHeader, chain_id: u64) -> Self {
         let gen_hash = genesis_header.hash();
         let initial_work = ProofOfWorkEngine::calculate_block_work(genesis_header.difficulty_target);
 
@@ -77,6 +89,7 @@ impl ForkResolver {
         main_chain_by_height.insert(0, gen_hash);
 
         Self {
+            chain_id,
             headers_by_height,
             blocks_by_hash,
             hashes_by_height,
@@ -92,7 +105,7 @@ impl ForkResolver {
     }
 
     /// main.rs থেকে সরাসরি `headers_by_height`-এ কোনো হেডার ইনসার্ট করা হলে তা ব্লক ট্রির সাথে সিঙ্ক করে
-    fn sync_direct_header_insertions(&mut self) {
+    fn sync_direct_header_insertions(&mut self) -> Result<(), String> {
         let mut running_work: u128 = 0;
         let cloned_headers: Vec<(u64, BlockHeader)> = self
             .headers_by_height
@@ -103,7 +116,9 @@ impl ForkResolver {
         for (h, hdr) in cloned_headers {
             let b_hash = hdr.hash();
             let w = ProofOfWorkEngine::calculate_block_work(hdr.difficulty_target);
-            running_work = running_work.saturating_add(w);
+            running_work = running_work
+                .checked_add(w)
+                .ok_or_else(|| "Cumulative work arithmetic overflow".to_string())?;
 
             self.blocks_by_hash.entry(b_hash).or_insert(BlockTreeNode {
                 header: hdr,
@@ -119,6 +134,7 @@ impl ForkResolver {
             self.best_tip_hash = b_hash;
             self.cumulative_work = running_work;
         }
+        Ok(())
     }
 
     pub fn register_validator(
@@ -179,11 +195,31 @@ impl ForkResolver {
         }
     }
 
+    fn ancestor_at_height(
+        &self,
+        mut cursor_hash: Hash256,
+        target_height: u64,
+    ) -> Result<BlockHeader, String> {
+        loop {
+            let node = self
+                .blocks_by_hash
+                .get(&cursor_hash)
+                .ok_or_else(|| "Difficulty anchor missing from block tree".to_string())?;
+            if node.header.height == target_height {
+                return Ok(node.header.clone());
+            }
+            if node.header.height < target_height {
+                return Err("Difficulty anchor is not an ancestor of candidate parent".to_string());
+            }
+            cursor_hash = node.header.prev_block_hash;
+        }
+    }
+
     pub fn add_candidate_header(
         &mut self,
         header: BlockHeader,
     ) -> Result<Option<ReorgPlan>, String> {
-        self.sync_direct_header_insertions();
+        self.sync_direct_header_insertions()?;
 
         let block_hash = header.hash();
         if self.blocks_by_hash.contains_key(&block_hash) {
@@ -207,7 +243,12 @@ impl ForkResolver {
             .ok_or_else(|| "Parent block hash not found in block tree".to_string())?
             .clone();
 
-        if header.height != parent_node.header.height.saturating_add(1) {
+        let expected_height = parent_node
+            .header
+            .height
+            .checked_add(1)
+            .ok_or_else(|| "Parent block height overflow".to_string())?;
+        if header.height != expected_height {
             return Err("Block height is not parent_height + 1".to_string());
         }
 
@@ -217,6 +258,23 @@ impl ForkResolver {
 
         if !self.descends_from_finalized(parent_node.block_hash) {
             return Err("Candidate fork does not descend from finalized checkpoint".to_string());
+        }
+
+        let difficulty_anchor_height = header
+            .height
+            .checked_sub(DAA_AVERAGING_WINDOW)
+            .unwrap_or(0);
+        let difficulty_anchor =
+            self.ancestor_at_height(parent_node.block_hash, difficulty_anchor_height)?;
+        let expected_difficulty = ProofOfWorkEngine::calculate_next_difficulty(
+            &parent_node.header,
+            Some(&difficulty_anchor),
+        );
+        if header.difficulty_target != expected_difficulty {
+            return Err(format!(
+                "Unexpected difficulty target: expected {}, got {}",
+                expected_difficulty, header.difficulty_target
+            ));
         }
 
         let block_work = ProofOfWorkEngine::calculate_block_work(header.difficulty_target);
@@ -240,7 +298,7 @@ impl ForkResolver {
         let current_best = self
             .blocks_by_hash
             .get(&self.best_tip_hash)
-            .expect("Best tip must exist")
+            .ok_or_else(|| "Best tip must exist in block tree".to_string())?
             .clone();
 
         let wins_fork_choice = new_cum_work > current_best.cumulative_work
@@ -252,6 +310,19 @@ impl ForkResolver {
         }
 
         let reorg_plan = self.compute_reorg_plan(current_best.block_hash, block_hash)?;
+        if !reorg_plan.disconnected_hashes.is_empty() {
+            self.blocks_by_hash.remove(&block_hash);
+            if let Some(hashes) = self.hashes_by_height.get_mut(&header.height) {
+                hashes.retain(|hash| hash != &block_hash);
+                if hashes.is_empty() {
+                    self.hashes_by_height.remove(&header.height);
+                }
+            }
+            return Err(
+                "Fork activation requires UTXO rollback and replay before changing the canonical tip"
+                    .to_string(),
+            );
+        }
         self.apply_reorg_plan(&reorg_plan, block_hash, new_cum_work);
         Ok(Some(reorg_plan))
     }
@@ -354,8 +425,16 @@ impl ForkResolver {
     }
 
     pub fn compute_bft_vote_digest(height: u64, block_hash: &Hash256) -> Hash256 {
+        Self::compute_bft_vote_digest_for_chain(CHAIN_ID, height, block_hash)
+    }
+
+    pub fn compute_bft_vote_digest_for_chain(
+        chain_id: u64,
+        height: u64,
+        block_hash: &Hash256,
+    ) -> Hash256 {
         let mut buf = Vec::with_capacity(48);
-        buf.extend_from_slice(&CHAIN_ID.to_le_bytes());
+        buf.extend_from_slice(&chain_id.to_le_bytes());
         buf.extend_from_slice(&height.to_be_bytes());
         buf.extend_from_slice(block_hash);
         sha256d_tagged(BFT_VOTE_SIGNING_DOMAIN, &buf)
@@ -368,7 +447,7 @@ impl ForkResolver {
         validator_pubkey: PublicKeyBytes,
         signature: &SignatureBytes,
     ) -> Result<bool, String> {
-        let digest = Self::compute_bft_vote_digest(height, &block_hash);
+        let digest = Self::compute_bft_vote_digest_for_chain(self.chain_id, height, &block_hash);
         if !verify_signature(&validator_pubkey, &digest, signature) {
             return Err("Invalid Ed25519 signature on BFT finality vote".to_string());
         }
@@ -381,7 +460,7 @@ impl ForkResolver {
         block_hash: Hash256,
         validator_pubkey: PublicKeyBytes,
     ) -> Result<bool, String> {
-        self.sync_direct_header_insertions();
+        self.sync_direct_header_insertions()?;
 
         if self.slashed_validators.contains(&validator_pubkey) {
             return Err("Slashed validator cannot vote".to_string());
@@ -419,22 +498,38 @@ impl ForkResolver {
 
         height_votes.insert(validator_pubkey, block_hash);
 
-        let total_stake: u128 = self.validator_stakes.values().map(|&s| s as u128).sum();
+        let total_stake = self
+            .validator_stakes
+            .values()
+            .try_fold(0u128, |total, stake| total.checked_add(*stake as u128))
+            .ok_or_else(|| "Total validator stake arithmetic overflow".to_string())?;
         let mut matching_stake: u128 = 0;
 
         for (pk, v_hash) in height_votes.iter() {
             if constant_time_eq(v_hash, &block_hash) && !self.slashed_validators.contains(pk) {
                 if let Some(&s) = self.validator_stakes.get(pk) {
-                    matching_stake = matching_stake.saturating_add(s as u128);
+                    matching_stake = matching_stake
+                        .checked_add(s as u128)
+                        .ok_or_else(|| "Matching validator stake arithmetic overflow".to_string())?;
                 }
             }
         }
 
-        if total_stake > 0 && matching_stake.saturating_mul(3) > total_stake.saturating_mul(2) {
+        let matching_threshold = matching_stake
+            .checked_mul(3)
+            .ok_or_else(|| "Matching stake quorum arithmetic overflow".to_string())?;
+        let total_threshold = total_stake
+            .checked_mul(2)
+            .ok_or_else(|| "Total stake quorum arithmetic overflow".to_string())?;
+        if total_stake > 0 && matching_threshold > total_threshold {
             if self.main_chain_by_height.get(&height) != Some(&block_hash) {
-                if let Ok(plan) = self.compute_reorg_plan(self.best_tip_hash, block_hash) {
-                    self.apply_reorg_plan(&plan, block_hash, voted_node.cumulative_work);
+                let plan = self.compute_reorg_plan(self.best_tip_hash, block_hash)?;
+                if !plan.disconnected_hashes.is_empty() {
+                    return Err(
+                        "Finalizing this fork requires UTXO rollback and replay first".to_string(),
+                    );
                 }
+                self.apply_reorg_plan(&plan, block_hash, voted_node.cumulative_work);
             }
             self.finalized_height = height;
             self.finalized_hash = block_hash;
@@ -506,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn test_competing_forks_heaviest_chain_and_reorg() {
+    fn test_competing_fork_rejected_without_state_rollback() {
         let addr = derive_deterministic_genesis_address("GENESIS");
         let mut genesis = Block::genesis(&addr, &addr, &addr, &addr);
         genesis.mine(Some(100_000));
@@ -514,22 +609,22 @@ mod tests {
 
         let mut resolver = ForkResolver::new(genesis.header);
 
-        let fork_a_h1 = make_mined_header(1, gen_hash, 2, 1_729_468_815, 100);
-        let fork_b_h1 = make_mined_header(1, gen_hash, 4, 1_729_468_816, 200);
+        let mut fork_a_h1 = make_mined_header(1, gen_hash, 4, 1_729_468_815, 100);
+        let mut fork_b_h1 = make_mined_header(1, gen_hash, 4, 1_729_468_816, 200);
+        if fork_b_h1.hash() > fork_a_h1.hash() {
+            std::mem::swap(&mut fork_a_h1, &mut fork_b_h1);
+        }
 
         assert!(resolver.add_candidate_header(fork_a_h1.clone()).unwrap().is_some());
         assert_eq!(resolver.current_state().tip_hash, fork_a_h1.hash());
 
-        let reorg = resolver
-            .add_candidate_header(fork_b_h1.clone())
-            .unwrap()
-            .expect("Heavier Fork B must trigger reorg");
-
-        assert_eq!(reorg.common_ancestor_height, 0);
-        assert_eq!(reorg.disconnected_hashes, vec![fork_a_h1.hash()]);
-        assert_eq!(reorg.connected_hashes, vec![fork_b_h1.hash()]);
-        assert_eq!(resolver.current_state().tip_hash, fork_b_h1.hash());
-        assert_eq!(resolver.headers_by_height.get(&1).unwrap().hash(), fork_b_h1.hash());
+        let err = resolver.add_candidate_header(fork_b_h1.clone()).unwrap_err();
+        assert!(err.contains("UTXO rollback and replay"));
+        assert_eq!(resolver.current_state().tip_hash, fork_a_h1.hash());
+        assert_eq!(
+            resolver.headers_by_height.get(&1).unwrap().hash(),
+            fork_a_h1.hash()
+        );
     }
 
     #[test]
@@ -546,7 +641,7 @@ mod tests {
         resolver.register_validator(val1.public_key(), 700).unwrap();
         resolver.register_validator(val2.public_key(), 300).unwrap();
 
-        let h1_a = make_mined_header(1, gen_hash, 2, 1_729_468_815, 10);
+        let h1_a = make_mined_header(1, gen_hash, 4, 1_729_468_815, 10);
         resolver.add_candidate_header(h1_a.clone()).unwrap();
 
         let digest_a = ForkResolver::compute_bft_vote_digest(1, &h1_a.hash());

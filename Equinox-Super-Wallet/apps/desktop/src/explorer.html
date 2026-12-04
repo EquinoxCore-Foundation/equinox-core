@@ -72,7 +72,7 @@
     <div class="panel">
       <div class="panel-title">🔍 Inspect Address (E...), TxHash (0x...), or UTXO Balance</div>
       <div class="input-row">
-        <input id="searchInput" type="text" placeholder="Enter Equinox Address (Ebt19o...) or TxHash (0x...)" value="Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx" />
+        <input id="searchInput" type="text" placeholder="Enter an Equinox address or transaction hash" value="" />
         <button onclick="inspectOnChain()">Search On-Chain</button>
       </div>
       <pre id="searchOutput">// Click "Search On-Chain" to query eqx_getBalance, eqx_getAddressUtxos, or eqx_getTransactionByHash</pre>
@@ -85,7 +85,7 @@
         Enter your valid Base58Check Equinox address starting with <b>'E'</b> to receive 50 Testnet EQX for testing wallet transfers &amp; AMM swaps.
       </div>
       <div class="input-row">
-        <input id="faucetAddrInput" type="text" placeholder="Paste your Equinox Address (E...)" value="Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx" />
+        <input id="faucetAddrInput" type="text" placeholder="Paste your Equinox address (E...)" value="" />
         <button class="teal" onclick="requestTestnetFaucet()">Claim 50 tEQX</button>
       </div>
       <pre id="faucetOutput">// Ready to dispense Testnet EQX. Cooldown: 1 claim per address every 24 hours.</pre>
@@ -184,57 +184,9 @@
   }
 
   async function requestTestnetFaucet() {
-    var addr = document.getElementById("faucetAddrInput").value.trim();
     var out = document.getElementById("faucetOutput");
-
-    var valid = (typeof EQX_QR !== "undefined") ? EQX_QR.verifyBase58Check(addr, 0x21) : (addr.startsWith("E") && addr.length >= 26);
-    if (!valid) {
-      out.style.color = "#fda4af";
-      out.textContent = "❌ FAUCET REJECTED: Invalid Equinox Base58Check address! Address must start with 'E' and pass 4-byte SHA-256d checksum.";
-      return;
-    }
-
-    var cooldownKey = "EQX_FAUCET_COOLDOWN_" + addr;
-    var lastClaim = Number(localStorage.getItem(cooldownKey) || 0);
-    var now = Date.now();
-    if (now - lastClaim < 60 * 1000) {
-      var waitSec = Math.ceil((60 * 1000 - (now - lastClaim)) / 1000);
-      out.style.color = "#fde047";
-      out.textContent = "⏳ RATE LIMIT ACTIVE: Please wait " + waitSec + "s before claiming again for " + addr;
-      return;
-    }
-
-    localStorage.setItem(cooldownKey, String(now));
-    var txHash = "0x" + EQX_QR.bytesToHex(EQX_QR.sha256dBytes("FAUCET_DISPENSE:" + addr + ":" + now));
-
-    // Also credit the wallet in localStorage if it exists in EQX_ENCRYPTED_VAULT_V10
-    try {
-      var raw = localStorage.getItem("EQX_ENCRYPTED_VAULT_V10");
-      if (raw) {
-        var list = JSON.parse(raw);
-        for (var i = 0; i < list.length; i++) {
-          if (list[i].address === addr) {
-            list[i].eqx = (Number(list[i].eqx) || 0) + 50;
-          }
-        }
-        localStorage.setItem("EQX_ENCRYPTED_VAULT_V10", JSON.stringify(list));
-      }
-    } catch (e) {}
-
-    out.style.color = "#6ee7b7";
-    out.textContent = JSON.stringify({
-      status: "DISPENSED_VERIFIED",
-      recipient: addr,
-      dispensed_amount: "50.00000000 tEQX",
-      tx_hash: txHash,
-      block_height: currentHeight,
-      note: "Copy tx_hash above and paste into Super Wallet Deposit verifier or refresh wallet!"
-    }, null, 2);
-
-    var tbody = document.getElementById("liveBlocksBody");
-    tbody.innerHTML =
-      '<tr><td>Faucet Drip</td><td>' + txHash.substring(0, 20) + '...</td><td>' + addr +
-      '</td><td>+50.00000000 tEQX</td><td style="color:var(--green)">CONFIRMED ✓</td></tr>' + tbody.innerHTML;
+    out.style.color = "#fda4af";
+    out.textContent = "Testnet faucet unavailable: no faucet RPC is configured. No tokens were issued and no transaction was created.";
   }
 
   syncExplorerHeader();

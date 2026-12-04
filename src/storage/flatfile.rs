@@ -4,7 +4,7 @@
 // Features: OOM Payload Size Guard, Power-Failure Self-Healing Tail Truncation,
 // Constant-Time SHA-256d Checksum, Post-Read Block Hash Verification & O(1) Seek Index.
 
-use crate::config::{MAX_BLOCK_SIZE_BYTES, NETWORK_MAGIC};
+use crate::config::{NetworkConfig, MAX_BLOCK_SIZE_BYTES, NETWORK_MAGIC};
 use crate::crypto::hash::{constant_time_eq, sha256d, Hash256};
 use crate::primitives::block::Block;
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,7 @@ pub struct BlockDiskLocation {
 /// ডেটাবেস-মুক্ত ফ্ল্যাট-ফাইল ব্লক স্টোরেজ ইঞ্জিন
 pub struct FlatFileStorage {
     data_dir: PathBuf,
+    magic_bytes: [u8; 4],
     current_file_index: u32,
     current_file_size: u64,
     max_file_size: u64,
@@ -73,6 +74,22 @@ pub struct FlatFileStorage {
 impl FlatFileStorage {
     /// স্টোরেজ ডিরেক্টরি খুলে দেয় এবং ডিস্কে থাকা `blk*.dat` ফাইলগুলো স্ক্যান করে ইনডেক্স তৈরি করে
     pub fn open<P: AsRef<Path>>(data_dir: P) -> Result<Self, StorageError> {
+        Self::open_with_magic(data_dir, NETWORK_MAGIC)
+    }
+
+    /// Opens block storage scoped to a `NetworkConfig`'s isolated `magic_bytes`.
+    pub fn open_with_network<P: AsRef<Path>>(
+        data_dir: P,
+        config: &NetworkConfig,
+    ) -> Result<Self, StorageError> {
+        Self::open_with_magic(data_dir, config.magic_bytes)
+    }
+
+    /// Opens block storage enforcing the specified 4-byte network magic header.
+    pub fn open_with_magic<P: AsRef<Path>>(
+        data_dir: P,
+        magic_bytes: [u8; 4],
+    ) -> Result<Self, StorageError> {
         let dir_path = data_dir.as_ref().to_path_buf();
         if !dir_path.exists() {
             fs::create_dir_all(&dir_path)?;
@@ -80,6 +97,7 @@ impl FlatFileStorage {
 
         let mut storage = Self {
             data_dir: dir_path,
+            magic_bytes,
             current_file_index: 0,
             current_file_size: 0,
             max_file_size: DEFAULT_MAX_BLK_FILE_SIZE,
@@ -116,6 +134,27 @@ impl FlatFileStorage {
         Ok(())
     }
 
+    fn truncate_corrupt_tail(
+        &self,
+        file: &mut File,
+        file_index: u32,
+        offset: u64,
+    ) -> Result<(), StorageError> {
+        if let Some(next_index) = file_index.checked_add(1) {
+            if self.blk_file_path(next_index).exists() {
+                return Err(StorageError::ChecksumMismatch);
+            }
+        }
+        file.set_len(offset)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    fn sync_parent_directory(path: &Path) -> Result<(), StorageError> {
+        crate::storage::durability::sync_parent_directory(path)?;
+        Ok(())
+    }
+
     /// নতুন ব্লক ডিস্কের ফ্ল্যাট-ফাইলে সেভ করে এবং ইনডেক্সে তার অবস্থান যুক্ত করে
     pub fn append_block(&mut self, block: &Block) -> Result<BlockDiskLocation, StorageError> {
         let block_hash = block.hash();
@@ -137,17 +176,25 @@ impl FlatFileStorage {
         let payload_size = payload.len() as u32;
         Self::validate_payload_size(payload_size)?;
 
-        let total_record_bytes = RECORD_HEADER_SIZE + (payload_size as u64);
+        let total_record_bytes = RECORD_HEADER_SIZE
+            .checked_add(payload_size as u64)
+            .ok_or_else(|| StorageError::SerializationError("Record size overflow".to_string()))?;
 
         // যদি বর্তমান ফাইলটি ১২৮ মেগাবাইট (বা নির্ধারিত সীমা) ছাড়িয়ে যায়, তবে নতুন ফাইলে (`blk00001.dat`) যাবে
-        if self.current_file_size > 0
-            && self.current_file_size.saturating_add(total_record_bytes) > self.max_file_size
-        {
-            self.current_file_index = self.current_file_index.saturating_add(1);
+        let projected_file_size = self
+            .current_file_size
+            .checked_add(total_record_bytes)
+            .ok_or_else(|| StorageError::SerializationError("Block file size overflow".to_string()))?;
+        if self.current_file_size > 0 && projected_file_size > self.max_file_size {
+            self.current_file_index = self
+                .current_file_index
+                .checked_add(1)
+                .ok_or_else(|| StorageError::SerializationError("Block file index overflow".to_string()))?;
             self.current_file_size = 0;
         }
 
         let target_path = self.blk_file_path(self.current_file_index);
+        let file_was_present = target_path.exists();
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -164,16 +211,25 @@ impl FlatFileStorage {
 
         // ১২-বাইট রেকর্ড হেডার + ব্লক পেলোড একসাথে বাফারে সাজানো
         let mut record_buffer = Vec::with_capacity(total_record_bytes as usize);
-        record_buffer.extend_from_slice(&NETWORK_MAGIC);
+        record_buffer.extend_from_slice(&self.magic_bytes);
         record_buffer.extend_from_slice(&payload_size.to_le_bytes());
         record_buffer.extend_from_slice(&checksum);
         record_buffer.extend_from_slice(&payload);
 
         // ডিস্কে রাইট ও ফুল হার্ডওয়্যার ফ্লাশ করা
-        file.write_all(&record_buffer)?;
-        file.sync_all()?;
+        if let Err(e) = file.write_all(&record_buffer).and_then(|_| file.sync_all()) {
+            let _ = file.set_len(byte_offset);
+            let _ = file.sync_all();
+            return Err(StorageError::IoError(e));
+        }
 
-        self.current_file_size = byte_offset + total_record_bytes;
+        if !file_was_present {
+            Self::sync_parent_directory(&target_path)?;
+        }
+
+        self.current_file_size = byte_offset
+            .checked_add(total_record_bytes)
+            .ok_or_else(|| StorageError::SerializationError("Block file size overflow".to_string()))?;
 
         let location = BlockDiskLocation {
             file_index: self.current_file_index,
@@ -204,7 +260,7 @@ impl FlatFileStorage {
         file.read_exact(&mut header_buf)?;
 
         // ১. কনস্ট্যান্ট-টাইমে নেটওয়ার্ক ম্যাজিক বাইটস যাচাই
-        if !constant_time_eq(&header_buf[0..4], &NETWORK_MAGIC) {
+        if !constant_time_eq(&header_buf[0..4], &self.magic_bytes) {
             return Err(StorageError::InvalidMagicBytes);
         }
 
@@ -283,34 +339,48 @@ impl FlatFileStorage {
 
             while offset < file_len {
                 // পাওয়ার ফেইলর গার্ড ১: ফাইলের শেষে ১২ বাইটের কম অসম্পূর্ণ হেডার থাকলে ট্রাঙ্কেট করে হিল করা
-                if offset + RECORD_HEADER_SIZE > file_len {
-                    file.set_len(offset)?;
-                    file.sync_all()?;
+                if offset
+                    .checked_add(RECORD_HEADER_SIZE)
+                    .map_or(true, |header_end| header_end > file_len)
+                {
+                    self.truncate_corrupt_tail(&mut file, file_idx, offset)?;
                     break;
                 }
 
                 file.seek(SeekFrom::Start(offset))?;
 
                 let mut header_buf = [0u8; RECORD_HEADER_SIZE as usize];
-                file.read_exact(&mut header_buf)?;
+                if file.read_exact(&mut header_buf).is_err() {
+                    self.truncate_corrupt_tail(&mut file, file_idx, offset)?;
+                    break;
+                }
 
-                if !constant_time_eq(&header_buf[0..4], &NETWORK_MAGIC) {
-                    return Err(StorageError::InvalidMagicBytes);
+                // পাওয়ার ফেইলর গার্ড ২: ট্রেইলিং ম্যাজিক বাইট করাপশন (যেমন হার্ড শাটডাউনে জিরো বা আংশিক বাইট) ট্রাঙ্কেট করে হিল করা
+                if !constant_time_eq(&header_buf[0..4], &self.magic_bytes) {
+                    self.truncate_corrupt_tail(&mut file, file_idx, offset)?;
+                    break;
                 }
 
                 let mut size_bytes = [0u8; 4];
                 size_bytes.copy_from_slice(&header_buf[4..8]);
                 let payload_size = u32::from_le_bytes(size_bytes);
 
-                // OOM গার্ড: পেলোড সাইজ সীমার বাইরে হলে এরর রিটার্ন করবে
-                Self::validate_payload_size(payload_size)?;
+                // পাওয়ার ফেইলর গার্ড ৩: ক্ষতিগ্রস্ত বা অসম্ভব পেলোড সাইজ ট্রাঙ্কেট করে হিল করা
+                if Self::validate_payload_size(payload_size).is_err() {
+                    self.truncate_corrupt_tail(&mut file, file_idx, offset)?;
+                    break;
+                }
 
-                let record_end = offset + RECORD_HEADER_SIZE + (payload_size as u64);
+                let record_end = offset
+                    .checked_add(RECORD_HEADER_SIZE)
+                    .and_then(|value| value.checked_add(payload_size as u64))
+                    .ok_or_else(|| {
+                        StorageError::SerializationError("Block record end overflow".to_string())
+                    })?;
 
-                // পাওয়ার ফেইলর গার্ড ২: ব্লক লেখার মাঝপথে পিসি বন্ধ হয়ে পেলোড অসম্পূর্ণ থাকলে ট্রাঙ্কেট করে হিল করা
+                // পাওয়ার ফেইলর গার্ড ৪: ব্লক লেখার মাঝপথে পিসি বন্ধ হয়ে পেলোড অসম্পূর্ণ থাকলে ট্রাঙ্কেট করে হিল করা
                 if record_end > file_len {
-                    file.set_len(offset)?;
-                    file.sync_all()?;
+                    self.truncate_corrupt_tail(&mut file, file_idx, offset)?;
                     break;
                 }
 
@@ -318,15 +388,26 @@ impl FlatFileStorage {
                 expected_checksum.copy_from_slice(&header_buf[8..12]);
 
                 let mut payload = vec![0u8; payload_size as usize];
-                file.read_exact(&mut payload)?;
-
-                let actual_checksum = sha256d(&payload);
-                if !constant_time_eq(&actual_checksum[..4], &expected_checksum) {
-                    return Err(StorageError::ChecksumMismatch);
+                if file.read_exact(&mut payload).is_err() {
+                    self.truncate_corrupt_tail(&mut file, file_idx, offset)?;
+                    break;
                 }
 
-                let block: Block = bincode::deserialize(&payload)
-                    .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+                // পাওয়ার ফেইলর গার্ড ৫: পেলোড চেকসাম মেলেনি (ফাইল সিস্টেম জার্নালিং জিরো-প্যাডিং বা করাপশন)
+                let actual_checksum = sha256d(&payload);
+                if !constant_time_eq(&actual_checksum[..4], &expected_checksum) {
+                    self.truncate_corrupt_tail(&mut file, file_idx, offset)?;
+                    break;
+                }
+
+                // পাওয়ার ফেইলর গার্ড ৬: ডিসিরিয়ালাইজেশন ব্যর্থতা
+                let block: Block = match bincode::deserialize(&payload) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        self.truncate_corrupt_tail(&mut file, file_idx, offset)?;
+                        break;
+                    }
+                };
 
                 let block_hash = block.hash();
                 let loc = BlockDiskLocation {
@@ -346,10 +427,23 @@ impl FlatFileStorage {
 
             self.current_file_index = file_idx;
             self.current_file_size = offset;
-            file_idx += 1;
+            file_idx = file_idx
+                .checked_add(1)
+                .ok_or_else(|| StorageError::SerializationError("Block file index overflow".to_string()))?;
         }
 
         Ok(total_indexed_blocks)
+    }
+
+    /// ক্যানোনিকাল চেইন রিঅর্গ বা ব্রাঞ্চ নির্ধারণের জন্য নির্দিষ্ট হাইটের ব্লক লোকেশন আপডেট করা
+    pub fn set_canonical_block_at_height(&mut self, height: u64, block_hash: &Hash256) -> bool {
+        if let Some(loc) = self.hash_index.get(block_hash) {
+            if loc.height == height {
+                self.height_index.insert(height, loc.clone());
+                return true;
+            }
+        }
+        false
     }
 
     /// ডিস্কে বর্তমানে মোট কতটি ব্লক সংরক্ষিত আছে
@@ -449,6 +543,93 @@ mod tests {
 
         assert!(storage.blk_file_path(0).exists());
         assert_eq!(storage.total_stored_blocks(), 15);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tail_corruption_self_healing_scenarios() {
+        let dir = create_temp_storage_dir("tail_corruption_heal");
+        let mut storage = FlatFileStorage::open(&dir).unwrap();
+
+        let mut genesis = Block::genesis(
+            "EEScV6oAqbKaSDgfpSNRVSk7fTLHHDvg1aP",
+            "EEScV6oAqbKaSDgfpSNRVSk7fTLHHDvg1aP",
+            "EEScV6oAqbKaSDgfpSNRVSk7fTLHHDvg1aP",
+            "EEScV6oAqbKaSDgfpSNRVSk7fTLHHDvg1aP",
+        );
+        genesis.mine(Some(50_000));
+        let gen_hash = genesis.hash();
+        storage.append_block(&genesis).unwrap();
+        assert_eq!(storage.total_stored_blocks(), 1);
+
+        let blk0_path = storage.blk_file_path(0);
+
+        // Scenario 1: Tail has 16 bytes of zeros (NTFS journaled zero allocation on sudden crash)
+        {
+            let mut f = OpenOptions::new().append(true).open(&blk0_path).unwrap();
+            f.write_all(&[0u8; 16]).unwrap();
+        }
+        let reopened = FlatFileStorage::open(&dir).expect("Must self-heal 16 bytes of zeros");
+        assert_eq!(reopened.total_stored_blocks(), 1);
+        assert_eq!(reopened.read_block_by_height(0).unwrap().hash(), gen_hash);
+
+        // Scenario 2: Tail has valid magic but absurd payload size (corrupted header)
+        {
+            let mut f = OpenOptions::new().append(true).open(&blk0_path).unwrap();
+            f.write_all(&NETWORK_MAGIC).unwrap();
+            f.write_all(&u32::MAX.to_le_bytes()).unwrap(); // absurd size
+            f.write_all(&[0xAA; 4]).unwrap();
+        }
+        let reopened2 = FlatFileStorage::open(&dir).expect("Must self-heal corrupted payload size");
+        assert_eq!(reopened2.total_stored_blocks(), 1);
+
+        // Scenario 3: Tail has valid magic + size but invalid checksum
+        {
+            let mut f = OpenOptions::new().append(true).open(&blk0_path).unwrap();
+            f.write_all(&NETWORK_MAGIC).unwrap();
+            f.write_all(&10u32.to_le_bytes()).unwrap();
+            f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF]).unwrap(); // bogus checksum
+            f.write_all(&[0x11u8; 10]).unwrap(); // bogus payload
+        }
+        let reopened3 = FlatFileStorage::open(&dir).expect("Must self-heal checksum mismatch");
+        assert_eq!(reopened3.total_stored_blocks(), 1);
+
+        // Scenario 4: Can continue appending new blocks after self-healing
+        let mut storage_healed = reopened3;
+        let cb1 = Transaction::new_coinbase(
+            1,
+            "EEScV6oAqbKaSDgfpSNRVSk7fTLHHDvg1aP".to_string(),
+            0,
+            1_729_468_900,
+        );
+        let mut block1 = Block::new(1, gen_hash, vec![cb1], 4, 1_729_468_900);
+        block1.mine(Some(50_000));
+        let b1_hash = block1.hash();
+        storage_healed.append_block(&block1).expect("Append must succeed on healed storage");
+        assert_eq!(storage_healed.total_stored_blocks(), 2);
+        assert_eq!(storage_healed.read_block_by_height(1).unwrap().hash(), b1_hash);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_flatfile_network_magic_isolation() {
+        let dir = create_temp_storage_dir("network_magic_isolation");
+        let mainnet_cfg = NetworkConfig::mainnet();
+        let testnet_cfg = NetworkConfig::testnet();
+
+        let testnet_genesis = testnet_cfg.build_genesis_block();
+        {
+            let mut testnet_storage =
+                FlatFileStorage::open_with_network(&dir, &testnet_cfg).unwrap();
+            testnet_storage.append_block(&testnet_genesis).unwrap();
+            assert_eq!(testnet_storage.total_stored_blocks(), 1);
+        }
+
+        // Opening the same directory with Mainnet magic bytes must NOT accept Testnet blocks
+        let mainnet_storage = FlatFileStorage::open_with_network(&dir, &mainnet_cfg).unwrap();
+        assert_eq!(mainnet_storage.total_stored_blocks(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

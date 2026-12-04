@@ -49,8 +49,10 @@ where
     S: serde::Serializer,
 {
     use serde::ser::SerializeSeq;
-    let mut seq = serializer.serialize_seq(Some(balances.len()))?;
-    for ((asset_id, owner), balance) in balances {
+    let mut entries: Vec<(&(String, String), &u128)> = balances.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut seq = serializer.serialize_seq(Some(entries.len()))?;
+    for ((asset_id, owner), balance) in entries {
         seq.serialize_element(&(asset_id, owner, balance))?;
     }
     seq.end()
@@ -168,29 +170,169 @@ impl NativeTokenRegistry {
             .unwrap_or(&0)
     }
 
-    /// Atomic disk persistence: writes to .tmp then renames (crash-safe).
-    pub fn save_to_disk<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create data dir: {}", e))?;
+    fn temp_path_for(base_path: &Path) -> std::path::PathBuf {
+        let mut p = base_path.as_os_str().to_os_string();
+        p.push(".tmp");
+        std::path::PathBuf::from(p)
+    }
+
+    fn backup_path_for(base_path: &Path) -> std::path::PathBuf {
+        let mut p = base_path.as_os_str().to_os_string();
+        p.push(".bak");
+        std::path::PathBuf::from(p)
+    }
+
+    /// Reverses a previous transfer (used during block disconnection / reorgs).
+    pub fn undo_transfer(
+        &mut self,
+        asset_id: &str,
+        from: &str,
+        to: &str,
+        amount: u128,
+    ) -> Result<(), TokenError> {
+        if amount == 0 {
+            return Err(TokenError::InvalidAmount);
         }
-        let tmp_path = path.with_extension("json.tmp");
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("Serialize error: {}", e))?;
-        std::fs::write(&tmp_path, json.as_bytes())
-            .map_err(|e| format!("Write tmp error: {}", e))?;
-        std::fs::rename(&tmp_path, path)
-            .map_err(|e| format!("Rename error: {}", e))?;
+        if !self.assets.contains_key(asset_id) {
+            return Err(TokenError::TokenNotFound);
+        }
+
+        let from_key = (asset_id.to_string(), from.to_string());
+        let to_key = (asset_id.to_string(), to.to_string());
+
+        let receiver_bal = *self.balances.get(&to_key).unwrap_or(&0);
+        let new_receiver_bal = receiver_bal
+            .checked_sub(amount)
+            .ok_or(TokenError::InsufficientBalance)?;
+
+        let sender_bal = *self.balances.get(&from_key).unwrap_or(&0);
+        let new_sender_bal = sender_bal
+            .checked_add(amount)
+            .ok_or(TokenError::ArithmeticOverflow)?;
+
+        self.balances.insert(to_key, new_receiver_bal);
+        self.balances.insert(from_key, new_sender_bal);
         Ok(())
     }
 
-    /// Load registry state from disk.
+    /// Reverses a previous token deployment (used during block disconnection / reorgs).
+    pub fn undo_deploy(
+        &mut self,
+        asset_id: &str,
+        ticker: &str,
+        creator: &str,
+    ) -> Result<(), TokenError> {
+        let clean_ticker = ticker.trim().to_uppercase();
+        self.assets.remove(asset_id).ok_or(TokenError::TokenNotFound)?;
+        self.ticker_index.remove(&clean_ticker);
+        self.balances.remove(&(asset_id.to_string(), creator.to_string()));
+        Ok(())
+    }
+
+    /// Creates an in-memory snapshot for checkpointing/rollback.
+    pub fn create_checkpoint(&self) -> Self {
+        self.clone()
+    }
+
+    /// Restores state from a snapshot checkpoint.
+    pub fn restore_checkpoint(&mut self, checkpoint: Self) {
+        *self = checkpoint;
+    }
+
+    /// Atomic disk persistence: writes to .tmp, calls fsync (sync_all), backs up to .bak, and renames.
+    pub fn save_to_disk<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
+        let target_path = path.as_ref();
+        if let Some(parent) = target_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create data dir: {}", e))?;
+            }
+        }
+
+        let tmp_path = Self::temp_path_for(target_path);
+        let bak_path = Self::backup_path_for(target_path);
+
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Serialize error: {}", e))?;
+        let json_bytes = json.as_bytes();
+
+        // 1. Write to temporary file with explicit fsync (sync_all)
+        {
+            use std::io::Write;
+            let mut tmp_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("Failed to open tmp token registry file: {}", e))?;
+
+            tmp_file
+                .write_all(json_bytes)
+                .map_err(|e| format!("Write tmp error: {}", e))?;
+
+            tmp_file
+                .sync_all()
+                .map_err(|e| format!("fsync tmp error: {}", e))?;
+        }
+
+        // 2. Read-back verification
+        let written = std::fs::read(&tmp_path)
+            .map_err(|e| format!("Read-back verify error: {}", e))?;
+        if written != json_bytes {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("Token registry disk write verification mismatch".to_string());
+        }
+
+        // 3. Backup existing valid file to .bak before atomic rename
+        if target_path.exists() {
+            let _ = std::fs::copy(target_path, &bak_path);
+        }
+
+        // 4. Atomic rename .tmp -> target
+        std::fs::rename(&tmp_path, target_path)
+            .map_err(|e| format!("Rename error: {}", e))?;
+
+        Ok(())
+    }
+
+    /// Load registry state from disk with automatic .bak crash recovery.
     pub fn load_from_disk<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        let data = std::fs::read_to_string(path.as_ref())
-            .map_err(|e| format!("Read error: {}", e))?;
-        serde_json::from_str(&data)
-            .map_err(|e| format!("Deserialize error: {}", e))
+        let target_path = path.as_ref();
+        let bak_path = Self::backup_path_for(target_path);
+
+        let mut primary_err = None;
+
+        // Try primary path first
+        if target_path.exists() {
+            match std::fs::read_to_string(target_path) {
+                Ok(data) => {
+                    if !data.trim().is_empty() {
+                        match serde_json::from_str::<Self>(&data) {
+                            Ok(reg) => return Ok(reg),
+                            Err(e) => primary_err = Some(format!("Primary JSON deserialize error: {}", e)),
+                        }
+                    } else {
+                        primary_err = Some("Primary token registry file is empty (0 bytes)".to_string());
+                    }
+                }
+                Err(e) => primary_err = Some(format!("Primary read error: {}", e)),
+            }
+        }
+
+        // If primary failed or was truncated/corrupted, attempt automatic recovery from .bak
+        if bak_path.exists() {
+            if let Ok(bak_data) = std::fs::read_to_string(&bak_path) {
+                if !bak_data.trim().is_empty() {
+                    if let Ok(reg) = serde_json::from_str::<Self>(&bak_data) {
+                        // Successfully recovered from backup; restore primary file
+                        let _ = std::fs::copy(&bak_path, target_path);
+                        return Ok(reg);
+                    }
+                }
+            }
+        }
+
+        Err(primary_err.unwrap_or_else(|| "Token registry file not found".to_string()))
     }
 }
 
@@ -285,5 +427,111 @@ mod tests {
         assert_eq!(loaded.ticker_index.get("PRC"), Some(&meta.asset_id));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_deterministic_balance_serialization() {
+        let mut reg1 = NativeTokenRegistry::new();
+        reg1.balances.insert(("asset_1".into(), "owner_z".into()), 100);
+        reg1.balances.insert(("asset_1".into(), "owner_a".into()), 200);
+        reg1.balances.insert(("asset_2".into(), "owner_m".into()), 300);
+
+        let mut reg2 = NativeTokenRegistry::new();
+        // Insert in reverse order
+        reg2.balances.insert(("asset_2".into(), "owner_m".into()), 300);
+        reg2.balances.insert(("asset_1".into(), "owner_a".into()), 200);
+        reg2.balances.insert(("asset_1".into(), "owner_z".into()), 100);
+
+        let json1 = serde_json::to_string(&reg1).unwrap();
+        let json2 = serde_json::to_string(&reg2).unwrap();
+        assert_eq!(json1, json2, "Serialization order must be 100% deterministic regardless of HashMap order");
+    }
+
+    #[test]
+    fn test_token_registry_crash_recovery_from_backup() {
+        let dir = std::env::temp_dir().join("eqx_token_crash_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token_registry.json");
+
+        let mut reg = NativeTokenRegistry::new();
+        let meta = reg
+            .deploy_token(
+                "eqx1alice".to_string(),
+                "Recovery Token".to_string(),
+                "RCV".to_string(),
+                6,
+                500_000,
+                10,
+            )
+            .expect("deploy");
+
+        // Save first valid version
+        reg.save_to_disk(&path).expect("save 1");
+
+        // Transfer some tokens and save again (creates .bak of version 1)
+        reg.transfer(&meta.asset_id, "eqx1alice", "eqx1bob", 50_000)
+            .expect("transfer");
+        reg.save_to_disk(&path).expect("save 2");
+
+        let bak_path = NativeTokenRegistry::backup_path_for(&path);
+        assert!(bak_path.exists(), ".bak must exist after second save");
+
+        // Simulate power-loss crash: primary file corrupted to 0 bytes
+        std::fs::write(&path, b"").unwrap();
+
+        // Loading from disk must automatically recover from .bak
+        let recovered = NativeTokenRegistry::load_from_disk(&path)
+            .expect("Must recover from .bak on empty primary file");
+        assert!(recovered.assets.contains_key(&meta.asset_id));
+        assert_eq!(recovered.balance_of(&meta.asset_id, "eqx1alice"), 500_000);
+
+        // Primary file should now be restored
+        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_token_reorg_rollback_and_checkpoint() {
+        let mut reg = NativeTokenRegistry::new();
+        let meta = reg
+            .deploy_token(
+                "eqx1creator".to_string(),
+                "Reorg Token".to_string(),
+                "RRG".to_string(),
+                6,
+                1_000_000,
+                1,
+            )
+            .expect("deploy");
+
+        let checkpoint = reg.create_checkpoint();
+
+        // Block N: transfer from creator to charlie
+        reg.transfer(&meta.asset_id, "eqx1creator", "eqx1charlie", 300_000)
+            .expect("transfer");
+        assert_eq!(reg.balance_of(&meta.asset_id, "eqx1creator"), 700_000);
+        assert_eq!(reg.balance_of(&meta.asset_id, "eqx1charlie"), 300_000);
+
+        // Reorg: rollback the transfer
+        reg.undo_transfer(&meta.asset_id, "eqx1creator", "eqx1charlie", 300_000)
+            .expect("undo transfer");
+        assert_eq!(reg.balance_of(&meta.asset_id, "eqx1creator"), 1_000_000);
+        assert_eq!(reg.balance_of(&meta.asset_id, "eqx1charlie"), 0);
+
+        // Test checkpoint restoration
+        reg.transfer(&meta.asset_id, "eqx1creator", "eqx1charlie", 500_000)
+            .expect("transfer 2");
+        reg.restore_checkpoint(checkpoint);
+        assert_eq!(reg.balance_of(&meta.asset_id, "eqx1creator"), 1_000_000);
+        assert_eq!(reg.balance_of(&meta.asset_id, "eqx1charlie"), 0);
+
+        // Test undo deploy
+        reg.undo_deploy(&meta.asset_id, "RRG", "eqx1creator")
+            .expect("undo deploy");
+        assert!(!reg.assets.contains_key(&meta.asset_id));
+        assert!(!reg.ticker_index.contains_key("RRG"));
+        assert_eq!(reg.balance_of(&meta.asset_id, "eqx1creator"), 0);
     }
 }

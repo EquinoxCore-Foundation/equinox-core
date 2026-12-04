@@ -14,7 +14,6 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
   String _selectedChain = 'EQX';
   MultiChainAddresses? _addrs;
   bool _checking = false;
-  String _lastBalance = '0.000000';
 
   final TextEditingController _amountCtrl = TextEditingController();
   final TextEditingController _memoCtrl = TextEditingController();
@@ -33,11 +32,7 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
   }
 
   Future<void> _initAddresses() async {
-    String? seed = await EqxMultiChainVault.loadSeedSecurely();
-    if (seed == null || !EqxMultiChainVault.isValidMnemonic(seed)) {
-      seed = EqxMultiChainVault.generateNewMnemonic();
-      await EqxMultiChainVault.saveSeedSecurely(seed);
-    }
+    final seed = await EqxMultiChainVault.requireUnlockedSeed();
     final addrs = await EqxMultiChainVault.deriveAddresses(seed);
     if (mounted) setState(() => _addrs = addrs);
   }
@@ -55,10 +50,14 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
     final amt = _amountCtrl.text.trim();
     final memo = Uri.encodeComponent(_memoCtrl.text.trim());
     if (_selectedChain == 'EQX') {
-      return amt.isEmpty ? 'equinox:$addr' : 'equinox:$addr?amount=$amt${memo.isNotEmpty ? '&memo=$memo' : ''}';
+      return amt.isEmpty
+          ? 'equinox:$addr'
+          : 'equinox:$addr?amount=$amt${memo.isNotEmpty ? '&memo=$memo' : ''}';
     }
     if (_selectedChain == 'SOL') {
-      return amt.isEmpty ? 'solana:$addr' : 'solana:$addr?amount=$amt${memo.isNotEmpty ? '&memo=$memo' : ''}';
+      return amt.isEmpty
+          ? 'solana:$addr'
+          : 'solana:$addr?amount=$amt${memo.isNotEmpty ? '&memo=$memo' : ''}';
     }
     return 'ethereum:$addr';
   }
@@ -68,32 +67,33 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
     setState(() => _checking = true);
     try {
       final list = await EqxMultiChainVault.fetchAllBalances(_addrs!);
-      final match = list.where((b) => b.symbol == _selectedChain || (_selectedChain == 'USDC' && b.symbol == 'ETH')).firstOrNull;
-      final newBal = match?.balance ?? '0.000000';
-      final increased = (double.tryParse(newBal) ?? 0) > (double.tryParse(_lastBalance) ?? 0);
+      final match = list.where((b) => b.symbol == _selectedChain).firstOrNull;
+      final balance = match?.balance;
       if (mounted) {
-        setState(() {
-          _lastBalance = newBal;
-          _checking = false;
-        });
-        if (increased) {
-          SystemSound.play(SystemSoundType.alert);
-          HapticFeedback.heavyImpact();
-        }
+        setState(() => _checking = false);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             behavior: SnackBarBehavior.floating,
             content: Text(
-              increased
-                  ? 'Payment confirmed on-chain: $newBal $_selectedChain'
-                  : 'Live balance: $newBal $_selectedChain',
+              balance == null
+                  ? 'No $_selectedChain balance data available. This does not verify an invoice payment.'
+                  : 'Balance observed: $balance $_selectedChain. This does not verify an invoice payment.',
             ),
-            backgroundColor: increased ? const Color(0xFF00D68F) : const Color(0xFF1F2430),
+            backgroundColor: const Color(0xFF1F2430),
           ),
         );
       }
     } catch (_) {
-      if (mounted) setState(() => _checking = false);
+      if (mounted) {
+        setState(() => _checking = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            behavior: SnackBarBehavior.floating,
+            content: Text(
+                'Unable to load balance. No invoice payment was verified.'),
+          ),
+        );
+      }
     }
   }
 
@@ -118,7 +118,8 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
                       label: Text(
                         sym,
                         style: TextStyle(
-                          color: active ? const Color(0xFF08090C) : Colors.white70,
+                          color:
+                              active ? const Color(0xFF08090C) : Colors.white70,
                           fontWeight: FontWeight.w700,
                           fontSize: 12,
                         ),
@@ -127,8 +128,10 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
                       showCheckmark: false,
                       selectedColor: Colors.white,
                       backgroundColor: const Color(0xFF13151C),
-                      side: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                      side: BorderSide(
+                          color: Colors.white.withValues(alpha: 0.08)),
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(20)),
                       onSelected: (_) => setState(() => _selectedChain = sym),
                     ),
                   );
@@ -142,7 +145,8 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
                 decoration: BoxDecoration(
                   color: const Color(0xFF13151C),
                   borderRadius: BorderRadius.circular(28),
-                  border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
+                  border:
+                      Border.all(color: Colors.white.withValues(alpha: 0.06)),
                 ),
                 child: Column(
                   children: [
@@ -160,21 +164,32 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
                             version: QrVersions.auto,
                             size: 210,
                             errorCorrectionLevel: QrErrorCorrectLevel.H,
-                            eyeStyle: const QrEyeStyle(eyeShape: QrEyeShape.circle, color: Color(0xFF08090C)),
-                            dataModuleStyle: const QrDataModuleStyle(dataModuleShape: QrDataModuleShape.circle, color: Color(0xFF08090C)),
+                            eyeStyle: const QrEyeStyle(
+                                eyeShape: QrEyeShape.circle,
+                                color: Color(0xFF08090C)),
+                            dataModuleStyle: const QrDataModuleStyle(
+                                dataModuleShape: QrDataModuleShape.circle,
+                                color: Color(0xFF08090C)),
                           ),
                           Container(
                             width: 44,
                             height: 44,
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
-                              gradient: const LinearGradient(colors: [Color(0xFFF5B731), Color(0xFF00D68F)]),
-                              border: Border.all(color: Colors.white, width: 3.5),
+                              gradient: const LinearGradient(colors: [
+                                Color(0xFFF5B731),
+                                Color(0xFF00D68F)
+                              ]),
+                              border:
+                                  Border.all(color: Colors.white, width: 3.5),
                             ),
                             alignment: Alignment.center,
                             child: Text(
                               _selectedChain,
-                              style: const TextStyle(color: Color(0xFF08090C), fontWeight: FontWeight.w900, fontSize: 10),
+                              style: const TextStyle(
+                                  color: Color(0xFF08090C),
+                                  fontWeight: FontWeight.w900,
+                                  fontSize: 10),
                             ),
                           ),
                         ],
@@ -183,26 +198,35 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
                     const SizedBox(height: 18),
                     Text(
                       'Receive $_selectedChain',
-                      style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700),
+                      style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700),
                     ),
                     const SizedBox(height: 8),
                     InkWell(
                       onTap: _activeAddress.isEmpty
                           ? null
                           : () {
-                              Clipboard.setData(ClipboardData(text: _activeAddress));
+                              Clipboard.setData(
+                                  ClipboardData(text: _activeAddress));
                               HapticFeedback.lightImpact();
                               ScaffoldMessenger.of(context).showSnackBar(
                                 SnackBar(
                                   behavior: SnackBarBehavior.floating,
-                                  content: Text('$_selectedChain address copied', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+                                  content: Text(
+                                      '$_selectedChain address copied',
+                                      style: const TextStyle(
+                                          color: Colors.white,
+                                          fontWeight: FontWeight.w600)),
                                   backgroundColor: const Color(0xFF1F2430),
                                 ),
                               );
                             },
                       borderRadius: BorderRadius.circular(14),
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 14, vertical: 10),
                         decoration: BoxDecoration(
                           color: const Color(0xFF08090C),
                           borderRadius: BorderRadius.circular(14),
@@ -211,13 +235,19 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
                           children: [
                             Expanded(
                               child: Text(
-                                _activeAddress.isEmpty ? 'Generating...' : _activeAddress,
+                                _activeAddress.isEmpty
+                                    ? 'Generating...'
+                                    : _activeAddress,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(color: Color(0xFF9CA3AF), fontSize: 12, fontFamily: 'monospace'),
+                                style: const TextStyle(
+                                    color: Color(0xFF9CA3AF),
+                                    fontSize: 12,
+                                    fontFamily: 'monospace'),
                               ),
                             ),
                             const SizedBox(width: 8),
-                            const Icon(Icons.copy_rounded, size: 15, color: Colors.white70),
+                            const Icon(Icons.copy_rounded,
+                                size: 15, color: Colors.white70),
                           ],
                         ),
                       ),
@@ -228,16 +258,22 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
                         Expanded(
                           child: TextField(
                             controller: _amountCtrl,
-                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            keyboardType: const TextInputType.numberWithOptions(
+                                decimal: true),
                             onChanged: (_) => setState(() {}),
-                            style: const TextStyle(color: Colors.white, fontSize: 13),
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 13),
                             decoration: InputDecoration(
                               hintText: 'Amount (optional)',
-                              hintStyle: const TextStyle(color: Color(0xFF6B7280), fontSize: 12),
+                              hintStyle: const TextStyle(
+                                  color: Color(0xFF6B7280), fontSize: 12),
                               filled: true,
                               fillColor: const Color(0xFF08090C),
-                              contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                              contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 12),
+                              border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                  borderSide: BorderSide.none),
                             ),
                           ),
                         ),
@@ -246,14 +282,19 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
                           child: TextField(
                             controller: _memoCtrl,
                             onChanged: (_) => setState(() {}),
-                            style: const TextStyle(color: Colors.white, fontSize: 13),
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 13),
                             decoration: InputDecoration(
                               hintText: 'Note (optional)',
-                              hintStyle: const TextStyle(color: Color(0xFF6B7280), fontSize: 12),
+                              hintStyle: const TextStyle(
+                                  color: Color(0xFF6B7280), fontSize: 12),
                               filled: true,
                               fillColor: const Color(0xFF08090C),
-                              contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                              contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 12),
+                              border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                  borderSide: BorderSide.none),
                             ),
                           ),
                         ),
@@ -263,17 +304,30 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
                 ),
               ),
               const SizedBox(height: 16),
+              const Text(
+                'Balance checks are informational only and do not match a payment to this invoice.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Color(0xFFFBBF24), fontSize: 12),
+              ),
+              const SizedBox(height: 10),
               ElevatedButton(
                 onPressed: _checking ? null : _checkOnChainPayment,
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.white,
                   foregroundColor: const Color(0xFF08090C),
                   padding: const EdgeInsets.symmetric(vertical: 15),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16)),
                 ),
                 child: _checking
-                    ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF08090C)))
-                    : const Text('Check Payment Status', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                            strokeWidth: 2, color: Color(0xFF08090C)))
+                    : const Text('View Balance Only',
+                        style: TextStyle(
+                            fontWeight: FontWeight.w700, fontSize: 14)),
               ),
             ],
           ),

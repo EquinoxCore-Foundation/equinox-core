@@ -9,16 +9,12 @@ class _LaunchToken {
   final String name;
   final String ticker;
   final String supply;
-  final double progress;
-  final String status;
 
   const _LaunchToken({
     required this.assetId,
     required this.name,
     required this.ticker,
     required this.supply,
-    required this.progress,
-    required this.status,
   });
 }
 
@@ -40,12 +36,10 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
 
   final TextEditingController _nameCtrl = TextEditingController();
   final TextEditingController _tickerCtrl = TextEditingController();
-  final TextEditingController _supplyCtrl = TextEditingController(text: '1000000');
+  final TextEditingController _supplyCtrl =
+      TextEditingController(text: '1000000');
 
-  List<_LaunchToken> _tokens = [
-    const _LaunchToken(assetId: 'eqx_asset_demo1', name: 'Equinox AI', ticker: 'EQAI', supply: '10,000,000', progress: 0.78, status: 'Bonding Curve'),
-    const _LaunchToken(assetId: 'eqx_asset_demo2', name: 'Solar Gold', ticker: 'SGLD', supply: '1,000,000', progress: 1.00, status: 'Migrated to DEX'),
-  ];
+  List<_LaunchToken> _tokens = [];
 
   @override
   void initState() {
@@ -76,43 +70,64 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
           )
           .timeout(const Duration(seconds: 8));
 
-      if (res.statusCode == 200) {
-        final body = jsonDecode(res.body) as Map<String, dynamic>;
-        List<dynamic> list = [];
-        final result = body['result'];
-        if (result is List) {
-          list = result;
-        } else if (result is Map<String, dynamic>) {
-          if (result['tokens'] is List) {
-            list = result['tokens'] as List<dynamic>;
-          }
-        }
-
-        final parsed = list.map((item) {
-          final m = item as Map<String, dynamic>;
-          return _LaunchToken(
-            assetId: m['asset_id']?.toString() ?? '',
-            name: m['name']?.toString() ?? 'Unknown',
-            ticker: m['ticker']?.toString() ?? 'TKN',
-            supply: m['total_supply']?.toString() ?? '0',
-            progress: 0.15,
-            status: 'Live on Equinox L1',
-          );
-        }).toList();
-
-        if (!mounted) return;
-        setState(() {
-          _nodeOnline = true;
-          if (parsed.isNotEmpty) {
-            _tokens = parsed;
-          }
-        });
-      } else {
-        if (mounted) setState(() => _nodeOnline = false);
+      if (res.statusCode != 200) {
+        throw StateError('Node returned HTTP ${res.statusCode}.');
       }
+      final decoded = jsonDecode(res.body);
+      if (decoded is! Map<String, dynamic> ||
+          decoded.containsKey('error') ||
+          !decoded.containsKey('result')) {
+        throw const FormatException('Invalid token-list RPC response.');
+      }
+      final result = decoded['result'];
+      final list = result is List
+          ? result
+          : result is Map<String, dynamic> && result['tokens'] is List
+              ? result['tokens'] as List
+              : null;
+      if (list == null) {
+        throw const FormatException('Token-list result is malformed.');
+      }
+
+      final parsed = list.map((item) {
+        if (item is! Map<String, dynamic>) {
+          throw const FormatException('Token entry is malformed.');
+        }
+        final assetId = item['asset_id'];
+        final name = item['name'];
+        final ticker = item['ticker'];
+        final supply = item['total_supply'];
+        if (assetId is! String ||
+            assetId.trim().isEmpty ||
+            name is! String ||
+            name.trim().isEmpty ||
+            ticker is! String ||
+            ticker.trim().isEmpty ||
+            supply == null ||
+            supply.toString().trim().isEmpty) {
+          throw const FormatException('Token entry is missing required data.');
+        }
+        return _LaunchToken(
+          assetId: assetId,
+          name: name,
+          ticker: ticker,
+          supply: supply.toString(),
+        );
+      }).toList();
+
+      if (!mounted) return;
+      setState(() {
+        _nodeOnline = true;
+        _tokens = parsed;
+      });
     } catch (e) {
       debugPrint('Launchpad RPC error: $e');
-      if (mounted) setState(() => _nodeOnline = false);
+      if (mounted) {
+        setState(() {
+          _nodeOnline = false;
+          _tokens = [];
+        });
+      }
     }
   }
 
@@ -128,11 +143,9 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
     setState(() => _deploying = true);
     try {
       String creator = 'eqx1localcreator';
-      final seed = await EqxMultiChainVault.loadSeedSecurely();
-      if (seed != null && EqxMultiChainVault.isValidMnemonic(seed)) {
-        final addrs = await EqxMultiChainVault.deriveAddresses(seed);
-        creator = addrs.eqxAddress;
-      }
+      final seed = await EqxMultiChainVault.requireUnlockedSeed();
+      final addrs = await EqxMultiChainVault.deriveAddresses(seed);
+      creator = addrs.eqxAddress;
 
       final res = await http
           .post(
@@ -154,59 +167,43 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
           )
           .timeout(const Duration(seconds: 8));
 
-      if (res.statusCode == 200) {
-        final body = jsonDecode(res.body) as Map<String, dynamic>;
-        final result = body['result'] as Map<String, dynamic>?;
-        if (result != null && result['ok'] == true) {
-          final assetId = result['asset_id'].toString();
-          HapticFeedback.mediumImpact();
-          if (!mounted) return;
-          setState(() {
-            _nodeOnline = true;
-            _deploying = false;
-            _tab = 0;
-            _nameCtrl.clear();
-            _tickerCtrl.clear();
-          });
-          await _syncFromNode();
-          _toast('Deployed $ticker on Equinox L1 ($assetId)');
-          return;
-        } else {
-          final err = result?['error']?.toString() ?? 'Node rejected token';
-          if (mounted) setState(() => _deploying = false);
-          _toast('Deploy failed: $err', err: true);
-          return;
-        }
+      if (res.statusCode != 200) {
+        throw StateError('Node returned HTTP ${res.statusCode}.');
       }
-    } catch (e, st) {
-      debugPrint('[EqxLaunchpad] _deployToken error: $e\n$st');
-      // Offline fallback preview if local Rust node is not running yet
+      final decoded = jsonDecode(res.body);
+      if (decoded is! Map<String, dynamic> ||
+          decoded.containsKey('error') ||
+          decoded['result'] is! Map<String, dynamic>) {
+        throw const FormatException('Invalid token deployment RPC response.');
+      }
+      final result = decoded['result'] as Map<String, dynamic>;
+      if (result['ok'] != true ||
+          result['asset_id'] is! String ||
+          (result['asset_id'] as String).trim().isEmpty) {
+        throw StateError(result['error']?.toString() ?? 'Node rejected token.');
+      }
+      final assetId = result['asset_id'] as String;
       HapticFeedback.mediumImpact();
+      if (!mounted) return;
+      setState(() {
+        _nodeOnline = true;
+        _deploying = false;
+        _tab = 0;
+        _nameCtrl.clear();
+        _tickerCtrl.clear();
+      });
+      await _syncFromNode();
+      _toast('Deployed $ticker on Equinox L1 ($assetId)');
+    } catch (e) {
+      debugPrint('[EqxLaunchpad] _deployToken error: $e');
       if (mounted) {
         setState(() {
           _nodeOnline = false;
           _deploying = false;
-          _tokens.insert(
-            0,
-            _LaunchToken(
-              assetId: 'offline_preview',
-              name: name,
-              ticker: ticker,
-              supply: supply,
-              progress: 0.05,
-              status: 'Local Preview (Start Node)',
-            ),
-          );
-          _tab = 0;
-          _nameCtrl.clear();
-          _tickerCtrl.clear();
         });
-        _toast('Node offline on :8545 — saved in preview. Start Equinox node to deploy live.');
+        _toast('Deploy failed: $e. No live token was added.', err: true);
       }
-      return;
     }
-
-    if (mounted) setState(() => _deploying = false);
   }
 
   void _toast(String msg, {bool err = false}) {
@@ -216,7 +213,9 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
         backgroundColor: err ? Colors.redAccent : const Color(0xFF00D68F),
         content: Text(
           msg,
-          style: TextStyle(color: err ? Colors.white : const Color(0xFF08090C), fontWeight: FontWeight.w700),
+          style: TextStyle(
+              color: err ? Colors.white : const Color(0xFF08090C),
+              fontWeight: FontWeight.w700),
         ),
       ),
     );
@@ -245,23 +244,31 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
                           'Equinox Launchpad',
                           overflow: TextOverflow.ellipsis,
                           maxLines: 1,
-                          style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w700),
+                          style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 20,
+                              fontWeight: FontWeight.w700),
                         ),
                         SizedBox(height: 2),
                         Text(
                           'Native UTXO Assets • Consensus Enforced',
                           overflow: TextOverflow.ellipsis,
                           maxLines: 1,
-                          style: TextStyle(color: Color(0xFF8A919E), fontSize: 12),
+                          style:
+                              TextStyle(color: Color(0xFF8A919E), fontSize: 12),
                         ),
                       ],
                     ),
                   ),
                   const SizedBox(width: 8),
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                     decoration: BoxDecoration(
-                      color: (_nodeOnline ? const Color(0xFF00D68F) : const Color(0xFFF5B731)).withValues(alpha: 0.14),
+                      color: (_nodeOnline
+                              ? const Color(0xFF00D68F)
+                              : const Color(0xFFF5B731))
+                          .withValues(alpha: 0.14),
                       borderRadius: BorderRadius.circular(20),
                     ),
                     child: Text(
@@ -269,7 +276,9 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
                       overflow: TextOverflow.ellipsis,
                       maxLines: 1,
                       style: TextStyle(
-                        color: _nodeOnline ? const Color(0xFF00D68F) : const Color(0xFFF5B731),
+                        color: _nodeOnline
+                            ? const Color(0xFF00D68F)
+                            : const Color(0xFFF5B731),
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
                       ),
@@ -286,13 +295,33 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
                 ),
                 child: Row(
                   children: [
-                    _segBtn('Live Launches', _tab == 0, () => setState(() => _tab = 0)),
-                    _segBtn('Create Token', _tab == 1, () => setState(() => _tab = 1)),
+                    _segBtn('Live Launches', _tab == 0,
+                        () => setState(() => _tab = 0)),
+                    _segBtn('Create Token', _tab == 1,
+                        () => setState(() => _tab = 1)),
                   ],
                 ),
               ),
               const SizedBox(height: 18),
-              if (_tab == 0) ..._tokens.map(_buildLaunchCard) else _buildCreateForm(),
+              if (_tab == 0)
+                if (_tokens.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 28),
+                    child: Text(
+                      _nodeOnline
+                          ? 'No live token launches were returned by the node.'
+                          : 'Live launches are unavailable while the node is offline.',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: Color(0xFF8A919E),
+                        fontSize: 13,
+                      ),
+                    ),
+                  )
+                else
+                  ..._tokens.map(_buildLaunchCard)
+              else
+                _buildCreateForm(),
             ],
           ),
         ),
@@ -327,7 +356,6 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
   }
 
   Widget _buildLaunchCard(_LaunchToken t) {
-    final migrated = t.progress >= 1.0;
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.all(16),
@@ -344,8 +372,13 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
               CircleAvatar(
                 radius: 20,
                 backgroundColor: const Color(0xFF1E222D),
-                child: Text(t.ticker.substring(0, t.ticker.length > 3 ? 3 : t.ticker.length),
-                    style: const TextStyle(color: Color(0xFFF5B731), fontSize: 10, fontWeight: FontWeight.w800)),
+                child: Text(
+                    t.ticker.substring(
+                        0, t.ticker.length > 3 ? 3 : t.ticker.length),
+                    style: const TextStyle(
+                        color: Color(0xFFF5B731),
+                        fontSize: 10,
+                        fontWeight: FontWeight.w800)),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -356,14 +389,18 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
                       '${t.name} (${t.ticker})',
                       overflow: TextOverflow.ellipsis,
                       maxLines: 1,
-                      style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w700),
+                      style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700),
                     ),
                     const SizedBox(height: 2),
                     Text(
                       'Supply: ${t.supply} • ${t.assetId}',
                       overflow: TextOverflow.ellipsis,
                       maxLines: 1,
-                      style: const TextStyle(color: Color(0xFF8A919E), fontSize: 11),
+                      style: const TextStyle(
+                          color: Color(0xFF8A919E), fontSize: 11),
                     ),
                   ],
                 ),
@@ -372,52 +409,18 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                 decoration: BoxDecoration(
-                  color: (migrated ? const Color(0xFF00D68F) : const Color(0xFFF5B731)).withValues(alpha: 0.14),
+                  color: const Color(0xFF00D68F).withValues(alpha: 0.14),
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: Text(
-                  t.status,
+                  'Live on Equinox L1',
                   overflow: TextOverflow.ellipsis,
                   maxLines: 1,
-                  style: TextStyle(
-                    color: migrated ? const Color(0xFF00D68F) : const Color(0xFFF5B731),
+                  style: const TextStyle(
+                    color: Color(0xFF00D68F),
                     fontSize: 10,
                     fontWeight: FontWeight.w700,
                   ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(6),
-            child: LinearProgressIndicator(
-              value: t.progress,
-              minHeight: 6,
-              backgroundColor: const Color(0xFF08090C),
-              valueColor: AlwaysStoppedAnimation<Color>(migrated ? const Color(0xFF00D68F) : const Color(0xFFF5B731)),
-            ),
-          ),
-          const SizedBox(height: 6),
-          const Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Expanded(
-                child: Text(
-                  'Anti-Rug L1 Token',
-                  overflow: TextOverflow.ellipsis,
-                  maxLines: 1,
-                  style: TextStyle(color: Color(0xFF8A919E), fontSize: 11),
-                ),
-              ),
-              SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  'Mint: Disabled • Freeze: Disabled',
-                  overflow: TextOverflow.ellipsis,
-                  maxLines: 1,
-                  textAlign: TextAlign.end,
-                  style: TextStyle(color: Color(0xFF00D68F), fontSize: 10),
                 ),
               ),
             ],
@@ -438,9 +441,14 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Text('Deploy Native UTXO Token', style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700)),
+          const Text('Deploy Native UTXO Token',
+              style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700)),
           const SizedBox(height: 4),
-          const Text('Broadcasts eqx_deployToken directly to Equinox Rust Node', style: TextStyle(color: Color(0xFF8A919E), fontSize: 11)),
+          const Text('Broadcasts eqx_deployToken directly to Equinox Rust Node',
+              style: TextStyle(color: Color(0xFF8A919E), fontSize: 11)),
           const SizedBox(height: 16),
           _input(_nameCtrl, 'Token Name (e.g. Equinox Gold)'),
           const SizedBox(height: 10),
@@ -452,7 +460,8 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
             color: Colors.transparent,
             child: SwitchListTile(
               contentPadding: EdgeInsets.zero,
-              title: const Text('Fixed Supply (Minting Disabled Forever)', style: TextStyle(color: Colors.white, fontSize: 13)),
+              title: const Text('Fixed Supply (Minting Disabled Forever)',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
               value: _fixedSupply,
               activeThumbColor: const Color(0xFF00D68F),
               onChanged: (v) => setState(() => _fixedSupply = v),
@@ -462,7 +471,8 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
             color: Colors.transparent,
             child: SwitchListTile(
               contentPadding: EdgeInsets.zero,
-              title: const Text('Auto-Migrate to Equinox AMM DEX', style: TextStyle(color: Colors.white, fontSize: 13)),
+              title: const Text('Auto-Migrate to Equinox AMM DEX',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
               value: _autoDexMigrate,
               activeThumbColor: const Color(0xFF00D68F),
               onChanged: (v) => setState(() => _autoDexMigrate = v),
@@ -475,18 +485,26 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
               backgroundColor: const Color(0xFF00D68F),
               foregroundColor: const Color(0xFF08090C),
               padding: const EdgeInsets.symmetric(vertical: 14),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14)),
             ),
             child: _deploying
-                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF08090C)))
-                : const Text('Deploy Live on Equinox Node', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                        strokeWidth: 2, color: Color(0xFF08090C)))
+                : const Text('Deploy Live on Equinox Node',
+                    style:
+                        TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
           ),
         ],
       ),
     );
   }
 
-  Widget _input(TextEditingController ctrl, String hint, {bool number = false}) {
+  Widget _input(TextEditingController ctrl, String hint,
+      {bool number = false}) {
     return TextField(
       controller: ctrl,
       keyboardType: number ? TextInputType.number : TextInputType.text,
@@ -496,8 +514,11 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
         hintStyle: const TextStyle(color: Color(0xFF6B7280), fontSize: 13),
         filled: true,
         fillColor: const Color(0xFF08090C),
-        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+        border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: BorderSide.none),
       ),
     );
   }

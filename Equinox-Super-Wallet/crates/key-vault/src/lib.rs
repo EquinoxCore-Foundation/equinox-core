@@ -1,4 +1,4 @@
-﻿// File: Equinox-Super-Wallet/crates/key-vault/src/lib.rs
+// File: Equinox-Super-Wallet/crates/key-vault/src/lib.rs
 #![forbid(unsafe_code)]
 
 use aes_gcm::{
@@ -28,6 +28,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub const ARGON2ID_M_COST_KIB: u32 = 65_536; // 64 MiB
 pub const ARGON2ID_T_COST: u32 = 3;
 pub const ARGON2ID_P_COST: u32 = 4;
+pub const PBKDF2_ITERATIONS: u32 = 210_000;
 pub const KEY_LEN: usize = 32;
 pub const SALT_LEN: usize = 16;
 pub const NONCE_LEN: usize = 12;
@@ -43,7 +44,7 @@ pub const TRON_ADDRESS_VERSION: u8 = 0x41; // 'T' prefix
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum VaultError {
-    #[error("Weak password: minimum 12 chars with uppercase, lowercase, digit, and symbol required")]
+    #[error("Weak password: minimum 8 characters required")]
     WeakPassword,
     #[error("KDF parameter or execution error: {0}")]
     KdfError(String),
@@ -71,11 +72,27 @@ pub enum CipherSuite {
     ChaCha20Poly1305,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KdfAlgorithm {
+    Argon2id,
+    Pbkdf2HmacSha256,
+}
+
+impl Default for KdfAlgorithm {
+    fn default() -> Self {
+        Self::Argon2id
+    }
+}
+
 /// ডিস্কে সংরক্ষণের জন্য প্রকৃত AEAD এনক্রিপ্টেড কি-স্টোর এনভেলপ
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedKeystoreEnvelope {
     pub version: u8,
     pub cipher: CipherSuite,
+    #[serde(default)]
+    pub kdf_algorithm: KdfAlgorithm,
+    #[serde(default)]
+    pub kdf_iterations: u32,
     pub m_cost_kib: u32,
     pub t_cost: u32,
     pub p_cost: u32,
@@ -115,22 +132,14 @@ struct SecretSeedMaterial {
 }
 
 // ============================================================================
-// 1. CRYPTOGRAPHY ENGINE (Argon2id + AES-256-GCM / ChaCha20-Poly1305 + OsRng)
+// 1. CRYPTOGRAPHY ENGINE (PBKDF2-HMAC-SHA256 + AES-256-GCM / ChaCha20-Poly1305 + OsRng)
 // ============================================================================
 
 pub struct CryptoEngine;
 
 impl CryptoEngine {
     pub fn enforce_password_policy(password: &str) -> Result<(), VaultError> {
-        if password.len() < 12 {
-            return Err(VaultError::WeakPassword);
-        }
-        let has_upper = password.chars().any(|c| c.is_ascii_uppercase());
-        let has_lower = password.chars().any(|c| c.is_ascii_lowercase());
-        let has_digit = password.chars().any(|c| c.is_ascii_digit());
-        let has_symbol = password.chars().any(|c| !c.is_ascii_alphanumeric());
-
-        if !(has_upper && has_lower && has_digit && has_symbol) {
+        if password.chars().count() < 8 {
             return Err(VaultError::WeakPassword);
         }
         Ok(())
@@ -155,6 +164,21 @@ impl CryptoEngine {
         Ok(derived)
     }
 
+    pub fn derive_key_pbkdf2(
+        password: &str,
+        salt: &[u8; SALT_LEN],
+        iterations: u32,
+    ) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
+        if iterations != PBKDF2_ITERATIONS {
+            return Err(VaultError::KdfError(
+                "Unsupported PBKDF2 iteration count".to_string(),
+            ));
+        }
+        let mut derived = Zeroizing::new([0u8; KEY_LEN]);
+        pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut *derived);
+        Ok(derived)
+    }
+
     /// OS CSPRNG Salt ও Nonce এবং AAD বাইন্ডিংসহ প্রকৃত AEAD এনক্রিপশন
     pub fn encrypt_keystore(
         plaintext: &[u8],
@@ -169,13 +193,7 @@ impl CryptoEngine {
         OsRng.fill_bytes(&mut salt);
         OsRng.fill_bytes(&mut nonce);
 
-        let key = Self::derive_key_argon2id(
-            password,
-            &salt,
-            ARGON2ID_M_COST_KIB,
-            ARGON2ID_T_COST,
-            ARGON2ID_P_COST,
-        )?;
+        let key = Self::derive_key_pbkdf2(password, &salt, PBKDF2_ITERATIONS)?;
 
         let payload = Payload {
             msg: plaintext,
@@ -184,8 +202,8 @@ impl CryptoEngine {
 
         let mut combined = match cipher_suite {
             CipherSuite::Aes256Gcm => {
-                let cipher = Aes256Gcm::new_from_slice(&*key)
-                    .map_err(|_| VaultError::AeadAuthError)?;
+                let cipher =
+                    Aes256Gcm::new_from_slice(&*key).map_err(|_| VaultError::AeadAuthError)?;
                 cipher
                     .encrypt(AesNonce::from_slice(&nonce), payload)
                     .map_err(|_| VaultError::AeadAuthError)?
@@ -208,11 +226,13 @@ impl CryptoEngine {
         auth_tag.copy_from_slice(&tag_slice);
 
         Ok(EncryptedKeystoreEnvelope {
-            version: 1,
+            version: 2,
             cipher: cipher_suite,
-            m_cost_kib: ARGON2ID_M_COST_KIB,
-            t_cost: ARGON2ID_T_COST,
-            p_cost: ARGON2ID_P_COST,
+            kdf_algorithm: KdfAlgorithm::Pbkdf2HmacSha256,
+            kdf_iterations: PBKDF2_ITERATIONS,
+            m_cost_kib: 0,
+            t_cost: 0,
+            p_cost: 0,
             salt,
             nonce,
             ciphertext: combined,
@@ -226,13 +246,28 @@ impl CryptoEngine {
         envelope: &EncryptedKeystoreEnvelope,
         password: &str,
     ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        let key = Self::derive_key_argon2id(
-            password,
-            &envelope.salt,
-            envelope.m_cost_kib,
-            envelope.t_cost,
-            envelope.p_cost,
-        )?;
+        if envelope.version != 1 && envelope.version != 2 {
+            return Err(VaultError::KdfError(
+                "Unsupported encrypted vault version".to_string(),
+            ));
+        }
+        let key = match envelope.kdf_algorithm {
+            KdfAlgorithm::Argon2id if envelope.version == 1 => Self::derive_key_argon2id(
+                password,
+                &envelope.salt,
+                envelope.m_cost_kib,
+                envelope.t_cost,
+                envelope.p_cost,
+            )?,
+            KdfAlgorithm::Pbkdf2HmacSha256 if envelope.version == 2 => {
+                Self::derive_key_pbkdf2(password, &envelope.salt, envelope.kdf_iterations)?
+            }
+            _ => {
+                return Err(VaultError::KdfError(
+                    "Unsupported vault key derivation configuration".to_string(),
+                ))
+            }
+        };
 
         let mut combined = Vec::with_capacity(envelope.ciphertext.len() + TAG_LEN);
         combined.extend_from_slice(&envelope.ciphertext);
@@ -245,8 +280,8 @@ impl CryptoEngine {
 
         let decrypted = match envelope.cipher {
             CipherSuite::Aes256Gcm => {
-                let cipher = Aes256Gcm::new_from_slice(&*key)
-                    .map_err(|_| VaultError::AeadAuthError)?;
+                let cipher =
+                    Aes256Gcm::new_from_slice(&*key).map_err(|_| VaultError::AeadAuthError)?;
                 cipher
                     .decrypt(AesNonce::from_slice(&envelope.nonce), payload)
                     .map_err(|_| VaultError::AeadAuthError)?
@@ -272,9 +307,9 @@ impl CryptoEngine {
 pub struct HdWalletEngine;
 
 impl HdWalletEngine {
-    /// অফিশিয়াল ২,০৪৮ শব্দের BIP-39 ডিকশনারি ও OS CSPRNG দিয়ে ২৪-শব্দের Mnemonic তৈরি
-    pub fn generate_bip39_mnemonic_24() -> Result<Zeroizing<String>, VaultError> {
-        let mut entropy = Zeroizing::new([0u8; 32]); // 256 bits = 24 words
+    /// Generate a 12-word English BIP-39 mnemonic from OS-provided entropy.
+    pub fn generate_bip39_mnemonic_12() -> Result<Zeroizing<String>, VaultError> {
+        let mut entropy = Zeroizing::new([0u8; 16]); // 128 bits = 12 words
         OsRng.fill_bytes(&mut *entropy);
         let mnemonic = Mnemonic::from_entropy_in(Language::English, &*entropy)
             .map_err(|e| VaultError::InvalidMnemonic(e.to_string()))?;
@@ -332,8 +367,7 @@ impl HdWalletEngine {
                 .map_err(|_| VaultError::DerivationError("Invalid BIP32 scalar".into()))?;
             let parent_scalar = current_sk.to_nonzero_scalar();
             let child_scalar = parent_scalar.as_ref() + tweak_scalar.as_ref();
-            let ct_opt: Option<k256::NonZeroScalar> =
-                k256::NonZeroScalar::new(child_scalar).into();
+            let ct_opt: Option<k256::NonZeroScalar> = k256::NonZeroScalar::new(child_scalar).into();
             let valid_scalar =
                 ct_opt.ok_or_else(|| VaultError::DerivationError("Zero child scalar".into()))?;
 
@@ -454,10 +488,7 @@ impl HdWalletEngine {
         let h = 0x8000_0000u32;
 
         // 1. BTC Native SegWit (BIP-84: m/84'/0'/0'/0/account_index)
-        let btc_sk = Self::derive_bip32_secp256k1(
-            seed,
-            &[84 | h, 0 | h, 0 | h, 0, account_index],
-        )?;
+        let btc_sk = Self::derive_bip32_secp256k1(seed, &[84 | h, 0 | h, 0 | h, 0, account_index])?;
         let btc_pub_compressed = btc_sk.public_key().to_encoded_point(true);
         let btc_sha = Sha256::digest(btc_pub_compressed.as_bytes());
         let btc_hash160 = Ripemd160::digest(btc_sha);
@@ -467,19 +498,15 @@ impl HdWalletEngine {
             .map_err(|e| VaultError::DerivationError(e.to_string()))?;
 
         // 2. ETH & BNB (BIP-44: m/44'/60'/0'/0/account_index)
-        let eth_sk = Self::derive_bip32_secp256k1(
-            seed,
-            &[44 | h, 60 | h, 0 | h, 0, account_index],
-        )?;
+        let eth_sk =
+            Self::derive_bip32_secp256k1(seed, &[44 | h, 60 | h, 0 | h, 0, account_index])?;
         let eth_pub_uncompressed = eth_sk.public_key().to_encoded_point(false);
         let eth_keccak = Keccak256::digest(&eth_pub_uncompressed.as_bytes()[1..65]);
         let eth_address = Self::format_eip55_checksum(&eth_keccak[12..32]);
 
         // 3. TRON (BIP-44: m/44'/195'/0'/0/account_index)
-        let tron_sk = Self::derive_bip32_secp256k1(
-            seed,
-            &[44 | h, 195 | h, 0 | h, 0, account_index],
-        )?;
+        let tron_sk =
+            Self::derive_bip32_secp256k1(seed, &[44 | h, 195 | h, 0 | h, 0, account_index])?;
         let tron_pub_uncompressed = tron_sk.public_key().to_encoded_point(false);
         let tron_keccak = Keccak256::digest(&tron_pub_uncompressed.as_bytes()[1..65]);
         let mut tron_payload = [0u8; 21];
@@ -580,13 +607,19 @@ impl ProductionVaultSessionManager {
         password: &str,
         cipher: CipherSuite,
     ) -> Result<(Self, Vec<String>, [u8; 32]), VaultError> {
-        let seed = HdWalletEngine::mnemonic_to_master_seed(mnemonic_phrase, "")?;
-        let envelope = CryptoEngine::encrypt_keystore(
-            &*seed,
-            password,
-            cipher,
-            "EQX_PRODUCTION_KEYSTORE_V1",
-        )?;
+        let normalized_phrase = mnemonic_phrase
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if normalized_phrase.split_whitespace().count() != 12 {
+            return Err(VaultError::InvalidMnemonic(
+                "expected exactly 12 English words".to_string(),
+            ));
+        }
+        let seed = HdWalletEngine::mnemonic_to_master_seed(&normalized_phrase, "")?;
+        let envelope =
+            CryptoEngine::encrypt_keystore(&*seed, password, cipher, "EQX_PRODUCTION_KEYSTORE_V1")?;
 
         let mut totp_secret = [0u8; 32];
         OsRng.fill_bytes(&mut totp_secret);
@@ -725,7 +758,10 @@ impl ProductionVaultSessionManager {
     /// ৫ মিনিট নিষ্ক্রিয় থাকলে স্বয়ংক্রিয়ভাবে র‍্যাম Zeroize ও সেশন লক করে
     pub fn enforce_auto_lock(&mut self, current_unix: u64) -> bool {
         if self.unlocked_seed.is_some()
-            && current_unix >= self.last_activity_unix.saturating_add(SESSION_IDLE_TIMEOUT_SECS)
+            && current_unix
+                >= self
+                    .last_activity_unix
+                    .saturating_add(SESSION_IDLE_TIMEOUT_SECS)
         {
             self.lock_now();
             return true;
@@ -746,6 +782,40 @@ impl ProductionVaultSessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_vault_password_policy_accepts_eight_characters() {
+        assert!(CryptoEngine::enforce_password_policy("12345678").is_ok());
+        assert!(CryptoEngine::enforce_password_policy("1234567").is_err());
+    }
+
+    #[test]
+    fn test_bip39_twelve_word_generation_and_metamask_address_vector() {
+        let generated = HdWalletEngine::generate_bip39_mnemonic_12().unwrap();
+        assert_eq!(generated.split_whitespace().count(), 12);
+        assert!(Mnemonic::parse_in(Language::English, &*generated).is_ok());
+        assert!(ProductionVaultSessionManager::create_new_vault(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+            "Password123",
+            CipherSuite::Aes256Gcm
+        )
+        .is_err());
+        assert!(ProductionVaultSessionManager::create_new_vault(
+            "horizon vertex zephyr solstice abandon ability able about above absent absorb abstract",
+            "Password123",
+            CipherSuite::Aes256Gcm
+        )
+        .is_err());
+
+        let phrase =
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let seed = HdWalletEngine::mnemonic_to_master_seed(phrase, "").unwrap();
+        let addresses = HdWalletEngine::derive_all_chain_addresses(&seed, 0).unwrap();
+        assert_eq!(
+            addresses.eth_erc20,
+            "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+        );
+    }
 
     #[test]
     fn test_official_bip39_and_deterministic_7_chain_recovery() {
@@ -777,15 +847,21 @@ mod tests {
     }
 
     #[test]
-    fn test_argon2id_aes256gcm_and_chacha20poly1305_tag_integrity() {
-        let phrase = HdWalletEngine::generate_bip39_mnemonic_24().unwrap();
+    fn test_pbkdf2_aes256gcm_and_chacha20poly1305_tag_integrity() {
+        let phrase = HdWalletEngine::generate_bip39_mnemonic_12().unwrap();
+        assert_eq!(phrase.split_whitespace().count(), 12);
+        assert!(Mnemonic::parse_in(Language::English, &*phrase).is_ok());
         let pass = "ProdVault#2026!Secure";
 
         for suite in [CipherSuite::Aes256Gcm, CipherSuite::ChaCha20Poly1305] {
             let mut env =
                 CryptoEngine::encrypt_keystore(phrase.as_bytes(), pass, suite, "AAD_V1").unwrap();
+            assert_eq!(env.version, 2);
+            assert_eq!(env.kdf_algorithm, KdfAlgorithm::Pbkdf2HmacSha256);
+            assert_eq!(env.kdf_iterations, PBKDF2_ITERATIONS);
             let dec = CryptoEngine::decrypt_keystore(&env, pass).unwrap();
             assert_eq!(dec.as_slice(), phrase.as_bytes());
+            assert!(CryptoEngine::decrypt_keystore(&env, "wrong-password").is_err());
 
             // Tampering 1 bit of authentication tag must fail decryption
             env.auth_tag[0] ^= 0x01;
@@ -798,18 +874,18 @@ mod tests {
 
     #[test]
     fn test_totp_2fa_rate_limit_lockout_and_one_time_recovery_code() {
-        let phrase = HdWalletEngine::generate_bip39_mnemonic_24().unwrap();
+        let phrase = HdWalletEngine::generate_bip39_mnemonic_12().unwrap();
         let pass = "ProdVault#2026!Secure";
         let now = 1_760_000_000u64;
 
-        let (mut mgr, recovery_codes, totp_secret) = ProductionVaultSessionManager::create_new_vault(
-            &phrase,
-            pass,
-            CipherSuite::Aes256Gcm,
-        )
-        .unwrap();
+        let (mut mgr, recovery_codes, totp_secret) =
+            ProductionVaultSessionManager::create_new_vault(&phrase, pass, CipherSuite::Aes256Gcm)
+                .unwrap();
 
-        let valid_totp = format!("{:06}", TotpAuthenticator::generate_totp_at(&totp_secret, now));
+        let valid_totp = format!(
+            "{:06}",
+            TotpAuthenticator::generate_totp_at(&totp_secret, now)
+        );
         let session = mgr.unlock_with_totp(pass, &valid_totp, now).unwrap();
         assert_eq!(session.session_id_hex.len(), 64);
 
@@ -826,4 +902,3 @@ mod tests {
         );
     }
 }
-

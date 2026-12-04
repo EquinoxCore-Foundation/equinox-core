@@ -36,3 +36,8 @@ crates/*/target/
 # Flutter & Dart generated files
 Equinox-Super-Wallet/apps/mobile_flutter/.dart_tool/
 Equinox-Super-Wallet/apps/mobile_flutter/build/
+
+data/mainnet/
+data/testnet/
+*.bak
+

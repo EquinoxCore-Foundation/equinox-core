@@ -13,6 +13,8 @@ use crate::wallet::address::is_valid_address;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -60,6 +62,11 @@ impl ChainstateSnapshot {
         let mut p = base_path.as_os_str().to_os_string();
         p.push(".bak");
         PathBuf::from(p)
+    }
+
+    fn sync_parent_directory(path: &Path) -> Result<(), String> {
+        crate::storage::durability::sync_parent_directory(path)
+            .map_err(|e| format!("স্ন্যাপশট ডিরেক্টরি ফ্লাশ ব্যর্থ: {}", e))
     }
 
     /// ইন-মেমোরি UTXO লেজার বাইনারি ফাইলে (`chainstate.dat`) সেভ করে (Backward Compatible)
@@ -176,13 +183,31 @@ impl ChainstateSnapshot {
             return Err("স্ন্যাপশট ডিস্ক রাইট ইন্টিগ্রিটি ত্রুটি: ডেটা মেলেনি!".to_string());
         }
 
-        // ৫. আগের বৈধ `chainstate.dat` ফাইলটিকে `.bak` হিসেবে ব্যাকআপ রাখা এবং অ্যাটমিক রিনেম করা
+        // ৫. আগের বৈধ স্ন্যাপশটের ব্যাকআপটি সম্পূর্ণ ফ্লাশ করার পরই প্রতিস্থাপন করা
         if target_path.exists() {
-            let _ = fs::copy(target_path, &bak_path);
+            let bak_tmp_path = Self::temp_path_for(&bak_path);
+            fs::copy(target_path, &bak_tmp_path)
+                .map_err(|e| format!("স্ন্যাপশট ব্যাকআপ কপি ব্যর্থ: {}", e))?;
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&bak_tmp_path)
+                .and_then(|file| file.sync_all())
+                .map_err(|e| format!("স্ন্যাপশট ব্যাকআপ ফ্লাশ ব্যর্থ: {}", e))?;
+            fs::rename(&bak_tmp_path, &bak_path)
+                .map_err(|e| format!("স্ন্যাপশট ব্যাকআপ রিনেম ব্যর্থ: {}", e))?;
+            Self::sync_parent_directory(&bak_path)?;
         }
 
         fs::rename(&tmp_path, target_path)
             .map_err(|e| format!("স্ন্যাপশট অ্যাটমিক রিনেম ব্যর্থ: {}", e))?;
+        Self::sync_parent_directory(target_path)?;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(target_path)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| format!("স্ন্যাপশট ফ্লাশ ব্যর্থ: {}", e))?;
 
         Ok(())
     }

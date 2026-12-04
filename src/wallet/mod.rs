@@ -11,8 +11,12 @@ pub mod mnemonic;
 pub mod signer;
 
 pub use address::{
-    hash160_to_address, is_valid_address, pubkey_to_address, validate_address_strict,
-    verify_address_ownership,
+    decode_address_payload, derive_deterministic_genesis_address,
+    derive_deterministic_genesis_address_for_network, hash160_to_address,
+    hash160_to_address_for_network, is_valid_address, is_valid_address_for_network,
+    pubkey_to_address, pubkey_to_address_for_network, validate_address_strict,
+    validate_address_strict_for_network, verify_address_ownership,
+    verify_address_ownership_for_network,
 };
 pub use cipher::{decrypt_data, encrypt_data};
 pub use hd_derivation::{DerivationPath, HDWallet, BIP44_PURPOSE, EQUINOX_COIN_TYPE, HARDENED_BIT};

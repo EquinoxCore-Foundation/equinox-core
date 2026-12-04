@@ -1,6 +1,7 @@
 use std::sync::{Mutex, OnceLock};
 use revm::primitives::{Address, U256};
 use serde_json::{json, Value};
+use crate::config::{Network, NetworkConfig};
 use crate::evm_engine::EquinoxEvmEngine;
 
 static GLOBAL_EVM: OnceLock<Mutex<EquinoxEvmEngine>> = OnceLock::new();
@@ -40,52 +41,69 @@ fn parse_address(s: &str) -> Result<Address, String> {
     Ok(Address::from_slice(&bytes))
 }
 
-/// Handles eqx_evmFund, eqx_evmDeploy, and standard Ethereum eth_call.
-pub fn handle_evm_rpc(method: &str, params: &Value) -> Option<Value> {
+/// Handles eqx_evmFund, eqx_evmDeploy, and standard Ethereum eth_call using explicit `NetworkConfig` and EVM state.
+pub fn handle_evm_rpc_with_config(
+    method: &str,
+    params: &Value,
+    config: &NetworkConfig,
+    eng: &mut EquinoxEvmEngine,
+) -> Option<Result<Value, (i32, String)>> {
     match method {
         "eqx_evmFund" => {
+            if !config.is_faucet_enabled() {
+                return Some(Err((
+                    -32601,
+                    "eqx_evmFund is strictly disabled on mainnet (faucet_enabled == false)"
+                        .to_string(),
+                )));
+            }
+
             let addr_str = params.get("address").and_then(|v| v.as_str()).unwrap_or("");
             let amount_wei = params
                 .get("amount_wei")
-                .and_then(|v| v.as_str().and_then(|s| s.parse::<u128>().ok()).or_else(|| v.as_u64().map(|n| n as u128)))
+                .and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| s.parse::<u128>().ok())
+                        .or_else(|| v.as_u64().map(|n| n as u128))
+                })
                 .unwrap_or(10_000_000_000_000_000_000);
 
             let addr = match parse_address(addr_str) {
                 Ok(a) => a,
-                Err(e) => return Some(json!({"ok": false, "error": e})),
-            };
-            let mut eng = match evm_engine().lock() {
-                Ok(g) => g,
-                Err(_) => return Some(json!({"ok": false, "error": "EVM lock poisoned"})),
+                Err(e) => return Some(Ok(json!({"ok": false, "error": e}))),
             };
             eng.fund_account(addr, U256::from(amount_wei));
-            Some(json!({"ok": true, "address": encode_hex(addr.as_slice()), "credited_wei": amount_wei.to_string()}))
+            Some(Ok(json!({
+                "ok": true,
+                "address": encode_hex(addr.as_slice()),
+                "credited_wei": amount_wei.to_string(),
+                "chain_id": config.chain_id
+            })))
         }
         "eqx_evmDeploy" => {
-            let caller_str = params.get("from").and_then(|v| v.as_str()).unwrap_or("0x1111111111111111111111111111111111111111");
+            let caller_str = params
+                .get("from")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0x1111111111111111111111111111111111111111");
             let bytecode_str = params.get("bytecode").and_then(|v| v.as_str()).unwrap_or("");
             let gas_limit = params.get("gas_limit").and_then(|v| v.as_u64()).unwrap_or(1_000_000);
 
             let caller = match parse_address(caller_str) {
                 Ok(a) => a,
-                Err(e) => return Some(json!({"ok": false, "error": e})),
+                Err(e) => return Some(Ok(json!({"ok": false, "error": e}))),
             };
             let bytecode = match decode_hex(bytecode_str) {
                 Ok(b) if !b.is_empty() => b,
-                Ok(_) => return Some(json!({"ok": false, "error": "Empty bytecode"})),
-                Err(e) => return Some(json!({"ok": false, "error": e})),
-            };
-            let mut eng = match evm_engine().lock() {
-                Ok(g) => g,
-                Err(_) => return Some(json!({"ok": false, "error": "EVM lock poisoned"})),
+                Ok(_) => return Some(Ok(json!({"ok": false, "error": "Empty bytecode"}))),
+                Err(e) => return Some(Ok(json!({"ok": false, "error": e}))),
             };
             match eng.deploy_contract(caller, bytecode, gas_limit) {
-                Ok((contract_addr, gas_used)) => Some(json!({
+                Ok((contract_addr, gas_used)) => Some(Ok(json!({
                     "ok": true,
                     "contract_address": encode_hex(contract_addr.as_slice()),
                     "gas_used": gas_used
-                })),
-                Err(e) => Some(json!({"ok": false, "error": e})),
+                }))),
+                Err(e) => Some(Ok(json!({"ok": false, "error": e}))),
             }
         }
         "eth_call" => {
@@ -96,7 +114,10 @@ pub fn handle_evm_rpc(method: &str, params: &Value) -> Option<Value> {
                 params
             };
 
-            let caller_str = call_obj.get("from").and_then(|v| v.as_str()).unwrap_or("0x1111111111111111111111111111111111111111");
+            let caller_str = call_obj
+                .get("from")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0x1111111111111111111111111111111111111111");
             let to_str = call_obj.get("to").and_then(|v| v.as_str()).unwrap_or("");
             let data_str = call_obj
                 .get("data")
@@ -106,28 +127,41 @@ pub fn handle_evm_rpc(method: &str, params: &Value) -> Option<Value> {
 
             let caller = match parse_address(caller_str) {
                 Ok(a) => a,
-                Err(e) => return Some(json!({"ok": false, "error": e})),
+                Err(e) => return Some(Ok(json!({"ok": false, "error": e}))),
             };
             let contract = match parse_address(to_str) {
                 Ok(a) => a,
-                Err(e) => return Some(json!({"ok": false, "error": e})),
+                Err(e) => return Some(Ok(json!({"ok": false, "error": e}))),
             };
             let calldata = match decode_hex(data_str) {
                 Ok(d) => d,
-                Err(e) => return Some(json!({"ok": false, "error": e})),
-            };
-
-            let mut eng = match evm_engine().lock() {
-                Ok(g) => g,
-                Err(_) => return Some(json!({"ok": false, "error": "EVM lock poisoned"})),
+                Err(e) => return Some(Ok(json!({"ok": false, "error": e}))),
             };
 
             match eng.call_contract(caller, contract, calldata, U256::ZERO, 1_000_000) {
-                Ok((ret_bytes, _gas_used)) => Some(Value::String(encode_hex(&ret_bytes))),
-                Err(e) => Some(json!({"ok": false, "error": e})),
+                Ok((ret_bytes, _gas_used)) => Some(Ok(Value::String(encode_hex(&ret_bytes)))),
+                Err(e) => Some(Ok(json!({"ok": false, "error": e}))),
             }
         }
         _ => None,
+    }
+}
+
+/// Handles eqx_evmFund, eqx_evmDeploy, and standard Ethereum eth_call.
+pub fn handle_evm_rpc(method: &str, params: &Value) -> Option<Value> {
+    let net = std::env::var("EQUINOX_NETWORK")
+        .ok()
+        .and_then(|v| Network::from_str_name(&v).ok())
+        .unwrap_or(Network::Testnet);
+    let config = NetworkConfig::for_network(net);
+    let mut eng = match evm_engine().lock() {
+        Ok(g) => g,
+        Err(_) => return Some(json!({"ok": false, "error": "EVM lock poisoned"})),
+    };
+    match handle_evm_rpc_with_config(method, params, &config, &mut eng) {
+        Some(Ok(v)) => Some(v),
+        Some(Err((_code, msg))) => Some(json!({"ok": false, "error": msg})),
+        None => None,
     }
 }
 
@@ -159,5 +193,33 @@ mod tests {
         .unwrap();
         let hex_out = call_res.as_str().expect("eth_call should return hex string");
         assert!(hex_out.ends_with("2a"));
+    }
+
+    #[test]
+    fn test_evm_rpc_with_config_blocks_mainnet_faucet() {
+        let mainnet = NetworkConfig::mainnet();
+        let testnet = NetworkConfig::testnet();
+        let mut mainnet_evm = EquinoxEvmEngine::new(mainnet.chain_id);
+        let mut testnet_evm = EquinoxEvmEngine::new(testnet.chain_id);
+        let caller = "0x3333333333333333333333333333333333333333";
+
+        let main_res = handle_evm_rpc_with_config(
+            "eqx_evmFund",
+            &json!({ "address": caller }),
+            &mainnet,
+            &mut mainnet_evm,
+        )
+        .unwrap();
+        assert!(main_res.is_err());
+
+        let test_res = handle_evm_rpc_with_config(
+            "eqx_evmFund",
+            &json!({ "address": caller }),
+            &testnet,
+            &mut testnet_evm,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(test_res["ok"], true);
     }
 }

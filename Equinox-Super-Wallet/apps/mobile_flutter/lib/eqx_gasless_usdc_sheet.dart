@@ -15,6 +15,7 @@ class _EqxGaslessUsdcSheetState extends State<EqxGaslessUsdcSheet> {
   BaseSepoliaState? _state;
   String? _statusMsg;
   String? _lastHash;
+  String? _lastLocalDigest;
   bool _isError = false;
 
   final TextEditingController _toCtrl = TextEditingController();
@@ -51,6 +52,8 @@ class _EqxGaslessUsdcSheetState extends State<EqxGaslessUsdcSheet> {
     setState(() {
       _sending = true;
       _statusMsg = null;
+      _lastHash = null;
+      _lastLocalDigest = null;
       _isError = false;
     });
     try {
@@ -65,7 +68,8 @@ class _EqxGaslessUsdcSheetState extends State<EqxGaslessUsdcSheet> {
       setState(() {
         _sending = false;
         _statusMsg = res.message;
-        _lastHash = res.userOpHash;
+        _lastHash = res.submitted ? res.userOpHash : null;
+        _lastLocalDigest = res.localSigningDigest;
         _isError = false;
       });
     } catch (e) {
@@ -98,11 +102,11 @@ class _EqxGaslessUsdcSheetState extends State<EqxGaslessUsdcSheet> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Gasless USDC (Base Sepolia)',
+                      'USDC transfer (Base Sepolia)',
                       style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold),
                     ),
                     Text(
-                      'ERC-4337 v0.7 • Paymaster Sponsored • Zero ETH Needed',
+                      'Base Sepolia testnet • Sponsor approval required',
                       style: TextStyle(color: Color(0xFF00E5A0), fontSize: 11),
                     ),
                   ],
@@ -180,6 +184,7 @@ class _EqxGaslessUsdcSheetState extends State<EqxGaslessUsdcSheet> {
               const SizedBox(height: 10),
               TextField(
                 controller: _paymasterCtrl,
+                onChanged: (_) => setState(() {}),
                 style: const TextStyle(color: Colors.white70, fontSize: 12),
                 decoration: _dec('Bundler/Paymaster RPC URL (Pimlico / CDP Base Sepolia)', Icons.hub_outlined),
               ),
@@ -193,8 +198,8 @@ class _EqxGaslessUsdcSheetState extends State<EqxGaslessUsdcSheet> {
                 child: const Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text('Network Gas Fee (ETH)', style: TextStyle(color: Colors.white60, fontSize: 12)),
-                    Text('\$0.00 (Paymaster Sponsored)', style: TextStyle(color: Color(0xFF00E5A0), fontSize: 12, fontWeight: FontWeight.bold)),
+                    Text('Network fee', style: TextStyle(color: Colors.white60, fontSize: 12)),
+                    Text('Unavailable until provider quote', style: TextStyle(color: Color(0xFFF59E0B), fontSize: 12, fontWeight: FontWeight.bold)),
                   ],
                 ),
               ),
@@ -214,7 +219,14 @@ class _EqxGaslessUsdcSheetState extends State<EqxGaslessUsdcSheet> {
                       if (_lastHash != null) ...[
                         const SizedBox(height: 4),
                         SelectableText(
-                          'UserOp Hash: $_lastHash',
+                          'Bundler-returned UserOperation hash: $_lastHash',
+                          style: const TextStyle(color: Colors.white70, fontSize: 10, fontFamily: 'monospace'),
+                        ),
+                      ],
+                      if (_lastLocalDigest != null) ...[
+                        const SizedBox(height: 4),
+                        SelectableText(
+                          'Local signing digest (not a submitted UserOperation hash): $_lastLocalDigest',
                           style: const TextStyle(color: Colors.white70, fontSize: 10, fontFamily: 'monospace'),
                         ),
                       ],
@@ -233,7 +245,12 @@ class _EqxGaslessUsdcSheetState extends State<EqxGaslessUsdcSheet> {
                 ),
                 child: _sending
                     ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF090E1A)))
-                    : const Text('Sign & Send Gasless USDC', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                    : Text(
+                        _paymasterCtrl.text.trim().isEmpty
+                            ? 'Create local signature preview (not submitted)'
+                            : 'Sign & submit to bundler',
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                      ),
               ),
             ],
           ],

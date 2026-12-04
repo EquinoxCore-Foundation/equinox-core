@@ -233,7 +233,6 @@ window.processSingleClickWithdrawal = function() {
   var cfg = (CHAIN_MATRIX[asset] || CHAIN_MATRIX.USDT)[idx] || (CHAIN_MATRIX[asset] || CHAIN_MATRIX.USDT)[0];
   var dest = document.getElementById("wdrDestAddr").value.trim();
   var amt = parseFloat(document.getElementById("wdrAmountInput").value) || 0;
-  var pin = document.getElementById("wdrPinInput").value.trim();
   var avail = getAssetBalance(asset);
 
   var box = document.getElementById("wdrGatewayLiveBox");
@@ -251,19 +250,6 @@ window.processSingleClickWithdrawal = function() {
     bar.style.width = "0%";
     details.textContent = check.reason;
     showToast("Blocked: Invalid Recipient Address!");
-    return;
-  }
-
-  var wallets = EQX_AUTH.loadWallets();
-  var prof = wallets.find(function(w) { return w.address === S.addr; });
-  var expPin = prof ? prof.pinHash : EQX_AUTH.computeAuthHash("PIN_V2", "482910", S.addr);
-  if (!pin || pin.length !== 6 || EQX_AUTH.computeAuthHash("PIN_V2", pin, S.addr) !== expPin) {
-    title.style.color = "var(--error)";
-    title.textContent = "2FA PIN Verification Failed!";
-    pct.textContent = "PIN_ERROR";
-    bar.style.width = "0%";
-    details.textContent = "Enter your valid 6-digit Security PIN to build TransactionPlan.";
-    showToast("Invalid 6-Digit PIN!");
     return;
   }
 
@@ -288,69 +274,32 @@ window.processSingleClickWithdrawal = function() {
   };
 
   title.style.color = "var(--gold)";
-  title.textContent = "EQUINOX PRE-SIGN SIMULATION (Status: pending_confirmation)";
-  pct.textContent = "AWAITING_SIGNATURE";
-  bar.style.width = "50%";
+  title.textContent = "PREVIEW ONLY - NOT SIGNED OR SENT";
+  pct.textContent = "NOT_SENT";
+  bar.style.width = "0%";
   details.innerHTML =
     '<div style="background:#0c1422;border:1px solid var(--gold);border-radius:8px;padding:10px;margin-top:4px;">' +
       '<div>\u2022 <b>Sender Balance Change (MINUS):</b> <span style="color:var(--error)">-' + amt.toFixed(5) + ' ' + asset + '</span></div>' +
       '<div>\u2022 <b>Recipient Net Arrival (PLUS):</b> <span style="color:var(--success)">+' + netReceive.toFixed(5) + ' ' + asset + '</span> &rarr; ' + dest + '</div>' +
       '<div>\u2022 <b>Remaining Change Output:</b> ' + changeAfter.toFixed(5) + ' ' + asset + '</div>' +
-      '<div>\u2022 <b>Pre-Image Signing Hash:</b> <span style="color:var(--accent-teal)">' + preImageHash.substring(0, 30) + '...</span></div>' +
-      '<div style="display:flex;gap:8px;margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.1);">' +
-        '<input class="input-box" id="wdrKeystorePassInput" type="password" placeholder="Enter Keystore Password to Sign..." style="margin-bottom:0;flex:1;" />' +
-        '<button type="button" class="q-btn success" onclick="confirmAndSignEquinoxWithdrawal()">2. Approve &amp; Sign Tx</button>' +
-        '<button type="button" class="del-btn" onclick="cancelEquinoxWithdrawalPlan()">Cancel</button>' +
-      '</div>' +
+      '<div style="color:var(--error);margin-top:8px;">Preview only. Transaction signing and broadcast are unavailable; no transaction will be sent.</div>' +
+      '<button type="button" class="del-btn" style="margin-top:8px;" onclick="cancelEquinoxWithdrawalPlan()">Close preview</button>' +
     '</div>';
-  showToast("Simulation Ready: Enter Keystore Password to Sign!");
+  showToast("Preview only; no transaction was sent.");
 };
 
-// STEP 2 (confirmed: true): Keystore Decryption -> Offline Sign -> RAM Zeroize -> Broadcast
 window.confirmAndSignEquinoxWithdrawal = function() {
-  var plan = EQX_WALLET_ENGINE.pendingPlan;
-  if (!plan) return;
-  var passEl = document.getElementById("wdrKeystorePassInput");
-  var pass = passEl ? passEl.value : "";
-  var wallets = EQX_AUTH.loadWallets();
-  var prof = wallets.find(function(w) { return w.address === S.addr; });
-
-  if (!prof || !pass || EQX_AUTH.computeAuthHash("PASS_V2", pass, prof.address) !== prof.passHash) {
-    showToast("Signing Aborted: Incorrect Keystore Password!");
-    return;
-  }
-
-  var seed = EQX_AUTH.decryptSeedWithPassword(prof.encryptedSeedHex, pass, prof.address);
-  var sigBytes = EQX_QR.sha256dBytes("EQX_SIGN_V2:" + seed + ":" + plan.preImageHash);
-  var sigHex = EQX_QR.bytesToHex(sigBytes);
-  seed = "\0\0\0\0\0\0\0\0";
-  if (passEl) passEl.value = "";
-
-  var txId = "0x" + EQX_QR.bytesToHex(EQX_QR.sha256dBytes(plan.preImageHash + ":" + sigHex));
-  deductAssetBalance(plan.asset, plan.gross);
   EQX_WALLET_ENGINE.pendingPlan = null;
-
-  document.getElementById("wdrStageTitle").style.color = "var(--success)";
-  document.getElementById("wdrStageTitle").textContent = "Transaction Signed & Broadcasted (-" + plan.gross + " " + plan.asset + ")";
-  document.getElementById("wdrStagePct").textContent = "CONFIRMED \u2713";
-  document.getElementById("wdrProgressBar").style.width = "100%";
-  document.getElementById("wdrStageDetails").textContent =
-    "Network: " + plan.cfg.name + " | Recipient: " + plan.dest + "\n" +
-    "Net Sent: " + plan.net.toFixed(5) + " " + plan.asset + " (Fee: " + plan.fee + " " + plan.asset + ")\n" +
-    "Signature: 0x" + sigHex.substring(0, 40) + "... (RAM Zeroized \u2713)\n" +
-    "TxID: " + txId;
-
-  var tbody = document.getElementById("walletLedgerBody");
-  if (tbody) {
-    tbody.innerHTML =
-      '<tr><td>' + txId.substring(0, 14) + '...</td><td>SEND (SIGNED)</td><td>' + plan.asset + ' (' + plan.cfg.id + ')</td><td>' +
-      plan.dest.substring(0, 14) + '...</td><td>-' + plan.gross + ' ' + plan.asset +
-      '</td><td style="color:var(--success)">SIGNED \u2713</td><td><button class="del-btn" onclick="this.closest(\'tr\').remove()">Delete</button></td></tr>' +
-      tbody.innerHTML;
-  }
-  updateAllUI();
-  window.onWithdrawChainChange();
-  showToast("Signed & Sent " + plan.net.toFixed(4) + " " + plan.asset + "!");
+  var title = document.getElementById("wdrStageTitle");
+  var pct = document.getElementById("wdrStagePct");
+  var bar = document.getElementById("wdrProgressBar");
+  var details = document.getElementById("wdrStageDetails");
+  title.style.color = "var(--error)";
+  title.textContent = "Transaction unavailable";
+  pct.textContent = "NOT_SENT";
+  bar.style.width = "0%";
+  details.textContent = "This desktop client cannot sign or broadcast transactions. No transaction was sent and no balance was changed.";
+  showToast("Transaction unavailable; no transaction was sent.");
 };
 
 window.cancelEquinoxWithdrawalPlan = function() {

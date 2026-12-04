@@ -4,7 +4,7 @@
 // Features: /24 & IPv6 Subnet Sybil/Eclipse Defense, Seed Node Immunity, Zero-ID Rejection,
 // and Outlier-Filtered Sync Peer Selection (Anti-u64::MAX Sync Hijacking).
 
-use crate::config::DEFAULT_P2P_PORT;
+use crate::config::{NetworkConfig, DEFAULT_P2P_PORT};
 use crate::crypto::hash::{constant_time_eq, sha256d, Hash256, ZERO_HASH};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -266,6 +266,10 @@ impl PeerDiscovery {
     /// ডিফল্ট পোর্টসহ লোকাল লিসেন অ্যাড্রেস ফরম্যাট করে
     pub fn default_listen_addr(ip: &str) -> String {
         format!("{}:{}", ip.trim(), DEFAULT_P2P_PORT)
+    }
+
+    pub fn default_listen_addr_for_network(ip: &str, config: &NetworkConfig) -> String {
+        format!("{}:{}", ip.trim(), config.p2p_port)
     }
 }
 

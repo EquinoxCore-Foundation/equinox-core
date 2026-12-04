@@ -1,0 +1,15 @@
+{
+  "name": "equinox-desktop-wallet-crypto",
+  "private": true,
+  "scripts": {
+    "build:wallet-crypto": "esbuild src/js/wallet-crypto-entry.js --bundle --platform=browser --target=es2020 --format=iife --outfile=src/js/wallet-crypto.bundle.js",
+    "test": "npm run build:wallet-crypto && node --test"
+  },
+  "dependencies": {
+    "bip39": "^3.1.0",
+    "ethers": "^6.14.4"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

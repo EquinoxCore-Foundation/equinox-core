@@ -25,15 +25,15 @@ pub mod storage;
 pub mod wallet;
 
 use crate::config::{
-    CHAIN_ID, DAA_AVERAGING_WINDOW, DEFAULT_P2P_PORT, DEFAULT_RPC_PORT, MAX_SUPPLY,
-    PROTOCOL_VERSION, SYMBOL, TOKEN_NAME,
+    Network, NetworkConfig, DAA_AVERAGING_WINDOW, MAX_SUPPLY, PROTOCOL_VERSION, SYMBOL,
+    TOKEN_NAME,
 };
 use crate::consensus::fork_choice::ForkResolver;
-use crate::consensus::pow::{ProofOfWorkEngine, DEFAULT_INITIAL_DIFFICULTY_BITS};
+use crate::consensus::pow::ProofOfWorkEngine;
 use crate::consensus::royalty::ProtocolRoyaltyEngine;
 use crate::consensus::tokenomics::TokenomicsEngine;
 use crate::consensus::validator::ConsensusValidator;
-use crate::crypto::hash::{sha256d, Hash256};
+use crate::crypto::hash::{constant_time_eq, sha256d, Hash256};
 use crate::dex::LiquidityPool;
 use crate::gui_wallet::GuiWalletApp;
 use crate::mempool::pool::Mempool;
@@ -49,7 +49,7 @@ use crate::rpc::rpc_server::{RpcServer, RpcSharedState};
 use crate::state::snapshot::ChainstateSnapshot;
 use crate::state::utxo_set::UtxoSet;
 use crate::storage::flatfile::FlatFileStorage;
-use crate::wallet::address::{derive_deterministic_genesis_address, is_valid_address};
+use crate::wallet::address::is_valid_address_for_network;
 use crate::wallet::manager::WalletManager;
 
 use std::collections::HashSet;
@@ -67,6 +67,7 @@ static ACTIVE_P2P_THREADS: AtomicUsize = AtomicUsize::new(0);
 const MAX_CONCURRENT_P2P_THREADS: usize = 64;
 
 pub struct EquinoxNodeEngine {
+    pub network_config: NetworkConfig,
     pub network_mode: String,
     pub data_dir: PathBuf,
     pub chainstate_path: PathBuf,
@@ -86,12 +87,30 @@ pub struct EquinoxNodeEngine {
 
 impl EquinoxNodeEngine {
     pub fn initialize<P: AsRef<Path>>(data_dir: P) -> Result<Self, String> {
-        Self::initialize_with_mode(data_dir, "MAINNET")
+        Self::initialize_with_config(data_dir, NetworkConfig::mainnet())
+    }
+
+    pub fn initialize_for_network(network: Network) -> Result<Self, String> {
+        let config = NetworkConfig::for_network(network);
+        let dir = config.data_dir.clone();
+        Self::initialize_with_config(dir, config)
     }
 
     pub fn create_master_wallet_files<P: AsRef<Path>>(
         data_dir: P,
         password: &str,
+    ) -> Result<(String, String, String, String), String> {
+        Self::create_master_wallet_files_for_network(
+            data_dir,
+            password,
+            &NetworkConfig::default(),
+        )
+    }
+
+    pub fn create_master_wallet_files_for_network<P: AsRef<Path>>(
+        data_dir: P,
+        password: &str,
+        config: &NetworkConfig,
     ) -> Result<(String, String, String, String), String> {
         let base_dir = data_dir.as_ref().to_path_buf();
         if !base_dir.exists() {
@@ -103,10 +122,10 @@ impl EquinoxNodeEngine {
         let (mut manager, mnemonic_phrase) =
             WalletManager::create_new_24_words(&wallet_path, password)?;
 
-        let owner_addr = manager.get_address(0, 0)?;
-        let liquidity_addr = manager.get_address(0, 1)?;
-        let marketing_addr = manager.get_address(0, 2)?;
-        let reserve_addr = manager.get_address(0, 3)?;
+        let owner_addr = manager.get_address_for_network(0, 0, config)?;
+        let liquidity_addr = manager.get_address_for_network(0, 1, config)?;
+        let marketing_addr = manager.get_address_for_network(0, 2, config)?;
+        let reserve_addr = manager.get_address_for_network(0, 3, config)?;
 
         manager.scrub_mnemonic_from_ram();
 
@@ -134,26 +153,26 @@ impl EquinoxNodeEngine {
         Ok((owner_addr, liquidity_addr, marketing_addr, reserve_addr))
     }
 
-    fn resolve_genesis_vault_addresses(base_dir: &Path) -> (String, String, String, String) {
+    fn resolve_genesis_vault_addresses(
+        base_dir: &Path,
+        config: &NetworkConfig,
+    ) -> (String, String, String, String) {
         let genesis_addr_file = base_dir.join("genesis_owner_address.txt");
         let vaults_file = base_dir.join("genesis_vault_addresses.txt");
 
+        let (default_owner, mut liquidity_addr, mut marketing_addr, mut reserve_addr) =
+            config.genesis_vault_addresses();
+
         let owner_addr = if let Ok(custom_addr) = fs::read_to_string(&genesis_addr_file) {
             let trimmed = custom_addr.trim().to_string();
-            if is_valid_address(&trimmed) {
+            if is_valid_address_for_network(&trimmed, config.network) {
                 trimmed
             } else {
-                derive_deterministic_genesis_address("EQX_MAINNET_OWNER_VAULT")
+                default_owner
             }
         } else {
-            derive_deterministic_genesis_address("EQX_MAINNET_OWNER_VAULT")
+            default_owner
         };
-
-        let mut liquidity_addr =
-            derive_deterministic_genesis_address("EQX_EXCHANGE_LIQUIDITY_VAULT");
-        let mut marketing_addr =
-            derive_deterministic_genesis_address("EQX_MARKETING_AND_DEV_VAULT");
-        let mut reserve_addr = derive_deterministic_genesis_address("EQX_ECOSYSTEM_RESERVE_VAULT");
 
         if let Ok(vaults_raw) = fs::read_to_string(&vaults_file) {
             let lines: Vec<&str> = vaults_raw
@@ -162,9 +181,9 @@ impl EquinoxNodeEngine {
                 .filter(|l| !l.is_empty())
                 .collect();
             if lines.len() >= 3
-                && is_valid_address(lines[0])
-                && is_valid_address(lines[1])
-                && is_valid_address(lines[2])
+                && is_valid_address_for_network(lines[0], config.network)
+                && is_valid_address_for_network(lines[1], config.network)
+                && is_valid_address_for_network(lines[2], config.network)
             {
                 liquidity_addr = lines[0].to_string();
                 marketing_addr = lines[1].to_string();
@@ -179,6 +198,14 @@ impl EquinoxNodeEngine {
         data_dir: P,
         network_mode: &str,
     ) -> Result<Self, String> {
+        let network = Network::from_str_name(network_mode)?;
+        Self::initialize_with_config(data_dir, NetworkConfig::for_network(network))
+    }
+
+    pub fn initialize_with_config<P: AsRef<Path>>(
+        data_dir: P,
+        network_config: NetworkConfig,
+    ) -> Result<Self, String> {
         let base_dir = data_dir.as_ref().to_path_buf();
         let blocks_dir = base_dir.join("blocks");
         let chainstate_path = base_dir.join("chainstate.dat");
@@ -191,9 +218,9 @@ impl EquinoxNodeEngine {
         }
 
         let (owner_addr, liquidity_addr, marketing_addr, reserve_addr) =
-            Self::resolve_genesis_vault_addresses(&base_dir);
+            Self::resolve_genesis_vault_addresses(&base_dir, &network_config);
 
-        let mut storage = FlatFileStorage::open(&blocks_dir)
+        let mut storage = FlatFileStorage::open_with_network(&blocks_dir, &network_config)
             .map_err(|e| format!("ব্লক স্টোরেজ খুলতে ব্যর্থ: {}", e))?;
 
         let mut utxo_set = UtxoSet::new();
@@ -202,24 +229,26 @@ impl EquinoxNodeEngine {
         let fork_resolver: ForkResolver;
 
         if storage.total_stored_blocks() == 0 {
-            let mut genesis_block = Block::genesis(
+            let mut genesis_block = Block::genesis_for_network(
+                &network_config,
                 &owner_addr,
                 &liquidity_addr,
                 &marketing_addr,
                 &reserve_addr,
             );
-            genesis_block.header.difficulty_target = DEFAULT_INITIAL_DIFFICULTY_BITS;
+            genesis_block.header.difficulty_target = network_config.initial_difficulty_bits;
 
             if !genesis_block.mine(Some(5_000_000)) {
                 return Err("জেনেসিস ব্লক প্রুফ-অফ-ওয়ার্ক মাইনিং ব্যর্থ হয়েছে".to_string());
             }
 
-            let outcome = ConsensusValidator::validate_and_apply_block(
+            let outcome = ConsensusValidator::validate_and_apply_block_for_network(
                 &genesis_block,
                 None,
                 &mut utxo_set,
                 &mut spent_key_images,
                 0,
+                &network_config,
             )?;
 
             current_total_supply = outcome.new_total_supply_atomic;
@@ -233,13 +262,14 @@ impl EquinoxNodeEngine {
                 &spent_key_images,
                 0,
             )?;
-            fork_resolver = ForkResolver::new(genesis_block.header);
+            fork_resolver = ForkResolver::new_for_network(genesis_block.header, &network_config);
         } else {
             let genesis_block = storage
                 .read_block_by_height(0)
                 .map_err(|e| format!("ডিস্ক থেকে জেনেসিস ব্লক (#0) রিড ব্যর্থ: {}", e))?;
 
-            let mut resolver = ForkResolver::new(genesis_block.header.clone());
+            let mut resolver =
+                ForkResolver::new_for_network(genesis_block.header.clone(), &network_config);
             let latest_height = storage.latest_stored_height().unwrap_or(0);
             let mut snapshot_loaded = false;
 
@@ -275,12 +305,13 @@ impl EquinoxNodeEngine {
                                 for h in (snap_height + 1)..=latest_height {
                                     match storage.read_block_by_height(h) {
                                         Ok(blk) => {
-                                            match ConsensusValidator::validate_and_apply_block(
+                                            match ConsensusValidator::validate_and_apply_block_for_network(
                                                 &blk,
                                                 prev_hdr.as_ref(),
                                                 &mut temp_utxo,
                                                 &mut temp_ki,
                                                 temp_supply,
+                                                &network_config,
                                             ) {
                                                 Ok(outcome) => {
                                                     temp_supply = outcome.new_total_supply_atomic;
@@ -322,7 +353,10 @@ impl EquinoxNodeEngine {
                 utxo_set = UtxoSet::new();
                 spent_key_images.clear();
                 current_total_supply = 0;
-                resolver = ForkResolver::new(genesis_block.header.clone());
+                resolver = ForkResolver::new_for_network(
+                    genesis_block.header.clone(),
+                    &network_config,
+                );
 
                 let mut prev_header = None;
                 for h in 0..=latest_height {
@@ -330,12 +364,13 @@ impl EquinoxNodeEngine {
                         .read_block_by_height(h)
                         .map_err(|e| format!("ব্লক #{} ডিস্ক থেকে রিড ব্যর্থ: {}", h, e))?;
 
-                    let outcome = ConsensusValidator::validate_and_apply_block(
+                    let outcome = ConsensusValidator::validate_and_apply_block_for_network(
                         &blk,
                         prev_header.as_ref(),
                         &mut utxo_set,
                         &mut spent_key_images,
                         current_total_supply,
+                        &network_config,
                     )?;
 
                     current_total_supply = outcome.new_total_supply_atomic;
@@ -356,13 +391,15 @@ impl EquinoxNodeEngine {
         }
 
         let tip_state = fork_resolver.current_state();
-        let mut rpc_state = RpcSharedState::new(
+        let mut rpc_state = RpcSharedState::new_with_network(
             utxo_set,
-            Mempool::new(),
+            Mempool::with_network(&network_config),
             Some(storage),
             tip_state.height,
             tip_state.finalized_height,
             0,
+            network_config.clone(),
+            base_dir.clone(),
         );
 
         if let Ok(loaded_dex) = LiquidityPool::load_from_file(&dex_state_path) {
@@ -376,14 +413,16 @@ impl EquinoxNodeEngine {
         let local_node_id = sha256d(base_dir.to_string_lossy().as_bytes());
 
         let peer_discovery = Arc::new(Mutex::new(PeerDiscovery::new(local_node_id, now_ts)));
-        let peer_manager = Arc::new(Mutex::new(PeerManager::new()));
+        let peer_manager = Arc::new(Mutex::new(PeerManager::with_network(network_config.clone())));
         let sync_engine = Arc::new(Mutex::new(BlockSyncEngine::new()));
         let fork_resolver_arc = Arc::new(Mutex::new(fork_resolver));
         let spent_ki_arc = Arc::new(Mutex::new(spent_key_images));
         let gui_controller = GuiWalletApp::new(&wallet_path, Arc::clone(&shared_state));
+        let network_mode = network_config.network.as_str().to_ascii_uppercase();
 
         Ok(Self {
-            network_mode: network_mode.to_string(),
+            network_config,
+            network_mode,
             data_dir: base_dir,
             chainstate_path,
             dex_state_path,
@@ -403,7 +442,11 @@ impl EquinoxNodeEngine {
 
     pub fn generate_fresh_master_wallet(&mut self, password: &str) -> Result<(), String> {
         let (owner_addr, liquidity_addr, marketing_addr, reserve_addr) =
-            Self::create_master_wallet_files(&self.data_dir, password)?;
+            Self::create_master_wallet_files_for_network(
+                &self.data_dir,
+                password,
+                &self.network_config,
+            )?;
         self.genesis_owner_address = owner_addr.clone();
 
         let current_height = self
@@ -413,13 +456,14 @@ impl EquinoxNodeEngine {
             .unwrap_or(0);
 
         if current_height == 0 {
-            let mut genesis_block = Block::genesis(
+            let mut genesis_block = Block::genesis_for_network(
+                &self.network_config,
                 &owner_addr,
                 &liquidity_addr,
                 &marketing_addr,
                 &reserve_addr,
             );
-            genesis_block.header.difficulty_target = DEFAULT_INITIAL_DIFFICULTY_BITS;
+            genesis_block.header.difficulty_target = self.network_config.initial_difficulty_bits;
 
             if !genesis_block.mine(Some(5_000_000)) {
                 return Err("নতুন ওয়ালেটের জন্য জেনেসিস ব্লক মাইনিং ব্যর্থ হয়েছে".to_string());
@@ -427,12 +471,13 @@ impl EquinoxNodeEngine {
 
             let mut new_utxos = UtxoSet::new();
             let mut new_ki: HashSet<Hash256> = HashSet::new();
-            let outcome = ConsensusValidator::validate_and_apply_block(
+            let outcome = ConsensusValidator::validate_and_apply_block_for_network(
                 &genesis_block,
                 None,
                 &mut new_utxos,
                 &mut new_ki,
                 0,
+                &self.network_config,
             )?;
 
             let blocks_dir = self.data_dir.join("blocks");
@@ -451,7 +496,7 @@ impl EquinoxNodeEngine {
 
             st.storage = None;
             let _ = fs::remove_dir_all(&blocks_dir);
-            let mut fresh_storage = FlatFileStorage::open(&blocks_dir)
+            let mut fresh_storage = FlatFileStorage::open_with_network(&blocks_dir, &self.network_config)
                 .map_err(|e| format!("স্টোরেজ পুনরায় খুলতে ব্যর্থ: {}", e))?;
             fresh_storage
                 .append_block(&genesis_block)
@@ -468,7 +513,7 @@ impl EquinoxNodeEngine {
             st.storage = Some(fresh_storage);
             st.best_height = 0;
             st.finalized_height = 0;
-            *fr = ForkResolver::new(genesis_block.header);
+            *fr = ForkResolver::new_for_network(genesis_block.header, &self.network_config);
             *ki = new_ki;
             self.current_total_supply = outcome.new_total_supply_atomic;
         }
@@ -486,7 +531,7 @@ impl EquinoxNodeEngine {
     pub fn start_p2p_server_background(&self, bind_addr: Option<&str>) -> Result<String, String> {
         let addr_str = bind_addr
             .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("0.0.0.0:{}", DEFAULT_P2P_PORT));
+            .unwrap_or_else(|| format!("0.0.0.0:{}", self.network_config.p2p_port));
 
         let listener = TcpListener::bind(&addr_str)
             .map_err(|e| format!("P2P পোর্ট ({}) বাইন্ড ব্যর্থ: {}", addr_str, e))?;
@@ -504,6 +549,7 @@ impl EquinoxNodeEngine {
         let sync_clone = Arc::clone(&self.sync_engine);
         let chainstate_path = self.chainstate_path.clone();
         let node_id = self.local_node_id;
+        let net_cfg = self.network_config.clone();
 
         // ১. ইনবাউন্ড P2P লিসেনার থ্রেড
         thread::spawn(move || {
@@ -523,10 +569,11 @@ impl EquinoxNodeEngine {
                     let ki = Arc::clone(&ki_clone);
                     let se = Arc::clone(&sync_clone);
                     let cs_path = chainstate_path.clone();
+                    let cfg = net_cfg.clone();
 
                     thread::spawn(move || {
                         let _ = Self::handle_incoming_p2p_stream(
-                            stream, node_id, cs_path, pm, pd, ss, fr, ki, se,
+                            stream, node_id, cs_path, cfg, pm, pd, ss, fr, ki, se,
                         );
                         ACTIVE_P2P_THREADS.fetch_sub(1, Ordering::SeqCst);
                     });
@@ -537,6 +584,7 @@ impl EquinoxNodeEngine {
         // ২. ব্যাকগ্রাউন্ড RPC-to-P2P রিলে ও অ্যাক্টিভ সিঙ্ক ওয়ার্কার থ্রেড
         let ss_worker = Arc::clone(&self.shared_state);
         let pm_worker = Arc::clone(&self.peer_manager);
+        let relay_magic = self.network_config.magic_bytes;
         thread::spawn(move || loop {
             thread::sleep(Duration::from_secs(2));
             let pending_txs: Vec<Transaction> = {
@@ -554,7 +602,10 @@ impl EquinoxNodeEngine {
                     .unwrap_or_default();
 
                 for tx in pending_txs {
-                    if let Ok(frame) = PeerManager::encode_wire_frame(&P2PMessage::RelayTransaction(tx)) {
+                    if let Ok(frame) = PeerManager::encode_wire_frame_with_magic(
+                        &P2PMessage::RelayTransaction(tx),
+                        relay_magic,
+                    ) {
                         for addr in &targets {
                             if let Ok(sock) = addr.parse::<SocketAddr>() {
                                 if let Ok(mut s) = TcpStream::connect_timeout(&sock, Duration::from_secs(2)) {
@@ -576,6 +627,7 @@ impl EquinoxNodeEngine {
         mut stream: TcpStream,
         local_node_id: Hash256,
         chainstate_path: PathBuf,
+        network_config: NetworkConfig,
         peer_manager: Arc<Mutex<PeerManager>>,
         peer_discovery: Arc<Mutex<PeerDiscovery>>,
         shared_state: Arc<Mutex<RpcSharedState>>,
@@ -604,27 +656,67 @@ impl EquinoxNodeEngine {
             return Ok(());
         }
 
+        // 1. Immediately verify network magic bytes before allocating payload buffer to block cross-network or bogus packets
+        if !constant_time_eq(&header_buf[0..4], &network_config.magic_bytes) {
+            if let Ok(mut pm) = peer_manager.lock() {
+                pm.penalize_peer(&peer_addr, crate::network::banman::MisbehaviorReason::InvalidMagicBytes, now);
+            }
+            return Err("Invalid network magic bytes (peer penalized)".to_string());
+        }
+
         let mut len_bytes = [0u8; 4];
         len_bytes.copy_from_slice(&header_buf[4..8]);
         let payload_len = u32::from_le_bytes(len_bytes) as usize;
 
         if payload_len == 0 || payload_len > MAX_P2P_MESSAGE_BYTES {
+            if let Ok(mut pm) = peer_manager.lock() {
+                pm.penalize_peer(&peer_addr, crate::network::banman::MisbehaviorReason::MalformedMessage, now);
+            }
             return Err("P2P পেলোড সাইজ সীমার বাইরে".to_string());
         }
 
         let mut full_frame = Vec::with_capacity(WIRE_HEADER_BYTES + payload_len);
         full_frame.extend_from_slice(&header_buf);
         let mut payload_buf = vec![0u8; payload_len];
-        stream
-            .read_exact(&mut payload_buf)
-            .map_err(|e| e.to_string())?;
+
+        // 2. Anti-Slowloris Guard: enforce strict 15-second overall wall-clock deadline on entire payload delivery
+        let p2p_deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut total_read = 0usize;
+        while total_read < payload_len {
+            if std::time::Instant::now() > p2p_deadline {
+                if let Ok(mut pm) = peer_manager.lock() {
+                    pm.penalize_peer(&peer_addr, crate::network::banman::MisbehaviorReason::SpammingOrRateLimit, now);
+                }
+                return Err("P2P read timeout: Slowloris payload starvation prevented".to_string());
+            }
+            let n = match stream.read(&mut payload_buf[total_read..]) {
+                Ok(0) => return Err("Unexpected EOF reading P2P payload".to_string()),
+                Ok(bytes) => bytes,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            total_read += n;
+        }
         full_frame.extend_from_slice(&payload_buf);
 
-        let incoming_msg =
-            PeerManager::decode_wire_frame(&full_frame).map_err(|e| e.to_string())?;
+        let incoming_msg = match PeerManager::decode_wire_frame_with_magic(
+            &full_frame,
+            network_config.magic_bytes,
+        ) {
+            Ok(msg) => msg,
+            Err(e) => {
+                if let Ok(mut pm) = peer_manager.lock() {
+                    pm.penalize_peer(&peer_addr, crate::network::banman::MisbehaviorReason::MalformedMessage, now);
+                }
+                return Err(e.to_string());
+            }
+        };
 
         let response_opt: Option<P2PMessage> = match incoming_msg {
             P2PMessage::Version {
+                chain_id,
                 best_height,
                 finalized_checkpoint,
                 listen_port,
@@ -632,17 +724,27 @@ impl EquinoxNodeEngine {
             } => {
                 let active_count = {
                     let mut pm = peer_manager.lock().map_err(|_| "PM lock error")?;
-                    pm.complete_handshake(&peer_addr, best_height, finalized_checkpoint, now);
+                    pm.validate_handshake_version(
+                        &peer_addr,
+                        chain_id,
+                        best_height,
+                        finalized_checkpoint,
+                        now,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    // Anti-Reflection: Do not directly register unverified listen_port as an outbound broadcast target; route through discovery instead
                     if listen_port > 0 {
                         let listen_sock = format!("{}:{}", peer_ip, listen_port);
                         if listen_sock != peer_addr {
-                            let _ = pm.register_peer(&listen_sock, PeerDirection::Outbound, now);
-                            pm.complete_handshake(
-                                &listen_sock,
-                                best_height,
-                                finalized_checkpoint,
-                                now,
-                            );
+                            if let Ok(mut pd) = peer_discovery.lock() {
+                                pd.add_or_update_peer(crate::network::discovery::PeerNodeInfo {
+                                    node_id: sha256d(listen_sock.as_bytes()),
+                                    socket_addr: listen_sock,
+                                    last_seen: now,
+                                    best_height,
+                                    is_seed: false,
+                                });
+                            }
                         }
                     }
                     pm.active_peer_count()
@@ -659,10 +761,11 @@ impl EquinoxNodeEngine {
 
                 Some(P2PMessage::Version {
                     protocol_version: PROTOCOL_VERSION,
+                    chain_id: network_config.chain_id,
                     best_height: tip.height,
                     finalized_checkpoint: tip.finalized_height,
                     node_id: local_node_id,
-                    listen_port: DEFAULT_P2P_PORT,
+                    listen_port: network_config.p2p_port,
                 })
             }
             P2PMessage::Ping(nonce) => Some(P2PMessage::Pong(nonce)),
@@ -680,7 +783,10 @@ impl EquinoxNodeEngine {
                 let fr = fork_resolver.lock().map_err(|_| "FR lock")?;
                 let mut headers = Vec::new();
                 let limit = (max_count as u64).min(500);
-                for h in start_height..start_height.saturating_add(limit) {
+                let end_height = start_height
+                    .checked_add(limit)
+                    .ok_or_else(|| "Requested header range overflow".to_string())?;
+                for h in start_height..end_height {
                     if let Some(hdr) = fr.headers_by_height.get(&h) {
                         headers.push(hdr.clone());
                     } else {
@@ -713,46 +819,70 @@ impl EquinoxNodeEngine {
                     now,
                 ) {
                     Ok(Some(reconstructed_block)) => {
-                        let parent_h = reconstructed_block.header.height.saturating_sub(1);
-                        let parent_hdr = fr.headers_by_height.get(&parent_h).cloned();
+                        let expected_height = st
+                            .best_height
+                            .checked_add(1)
+                            .ok_or_else(|| "Canonical block height overflow".to_string())?;
+                        if reconstructed_block.header.height != expected_height {
+                            return Err(
+                                "Refusing to apply a block that does not extend the UTXO state tip"
+                                    .to_string(),
+                            );
+                        }
+                        let parent_hdr = fr
+                            .headers_by_height
+                            .get(&st.best_height)
+                            .cloned()
+                            .ok_or_else(|| "Canonical UTXO parent header is missing".to_string())?;
+                        if reconstructed_block.header.prev_block_hash != parent_hdr.hash() {
+                            return Err(
+                                "Refusing to apply a block whose parent differs from the UTXO state tip"
+                                    .to_string(),
+                            );
+                        }
+
                         let mut staged_utxos = st.utxo_set.clone();
                         let mut staged_ki = ki.clone();
-                        let current_supply = staged_utxos.verify_supply_invariant().unwrap_or(0);
+                        let current_supply = staged_utxos.verify_supply_invariant()?;
 
-                        if let Ok(_outcome) = ConsensusValidator::validate_and_apply_block(
+                        let _outcome = ConsensusValidator::validate_and_apply_block_for_network(
                             &reconstructed_block,
-                            parent_hdr.as_ref(),
+                            Some(&parent_hdr),
                             &mut staged_utxos,
                             &mut staged_ki,
                             current_supply,
-                        ) {
-                            let mut disk_ok = true;
-                            if let Some(storage) = &mut st.storage {
-                                if storage.append_block(&reconstructed_block).is_err() {
-                                    disk_ok = false;
-                                }
-                            }
-                            if disk_ok
-                                && ChainstateSnapshot::save_full_state(
-                                    &chainstate_path,
-                                    &staged_utxos.utxos,
-                                    &staged_ki,
-                                    reconstructed_block.header.height,
-                                )
-                                .is_ok()
-                                && fr
-                                    .append_to_main_chain(reconstructed_block.header.clone())
-                                    .is_ok()
-                            {
-                                st.utxo_set = staged_utxos;
-                                *ki = staged_ki;
-                                st.mempool
-                                    .remove_confirmed_block_transactions(&reconstructed_block);
-                                let new_tip = fr.current_state();
-                                st.best_height = new_tip.height;
-                                st.finalized_height = new_tip.finalized_height;
-                            }
+                            &network_config,
+                        )?;
+                        let mut staged_fr = fr.clone();
+                        if staged_fr
+                            .append_to_main_chain(reconstructed_block.header.clone())
+                            .is_err()
+                        {
+                            return Err(
+                                "Refusing to change canonical headers without a valid UTXO transition"
+                                    .to_string(),
+                            );
                         }
+
+                        if let Some(storage) = &mut st.storage {
+                            storage
+                                .append_block(&reconstructed_block)
+                                .map_err(|e| format!("Failed to persist accepted block: {}", e))?;
+                        }
+                        ChainstateSnapshot::save_full_state(
+                            &chainstate_path,
+                            &staged_utxos.utxos,
+                            &staged_ki,
+                            reconstructed_block.header.height,
+                        )?;
+                        *fr = staged_fr;
+                        st.utxo_set = staged_utxos;
+                        *ki = staged_ki;
+                        st.mempool
+                            .remove_confirmed_block_transactions(&reconstructed_block);
+                        let new_tip = fr.current_state();
+                        st.best_height = new_tip.height;
+                        st.finalized_height = new_tip.finalized_height;
                         None
                     }
                     Ok(None) => None,
@@ -763,7 +893,10 @@ impl EquinoxNodeEngine {
         };
 
         if let Some(reply_msg) = response_opt {
-            if let Ok(encoded_reply) = PeerManager::encode_wire_frame(&reply_msg) {
+            if let Ok(encoded_reply) = PeerManager::encode_wire_frame_with_magic(
+                &reply_msg,
+                network_config.magic_bytes,
+            ) {
                 let _ = stream.write_all(&encoded_reply);
                 let _ = stream.flush();
             }
@@ -773,7 +906,9 @@ impl EquinoxNodeEngine {
     }
 
     pub fn broadcast_p2p_message(&self, msg: &P2PMessage) -> usize {
-        let Ok(encoded_frame) = PeerManager::encode_wire_frame(msg) else {
+        let Ok(encoded_frame) =
+            PeerManager::encode_wire_frame_with_magic(msg, self.network_config.magic_bytes)
+        else {
             return 0;
         };
 
@@ -788,7 +923,11 @@ impl EquinoxNodeEngine {
             let parsed_sock: Option<SocketAddr> = addr
                 .parse::<SocketAddr>()
                 .ok()
-                .or_else(|| format!("{}:{}", addr, DEFAULT_P2P_PORT).parse().ok());
+                .or_else(|| {
+                    format!("{}:{}", addr, self.network_config.p2p_port)
+                        .parse()
+                        .ok()
+                });
 
             if let Some(sock_addr) = parsed_sock {
                 if let Ok(mut stream) =
@@ -807,7 +946,7 @@ impl EquinoxNodeEngine {
 
     pub fn mine_next_block(&mut self, miner_address: &str) -> Result<Block, String> {
         let clean_miner = miner_address.trim();
-        if !is_valid_address(clean_miner) {
+        if !is_valid_address_for_network(clean_miner, self.network_config.network) {
             return Err(format!("অবৈধ মাইনার ওয়ালেট অ্যাড্রেস: {}", clean_miner));
         }
 
@@ -817,7 +956,10 @@ impl EquinoxNodeEngine {
                 .lock()
                 .map_err(|_| "ফর্ক রিজলভার লক ত্রুটি".to_string())?;
             let tip = resolver.current_state();
-            let next_h = tip.height.saturating_add(1);
+            let next_h = tip
+                .height
+                .checked_add(1)
+                .ok_or_else(|| "Block height overflow".to_string())?;
             let parent = resolver
                 .headers_by_height
                 .get(&tip.height)
@@ -836,19 +978,22 @@ impl EquinoxNodeEngine {
             (tip, parent, diff)
         };
 
-        let next_height = tip_state.height.saturating_add(1);
-        let now_ts =
-            Self::current_unix_timestamp().max(parent_header.timestamp.saturating_add(1));
+        let next_height = tip_state
+            .height
+            .checked_add(1)
+            .ok_or_else(|| "Block height overflow".to_string())?;
+        let parent_min_timestamp = parent_header
+            .timestamp
+            .checked_add(1)
+            .ok_or_else(|| "Parent timestamp overflow".to_string())?;
+        let now_ts = Self::current_unix_timestamp().max(parent_min_timestamp);
 
         let (selected_txs, live_supply) = {
             let state = self
                 .shared_state
                 .lock()
                 .map_err(|_| "নোড স্টেট লক ত্রুটি".to_string())?;
-            let verified_supply = state
-                .utxo_set
-                .verify_supply_invariant()
-                .unwrap_or(self.current_total_supply);
+            let verified_supply = state.utxo_set.verify_supply_invariant()?;
             (
                 state.mempool.select_transactions_for_block(500),
                 verified_supply,
@@ -857,7 +1002,11 @@ impl EquinoxNodeEngine {
         self.current_total_supply = live_supply;
 
         let user_tx_count = selected_txs.len();
-        let total_fees: u64 = selected_txs.iter().map(|tx| tx.fee).sum();
+        let total_fees = selected_txs.iter().try_fold(0u64, |total, tx| {
+            total
+                .checked_add(tx.fee)
+                .ok_or_else(|| "Selected transaction fees overflow".to_string())
+        })?;
 
         let allowed_subsidy =
             crate::config::calculate_capped_block_reward(next_height, self.current_total_supply);
@@ -866,7 +1015,8 @@ impl EquinoxNodeEngine {
         let split = ProtocolRoyaltyEngine::split_block_subsidy(allowed_subsidy);
         let miner_total = split
             .miner_share_atomic
-            .saturating_add(total_fees)
+            .checked_add(total_fees)
+            .ok_or_else(|| "Miner coinbase amount overflow".to_string())?
             .min(MAX_SUPPLY);
 
         let mut coinbase_outputs = Vec::with_capacity(2);
@@ -878,7 +1028,8 @@ impl EquinoxNodeEngine {
                 // যদি মাইনার নিজেই জেনেসিস ওনার হন, তবে একক আউটপুটে যোগ করে দেওয়া
                 coinbase_outputs[0].amount = coinbase_outputs[0]
                     .amount
-                    .saturating_add(split.total_royalty_atomic);
+                    .checked_add(split.total_royalty_atomic)
+                    .ok_or_else(|| "Owner royalty output overflow".to_string())?;
             } else {
                 coinbase_outputs.push(TxOutput::new(
                     split.total_royalty_atomic,
@@ -887,18 +1038,30 @@ impl EquinoxNodeEngine {
             }
         }
         if coinbase_outputs.is_empty() {
-            coinbase_outputs.push(TxOutput::new(1, clean_miner.to_string()));
+            let total_available = allowed_subsidy
+                .checked_add(total_fees)
+                .ok_or_else(|| "Coinbase subsidy and fees overflow".to_string())?;
+            if total_available > 0 {
+                coinbase_outputs.push(TxOutput::new(total_available, clean_miner.to_string()));
+            } else {
+                return Err("Block mining aborted: 21M hard cap reached and zero transaction fees available".to_string());
+            }
         }
 
         let coinbase_tx = Transaction {
             version: 1,
+            chain_id: self.network_config.chain_id,
             inputs: Vec::new(),
             outputs: coinbase_outputs,
             timestamp: now_ts,
             fee: 0,
         };
 
-        let mut block_txs = Vec::with_capacity(1 + selected_txs.len());
+        let transaction_capacity = selected_txs
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| "Block transaction count overflow".to_string())?;
+        let mut block_txs = Vec::with_capacity(transaction_capacity);
         block_txs.push(coinbase_tx);
         block_txs.extend(selected_txs);
 
@@ -931,12 +1094,13 @@ impl EquinoxNodeEngine {
             let mut staged_utxos = state.utxo_set.clone();
             let mut staged_ki = ki_guard.clone();
 
-            let outcome = ConsensusValidator::validate_and_apply_block(
+            let outcome = ConsensusValidator::validate_and_apply_block_for_network(
                 &candidate_block,
                 Some(&parent_header),
                 &mut staged_utxos,
                 &mut staged_ki,
                 self.current_total_supply,
+                &self.network_config,
             )?;
 
             if let Some(storage) = &mut state.storage {
@@ -994,7 +1158,24 @@ impl EquinoxNodeEngine {
             TOKEN_NAME, SYMBOL, self.network_mode
         );
         println!("================================================================");
-        println!("  Chain ID               : {} (0x{:x})", CHAIN_ID, CHAIN_ID);
+        println!(
+            "  Network                : {} (magic: 0x{})",
+            self.network_config.network.as_str(),
+            hex::encode(self.network_config.magic_bytes)
+        );
+        println!(
+            "  Chain ID               : {} (0x{:x})",
+            self.network_config.chain_id, self.network_config.chain_id
+        );
+        println!("  Data Directory         : {}", self.data_dir.display());
+        println!(
+            "  Ports (P2P / RPC)      : {} / {}",
+            self.network_config.p2p_port, self.network_config.rpc_port
+        );
+        println!(
+            "  Faucet Enabled         : {}",
+            self.network_config.is_faucet_enabled()
+        );
         println!("  Genesis Owner Address  : {}", self.genesis_owner_address);
         println!("  Best Block Height      : #{}", state.best_height);
         println!("  BFT Finalized Height   : #{}", state.finalized_height);
@@ -1029,56 +1210,56 @@ impl EquinoxNodeEngine {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let is_testnet = args.iter().any(|a| a == "--testnet");
-
-    let (network_mode, default_dir, p2p_port, rpc_port) = if is_testnet {
-        (
-            "TESTNET",
-            "./equinox_testnet_data",
-            DEFAULT_P2P_PORT.saturating_add(10_000),
-            DEFAULT_RPC_PORT.saturating_add(10_000),
-        )
-    } else {
-        (
-            "MAINNET",
-            "./equinox_mainnet_data",
-            DEFAULT_P2P_PORT,
-            DEFAULT_RPC_PORT,
-        )
+    let network_config = match NetworkConfig::from_cli_args(&args) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("[ERROR] {}", e);
+            eprintln!("Usage: equinox-core [--network mainnet|testnet]");
+            std::process::exit(1);
+        }
     };
 
-    let data_dir = env::var("EQX_DATA_DIR").unwrap_or_else(|_| default_dir.to_string());
+    let data_dir = env::var("EQX_DATA_DIR").unwrap_or_else(|_| network_config.data_dir.clone());
 
     if let Some(pos) = args.iter().position(|a| a == "--new-wallet") {
         let pass = args
             .get(pos + 1)
             .map(|s| s.as_str())
             .unwrap_or("Equinox#MasterVault2026");
-        if let Err(e) = EquinoxNodeEngine::create_master_wallet_files(&data_dir, pass) {
+        if let Err(e) = EquinoxNodeEngine::create_master_wallet_files_for_network(
+            &data_dir,
+            pass,
+            &network_config,
+        ) {
             eprintln!("[ERROR] নতুন ওয়ালেট তৈরি ব্যর্থ: {}", e);
             std::process::exit(1);
         }
-        if let Ok(mut eng) = EquinoxNodeEngine::initialize_with_mode(&data_dir, network_mode) {
+        if let Ok(mut eng) =
+            EquinoxNodeEngine::initialize_with_config(&data_dir, network_config.clone())
+        {
             let _ = eng.generate_fresh_master_wallet(pass);
         }
         return;
     }
 
-    let mut engine = match EquinoxNodeEngine::initialize_with_mode(&data_dir, network_mode) {
-        Ok(eng) => eng,
-        Err(e) => {
-            eprintln!("[FATAL] Equinox L1 নোড ইনিশিয়ালাইজেশন ব্যর্থ: {}", e);
-            std::process::exit(1);
-        }
-    };
+    let mut engine =
+        match EquinoxNodeEngine::initialize_with_config(&data_dir, network_config.clone()) {
+            Ok(eng) => eng,
+            Err(e) => {
+                eprintln!("[FATAL] Equinox L1 নোড ইনিশিয়ালাইজেশন ব্যর্থ: {}", e);
+                std::process::exit(1);
+            }
+        };
 
     // P2P পোর্ট সবসময় 0.0.0.0-তে বাইন্ড হবে যাতে ইন্টারনেট ও লোকাল উভয় পিয়ার যুক্ত হতে পারে
-    let p2p_bind = env::var("EQX_P2P_BIND").unwrap_or_else(|_| format!("0.0.0.0:{}", p2p_port));
+    let p2p_bind = env::var("EQX_P2P_BIND")
+        .unwrap_or_else(|_| format!("0.0.0.0:{}", network_config.p2p_port));
     if let Ok(bound_p2p) = engine.start_p2p_server_background(Some(&p2p_bind)) {
         println!("[OK] P2P TCP Wire-Frame সার্ভার সচল: {}", bound_p2p);
     }
 
-    let rpc_bind = env::var("EQX_RPC_BIND").unwrap_or_else(|_| format!("127.0.0.1:{}", rpc_port));
+    let rpc_bind = env::var("EQX_RPC_BIND")
+        .unwrap_or_else(|_| format!("127.0.0.1:{}", network_config.rpc_port));
     if let Ok(bound_rpc) =
         RpcServer::start_background(Some(&rpc_bind), Arc::clone(&engine.shared_state))
     {
@@ -1220,5 +1401,159 @@ mod tests {
         assert_eq!(restarted_node.current_total_supply, supply_after_3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_p2p_invalid_magic_penalty_and_ban() {
+        let dir = temp_node_dir("p2p_invalid_magic_ban");
+        let node = EquinoxNodeEngine::initialize(&dir).expect("Node init");
+
+        let bound_p2p = node
+            .start_p2p_server_background(Some("127.0.0.1:0"))
+            .expect("P2P TCP listener must bind");
+
+        // Attacker sends 12-byte header with invalid magic bytes
+        {
+            let mut client = TcpStream::connect(&bound_p2p).unwrap();
+            let mut bogus_header = [0u8; 12];
+            bogus_header[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // Invalid magic!
+            bogus_header[4..8].copy_from_slice(&10u32.to_le_bytes());
+            client.write_all(&bogus_header).unwrap();
+            client.flush().unwrap();
+            // Server should drop/close stream
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        // Verify peer manager has recorded 100-point penalty and banned the IP
+        let now = EquinoxNodeEngine::current_unix_timestamp();
+        let is_banned = node
+            .peer_manager
+            .lock()
+            .unwrap()
+            .ban_manager
+            .is_banned("127.0.0.1", now);
+        assert!(is_banned, "IP must be auto-banned after sending invalid magic bytes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mainnet_testnet_node_isolation_genesis_faucet_and_p2p_handshake() {
+        let base = temp_node_dir("mainnet_testnet_isolation");
+        let mainnet_dir = base.join("data/mainnet");
+        let testnet_dir = base.join("data/testnet");
+
+        let mainnet_cfg = NetworkConfig::mainnet();
+        let testnet_cfg = NetworkConfig::testnet();
+
+        let mainnet_node =
+            EquinoxNodeEngine::initialize_with_config(&mainnet_dir, mainnet_cfg.clone())
+                .expect("Mainnet node init must succeed");
+        let testnet_node =
+            EquinoxNodeEngine::initialize_with_config(&testnet_dir, testnet_cfg.clone())
+                .expect("Testnet node init must succeed");
+
+        // 1. Storage directories & genesis block hashes are strictly isolated
+        assert!(mainnet_dir.join("blocks/blk00000.dat").exists());
+        assert!(testnet_dir.join("blocks/blk00000.dat").exists());
+        assert!(mainnet_dir.join("chainstate.dat").exists());
+        assert!(testnet_dir.join("chainstate.dat").exists());
+
+        let mainnet_genesis_hash = mainnet_node
+            .fork_resolver
+            .lock()
+            .unwrap()
+            .headers_by_height
+            .get(&0)
+            .unwrap()
+            .hash();
+        let testnet_genesis_hash = testnet_node
+            .fork_resolver
+            .lock()
+            .unwrap()
+            .headers_by_height
+            .get(&0)
+            .unwrap()
+            .hash();
+        assert_ne!(mainnet_genesis_hash, testnet_genesis_hash);
+
+        // 2. Mainnet has faucet_enabled == false and rejects all faucet RPC calls
+        assert!(!mainnet_node.network_config.faucet_enabled);
+        assert!(!mainnet_node.network_config.is_faucet_enabled());
+        assert!(testnet_node.network_config.is_faucet_enabled());
+
+        for method in ["eqx_evmFund", "eqx_faucet", "eqx_testMint"] {
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"{}","params":{{"address":"0x1111111111111111111111111111111111111111"}}}}"#,
+                method
+            );
+            let main_resp = RpcServer::process_json_rpc_payload(&req, &mainnet_node.shared_state);
+            assert!(main_resp.error.is_some());
+        }
+
+        // Testnet allows faucet calls
+        let evm_req = r#"{"jsonrpc":"2.0","id":2,"method":"eqx_evmFund","params":{"address":"0x1111111111111111111111111111111111111111"}}"#;
+        let test_resp = RpcServer::process_json_rpc_payload(evm_req, &testnet_node.shared_state);
+        assert!(test_resp.error.is_none());
+
+        // 3. Cross-network P2P handshakes are rejected (both magic_bytes and chain_id)
+        let now = EquinoxNodeEngine::current_unix_timestamp();
+        let testnet_ver = P2PMessage::Version {
+            protocol_version: PROTOCOL_VERSION,
+            chain_id: testnet_cfg.chain_id,
+            best_height: 0,
+            finalized_checkpoint: 0,
+            node_id: testnet_node.local_node_id,
+            listen_port: testnet_cfg.p2p_port,
+        };
+        let testnet_frame = testnet_node
+            .peer_manager
+            .lock()
+            .unwrap()
+            .encode_frame(&testnet_ver)
+            .unwrap();
+        let reject_magic = mainnet_node
+            .peer_manager
+            .lock()
+            .unwrap()
+            .process_handshake_frame(
+                "203.0.113.50:19332",
+                &testnet_frame,
+                mainnet_node.local_node_id,
+                0,
+                0,
+                now,
+            );
+        assert!(reject_magic.is_err());
+
+        let mainnet_ver = P2PMessage::Version {
+            protocol_version: PROTOCOL_VERSION,
+            chain_id: mainnet_cfg.chain_id,
+            best_height: 0,
+            finalized_checkpoint: 0,
+            node_id: mainnet_node.local_node_id,
+            listen_port: mainnet_cfg.p2p_port,
+        };
+        let mainnet_frame = mainnet_node
+            .peer_manager
+            .lock()
+            .unwrap()
+            .encode_frame(&mainnet_ver)
+            .unwrap();
+        let reject_magic_reverse = testnet_node
+            .peer_manager
+            .lock()
+            .unwrap()
+            .process_handshake_frame(
+                "203.0.113.51:9332",
+                &mainnet_frame,
+                testnet_node.local_node_id,
+                0,
+                0,
+                now,
+            );
+        assert!(reject_magic_reverse.is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

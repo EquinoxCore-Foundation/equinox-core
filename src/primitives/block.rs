@@ -4,21 +4,24 @@
 // Bit-Level PoW Target Verifier & 6-Byte Short-ID Compact Block Relay Engine.
 
 use crate::config::{
-    MAX_BLOCK_SIZE_BYTES, OWNER_TIER1_UNLOCKED_AMOUNT, OWNER_TIER1_UNLOCK_HEIGHT,
-    OWNER_TIER2_LOCKED_AMOUNT, OWNER_TIER2_UNLOCK_HEIGHT, OWNER_TIER3_YEAR4_AMOUNT,
-    OWNER_TIER3_YEAR4_UNLOCK_HEIGHT, OWNER_TIER3_YEAR5_AMOUNT, OWNER_TIER3_YEAR5_UNLOCK_HEIGHT,
-    PREMINE_ECOSYSTEM_RESERVE, PREMINE_EXCHANGE_LIQUIDITY, PREMINE_MARKETING_AND_DEV,
-    PREMINE_SUPPLY,
+    Network, NetworkConfig, MAINNET_GENESIS_TIMESTAMP, MAX_BLOCK_SIZE_BYTES,
+    OWNER_TIER1_UNLOCKED_AMOUNT, OWNER_TIER1_UNLOCK_HEIGHT, OWNER_TIER2_LOCKED_AMOUNT,
+    OWNER_TIER2_UNLOCK_HEIGHT, OWNER_TIER3_YEAR4_AMOUNT, OWNER_TIER3_YEAR4_UNLOCK_HEIGHT,
+    OWNER_TIER3_YEAR5_AMOUNT, OWNER_TIER3_YEAR5_UNLOCK_HEIGHT, PREMINE_ECOSYSTEM_RESERVE,
+    PREMINE_EXCHANGE_LIQUIDITY, PREMINE_MARKETING_AND_DEV, PREMINE_SUPPLY,
 };
+use crate::consensus::asert::TargetU256;
+use crate::consensus::pow::ProofOfWorkEngine;
 use crate::crypto::hash::{
     compute_short_txid, constant_time_eq, sha256d, Hash256, ShortTxId, ZERO_HASH,
 };
 use crate::crypto::merkle::{compute_merkle_root, has_duplicate_transactions};
 use crate::primitives::transaction::{Transaction, TxOutput};
+use crate::wallet::address::derive_deterministic_genesis_address_for_network;
 use serde::{Deserialize, Serialize};
 
 /// জেনেসিস ব্লকের নির্ধারিত ইউনিক্স টাইমস্ট্যাম্প
-pub const GENESIS_TIMESTAMP: u64 = 1_729_468_800;
+pub const GENESIS_TIMESTAMP: u64 = MAINNET_GENESIS_TIMESTAMP;
 
 /// প্রুফ-অফ-ওয়ার্ক ডিফিকাল্টি টার্গেটের সর্বোচ্চ সীমা (২৫৬ বিট)
 pub const MAX_DIFFICULTY_BITS: u32 = 256;
@@ -51,29 +54,10 @@ impl BlockHeader {
 
     /// ব্লক হ্যাশটি নির্ধারিত প্রুফ-অফ-ওয়ার্ক ডিফিকাল্টি (Leading Zero Bits) পূরণ করেছে কি না তা যাচাই করে
     pub fn meets_difficulty(&self) -> bool {
-        if self.difficulty_target == 0 {
-            return true;
-        }
-        if self.difficulty_target > MAX_DIFFICULTY_BITS {
+        let Ok(target) = ProofOfWorkEngine::resolve_target_u256(self.difficulty_target) else {
             return false;
-        }
-
-        let hash = self.hash();
-        let mut zero_bits_counted = 0u32;
-
-        for &byte in hash.iter() {
-            if byte == 0 {
-                zero_bits_counted += 8;
-                if zero_bits_counted >= self.difficulty_target {
-                    return true;
-                }
-            } else {
-                zero_bits_counted += byte.leading_zeros();
-                return zero_bits_counted >= self.difficulty_target;
-            }
-        }
-
-        zero_bits_counted >= self.difficulty_target
+        };
+        TargetU256::from_be_bytes(&self.hash()) <= target
     }
 }
 
@@ -123,6 +107,24 @@ impl Block {
     /// Equinox (EQX) মেইননেটের জেনেসিস ব্লক (`Height #0`) তৈরি করে।
     /// এতে মোট ২০ লক্ষ EQX প্রি-মাইন কয়েন এবং ওনারের ১২ লক্ষ কয়েনের ৫ বছরের টাইম-লক শিডিউল সেট করা থাকে।
     pub fn genesis(
+        owner_address: &str,
+        liquidity_address: &str,
+        marketing_address: &str,
+        reserve_address: &str,
+    ) -> Self {
+        Self::genesis_for_network(
+            &NetworkConfig::mainnet(),
+            owner_address,
+            liquidity_address,
+            marketing_address,
+            reserve_address,
+        )
+    }
+
+    /// Builds a genesis block (`Height #0`) tailored to the given `NetworkConfig`
+    /// (isolated chain_id, timestamp, initial PoW difficulty, and network-scoped premine vaults).
+    pub fn genesis_for_network(
+        config: &NetworkConfig,
         owner_address: &str,
         liquidity_address: &str,
         marketing_address: &str,
@@ -178,13 +180,20 @@ impl Block {
 
         let genesis_coinbase = Transaction {
             version: 1,
+            chain_id: config.chain_id,
             inputs: Vec::new(),
             outputs,
-            timestamp: GENESIS_TIMESTAMP,
+            timestamp: config.genesis_timestamp,
             fee: 0,
         };
 
-        Self::new(0, ZERO_HASH, vec![genesis_coinbase], 4, GENESIS_TIMESTAMP)
+        Self::new(
+            0,
+            ZERO_HASH,
+            vec![genesis_coinbase],
+            config.initial_difficulty_bits,
+            config.genesis_timestamp,
+        )
     }
 
     /// ব্লকের ৩২-বাইট হ্যাশ রিটার্ন করে
@@ -287,6 +296,43 @@ impl Block {
     }
 }
 
+impl NetworkConfig {
+    /// Derives deterministic vault addresses (`owner`, `liquidity`, `marketing`, `reserve`)
+    /// using network-specific prefixes (`eqx` for Mainnet, `teqx` for Testnet).
+    pub fn genesis_vault_addresses(&self) -> (String, String, String, String) {
+        let prefix = match self.network {
+            Network::Mainnet => "EQX_MAINNET",
+            Network::Testnet => "EQX_TESTNET",
+        };
+        (
+            derive_deterministic_genesis_address_for_network(
+                &format!("{}_OWNER_VAULT", prefix),
+                self,
+            ),
+            derive_deterministic_genesis_address_for_network(
+                &format!("{}_EXCHANGE_LIQUIDITY_VAULT", prefix),
+                self,
+            ),
+            derive_deterministic_genesis_address_for_network(
+                &format!("{}_MARKETING_AND_DEV_VAULT", prefix),
+                self,
+            ),
+            derive_deterministic_genesis_address_for_network(
+                &format!("{}_ECOSYSTEM_RESERVE_VAULT", prefix),
+                self,
+            ),
+        )
+    }
+
+    /// Builds and deterministically mines the canonical genesis block for this network.
+    pub fn build_genesis_block(&self) -> Block {
+        let (owner, liq, mkt, res) = self.genesis_vault_addresses();
+        let mut blk = Block::genesis_for_network(self, &owner, &liq, &mkt, &res);
+        blk.mine(None);
+        blk
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +362,25 @@ mod tests {
     }
 
     #[test]
+    fn test_zero_difficulty_target_is_rejected() {
+        let mut block = Block::genesis(
+            "EEScV6oAqbKaSDgfpSNRVSk7fTLHHDvg1aP",
+            "EEScV6oAqbKaSDgfpSNRVSk7fTLHHDvg1aP",
+            "EEScV6oAqbKaSDgfpSNRVSk7fTLHHDvg1aP",
+            "EEScV6oAqbKaSDgfpSNRVSk7fTLHHDvg1aP",
+        );
+        block.header.difficulty_target = 0;
+        block.header.merkle_root = block.calculate_merkle_root();
+
+        assert!(!block.header.meets_difficulty());
+        assert!(block.verify_structural_integrity().is_err());
+
+        block.header.difficulty_target = crate::consensus::asert::MAX_COMPACT_NBITS;
+        assert!(block.mine(Some(200_000)));
+        assert!(block.verify_structural_integrity().is_ok());
+    }
+
+    #[test]
     fn test_compact_block_conversion() {
         let kp = KeyPair::generate();
         let addr = pubkey_to_address(&kp.public_key());
@@ -339,6 +404,36 @@ mod tests {
         let compact = blk.to_compact_block();
         assert!(compact.coinbase_tx.is_some());
         assert_eq!(compact.short_txids.len(), 1);
+    }
+
+    #[test]
+    fn test_mainnet_and_testnet_genesis_blocks_are_distinct() {
+        let mainnet_cfg = NetworkConfig::mainnet();
+        let testnet_cfg = NetworkConfig::testnet();
+
+        let mainnet_genesis = mainnet_cfg.build_genesis_block();
+        let testnet_genesis = testnet_cfg.build_genesis_block();
+
+        assert_ne!(
+            mainnet_genesis.hash(),
+            testnet_genesis.hash(),
+            "Mainnet and Testnet genesis blocks must produce distinct hashes"
+        );
+        assert!(mainnet_genesis.verify_structural_integrity().is_ok());
+        assert!(testnet_genesis.verify_structural_integrity().is_ok());
+
+        // Mainnet uses higher initial difficulty and eqx-prefixed vault addresses
+        assert!(
+            testnet_genesis.header.difficulty_target < mainnet_genesis.header.difficulty_target
+        );
+        assert!(mainnet_genesis.transactions[0].outputs[0]
+            .recipient_address
+            .starts_with("eqx"));
+        assert!(testnet_genesis.transactions[0].outputs[0]
+            .recipient_address
+            .starts_with("teqx"));
+        assert_eq!(mainnet_genesis.transactions[0].chain_id, 9333);
+        assert_eq!(testnet_genesis.transactions[0].chain_id, 19333);
     }
 }
 

@@ -36,13 +36,15 @@ impl ProofOfWorkEngine {
             return 1;
         }
         let not_target = target.bit_not();
-        let target_plus_one = target.checked_add(&TargetU256::ONE).unwrap_or(TargetU256::MAX);
+        let target_plus_one = target
+            .checked_add(&TargetU256::ONE)
+            .expect("non-maximum target can be incremented");
         let quotient = not_target
             .checked_div(&target_plus_one)
-            .unwrap_or(TargetU256::ZERO);
+            .expect("target plus one is nonzero");
         let work_256 = quotient
             .checked_add(&TargetU256::ONE)
-            .unwrap_or(TargetU256::MAX);
+            .expect("valid target work fits in 256 bits");
         work_256.to_u128_saturating()
     }
 
@@ -64,13 +66,18 @@ impl ProofOfWorkEngine {
         if base_work == 0 {
             return 0;
         }
-        let expected_secs = DAA_AVERAGING_WINDOW.saturating_mul(TARGET_BLOCK_TIME_SECS);
+        let expected_secs = DAA_AVERAGING_WINDOW
+            .checked_mul(TARGET_BLOCK_TIME_SECS)
+            .expect("DAA averaging interval fits in u64");
         let min_secs = (expected_secs / DAA_MAX_ADJUSTMENT_FACTOR).max(1);
-        let max_secs = expected_secs.saturating_mul(DAA_MAX_ADJUSTMENT_FACTOR);
+        let max_secs = expected_secs
+            .checked_mul(DAA_MAX_ADJUSTMENT_FACTOR)
+            .expect("maximum DAA interval fits in u64");
         let clamped_actual = actual_window_secs.clamp(min_secs, max_secs) as u128;
 
         base_work
-            .saturating_mul(expected_secs as u128)
+            .checked_mul(expected_secs as u128)
+            .unwrap_or(u128::MAX)
             .checked_div(clamped_actual)
             .unwrap_or(base_work)
             .max(1)
@@ -131,9 +138,15 @@ impl ProofOfWorkEngine {
             .unwrap_or(TargetU256::MAX);
 
         if next_t256 <= half_anchor {
-            current_diff.saturating_add(1).min(MAX_DIFFICULTY_BITS)
+            current_diff
+                .checked_add(1)
+                .unwrap_or(MAX_DIFFICULTY_BITS)
+                .min(MAX_DIFFICULTY_BITS)
         } else if next_t256 >= double_anchor {
-            current_diff.saturating_sub(1).max(MIN_DIFFICULTY_BITS)
+            current_diff
+                .checked_sub(1)
+                .unwrap_or(MIN_DIFFICULTY_BITS)
+                .max(MIN_DIFFICULTY_BITS)
         } else {
             current_diff
         }
@@ -147,11 +160,16 @@ impl ProofOfWorkEngine {
         let base_diff = parent_header
             .difficulty_target
             .clamp(MIN_DIFFICULTY_BITS, MAX_DIFFICULTY_BITS);
-        let elapsed = candidate_timestamp.saturating_sub(parent_header.timestamp) as i128;
+        let elapsed = candidate_timestamp
+            .checked_sub(parent_header.timestamp)
+            .unwrap_or(0) as i128;
 
         if elapsed >= ASERT_HALF_LIFE_SECS {
             let halvings = (elapsed / ASERT_HALF_LIFE_SECS).min(8) as u32;
-            base_diff.saturating_sub(halvings).max(MIN_DIFFICULTY_BITS)
+            base_diff
+                .checked_sub(halvings)
+                .unwrap_or(MIN_DIFFICULTY_BITS)
+                .max(MIN_DIFFICULTY_BITS)
         } else {
             base_diff
         }
@@ -177,7 +195,9 @@ impl ProofOfWorkEngine {
         recent_headers: &[BlockHeader],
         current_network_time: u64,
     ) -> Result<(), String> {
-        let max_allowed_future = current_network_time.saturating_add(MAX_FUTURE_BLOCK_TIME_SECS);
+        let max_allowed_future = current_network_time
+            .checked_add(MAX_FUTURE_BLOCK_TIME_SECS)
+            .unwrap_or(u64::MAX);
         if new_block_timestamp > max_allowed_future {
             return Err(format!(
                 "Block timestamp ({}) exceeds maximum future drift ({})",

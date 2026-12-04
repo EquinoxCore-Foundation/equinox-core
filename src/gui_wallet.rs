@@ -3,14 +3,14 @@
 // Equinox (EQX) L1 — Audit-Grade Super-App GUI Wallet State Controller,
 // Zero-Float 8-Decimal Parser, Block & Tokenomics Explorer, and AMM DEX Swap Interface.
 
-use crate::config::{CHAIN_ID, COIN, MAX_SUPPLY, MIN_RELAY_TX_FEE, SYMBOL, TOKEN_NAME};
+use crate::config::{COIN, MAX_SUPPLY, MIN_RELAY_TX_FEE, SYMBOL, TOKEN_NAME};
 use crate::consensus::tokenomics::{SupplyReport, TokenomicsEngine};
 use crate::crypto::hash::Hash256;
 use crate::dex::LiquidityPool;
 use crate::primitives::transaction::{Transaction, TxInput, TxOutput};
 use crate::rpc_server::{RpcServer, RpcSharedState};
 use crate::state::coin_selection::CoinSelection;
-use crate::wallet::address::is_valid_address;
+use crate::wallet::address::is_valid_address_for_network;
 use crate::wallet::manager::WalletManager;
 use crate::wallet::signer::OfflineSigner;
 use serde::{Deserialize, Serialize};
@@ -283,13 +283,13 @@ impl GuiWalletApp {
             .as_ref()
             .ok_or_else(|| "ওয়ালেট আনলক করা নেই".to_string())?;
 
-        let primary_address = manager.get_address(0, 0)?;
-        let change_address = manager.get_change_address(0, 0)?;
-
         let state = self
             .shared_node_state
             .lock()
             .map_err(|_| "নোড স্টেট লক ত্রুটি".to_string())?;
+
+        let primary_address = manager.get_address_for_network(0, 0, &state.network_config)?;
+        let change_address = manager.get_change_address_for_network(0, 0, &state.network_config)?;
 
         let (spendable_atomic, locked_atomic, utxo_note_count) = state
             .utxo_set
@@ -298,7 +298,7 @@ impl GuiWalletApp {
         Ok(WalletDashboardView {
             token_name: TOKEN_NAME.to_string(),
             symbol: SYMBOL.to_string(),
-            chain_id: CHAIN_ID,
+            chain_id: state.network_config.chain_id,
             primary_address,
             change_address,
             spendable_atomic,
@@ -320,9 +320,6 @@ impl GuiWalletApp {
             .ok_or_else(|| "ট্রানজ্যাকশন পাঠাতে আগে ওয়ালেট আনলক করুন".to_string())?;
 
         let recipient = self.recipient_address_input.trim().to_string();
-        if !is_valid_address(&recipient) {
-            return Err(format!("প্রাপকের ওয়ালেট অ্যাড্রেস বৈধ নয়: {}", recipient));
-        }
 
         let target_amount = Self::parse_eqx_to_atomic(&self.send_amount_input)?;
         let base_fee = if self.custom_fee_input.trim().is_empty() {
@@ -340,12 +337,17 @@ impl GuiWalletApp {
 
         let sender_kp = manager.get_keypair(0, 0)?;
         let sender_pubkey = sender_kp.public_key();
-        let sender_address = manager.get_address(0, 0)?;
 
         let mut state = self
             .shared_node_state
             .lock()
             .map_err(|_| "নোড স্টেট লক ত্রুটি".to_string())?;
+
+        if !is_valid_address_for_network(&recipient, state.network_config.network) {
+            return Err(format!("প্রাপকের ওয়ালেট অ্যাড্রেস বৈধ নয়: {}", recipient));
+        }
+
+        let sender_address = manager.get_address_for_network(0, 0, &state.network_config)?;
 
         let selection = CoinSelection::select_coins_detailed(
             &state.utxo_set.utxos,
@@ -371,10 +373,20 @@ impl GuiWalletApp {
             .map(|d| d.as_secs())
             .unwrap_or(1_729_468_800);
 
-        let mut tx = Transaction::new(inputs, outputs, now_ts, selection.effective_fee);
+        let mut tx = Transaction::new_for_chain(
+            inputs,
+            outputs,
+            now_ts,
+            selection.effective_fee,
+            state.network_config.chain_id,
+        );
 
         let mut raw_secret = sender_kp.secret_bytes();
-        let sign_res = OfflineSigner::sign_all_inputs(&mut tx, &raw_secret);
+        let sign_res = OfflineSigner::sign_all_inputs_for_network(
+            &mut tx,
+            &raw_secret,
+            &state.network_config,
+        );
         raw_secret.zeroize();
         sign_res?;
 

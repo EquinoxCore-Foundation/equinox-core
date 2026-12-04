@@ -51,6 +51,9 @@ impl UtxoSet {
                 output.recipient_address
             ));
         }
+        if self.utxos.contains_key(&outpoint) {
+            return Err("Duplicate OutPoint cannot be inserted into the UTXO set".to_string());
+        }
         self.utxos.insert(outpoint, output);
         Ok(())
     }
@@ -243,5 +246,20 @@ mod tests {
         assert!(set_a
             .verify_utxo_spendable(&op1, &kp_owner.public_key(), 50)
             .is_ok());
+    }
+
+    #[test]
+    fn test_checked_insert_rejects_duplicate_outpoint_without_overwriting() {
+        let kp = KeyPair::generate();
+        let address = pubkey_to_address(&kp.public_key());
+        let outpoint = OutPoint::new([0x33u8; 32], 0);
+        let original = TxOutput::new(10 * COIN, address.clone());
+        let replacement = TxOutput::new(20 * COIN, address);
+        let mut set = UtxoSet::new();
+
+        set.add_utxo_checked(outpoint.clone(), original.clone())
+            .unwrap();
+        assert!(set.add_utxo_checked(outpoint.clone(), replacement).is_err());
+        assert_eq!(set.get_utxo(&outpoint), Some(&original));
     }
 }

@@ -216,7 +216,9 @@ impl TargetU256 {
         let mut carry = 0u128;
 
         for i in 0..4 {
-            let p = (self.limbs[i] as u128) * (factor as u128) + carry;
+            let p = (self.limbs[i] as u128)
+                .checked_mul(factor as u128)?
+                .checked_add(carry)?;
             prod[i] = p as u64;
             carry = p >> 64;
         }
@@ -232,7 +234,7 @@ impl TargetU256 {
         }
 
         if shift < 0 {
-            let rshift = (-shift) as u32;
+            let rshift = shift.checked_neg()? as u32;
             if rshift >= 320 {
                 return Some(Self::ZERO);
             }
@@ -412,13 +414,23 @@ impl AsertDifficultyEngine {
         let max_target = Self::validate_and_decode_compact_nbits(MAX_COMPACT_NBITS)?;
         let min_target = Self::validate_and_decode_compact_nbits(MIN_COMPACT_NBITS)?;
 
-        let height_diff = (current_height - anchor_height) as i128;
-        let ideal_time = height_diff.saturating_mul(TARGET_BLOCK_TIME_SECS as i128);
-        let actual_time = (current_timestamp as i128).saturating_sub(anchor_timestamp as i128);
+        let height_diff = current_height
+            .checked_sub(anchor_height)
+            .ok_or_else(|| "ASERT height difference underflow".to_string())?
+            as i128;
+        let ideal_time = height_diff
+            .checked_mul(TARGET_BLOCK_TIME_SECS as i128)
+            .ok_or_else(|| "ASERT ideal time overflow".to_string())?;
+        let actual_time = (current_timestamp as i128)
+            .checked_sub(anchor_timestamp as i128)
+            .ok_or_else(|| "ASERT actual time overflow".to_string())?;
 
-        let time_delta = actual_time.saturating_sub(ideal_time);
+        let time_delta = actual_time
+            .checked_sub(ideal_time)
+            .ok_or_else(|| "ASERT time delta overflow".to_string())?;
         let exponent_fp16 = time_delta
-            .saturating_mul(RADIX_16 as i128)
+            .checked_mul(RADIX_16 as i128)
+            .ok_or_else(|| "ASERT exponent overflow".to_string())?
             / ASERT_HALF_LIFE_SECS;
 
         let unclamped_shifts = exponent_fp16 >> 16;
@@ -426,15 +438,31 @@ impl AsertDifficultyEngine {
         let frac = (exponent_fp16 & 0xFFFF) as u128;
 
         // Cubic polynomial in 16-bit fixed point: factor_fp16 in [65536, 131071]
-        let f1 = 195_766_423_245_049u128.saturating_mul(frac);
-        let f2 = 971_821_376u128.saturating_mul(frac).saturating_mul(frac);
+        let frac_squared = frac
+            .checked_mul(frac)
+            .ok_or_else(|| "ASERT polynomial overflow".to_string())?;
+        let frac_cubed = frac_squared
+            .checked_mul(frac)
+            .ok_or_else(|| "ASERT polynomial overflow".to_string())?;
+        let f1 = 195_766_423_245_049u128
+            .checked_mul(frac)
+            .ok_or_else(|| "ASERT polynomial overflow".to_string())?;
+        let f2 = 971_821_376u128
+            .checked_mul(frac_squared)
+            .ok_or_else(|| "ASERT polynomial overflow".to_string())?;
         let f3 = 5_127u128
-            .saturating_mul(frac)
-            .saturating_mul(frac)
-            .saturating_mul(frac);
+            .checked_mul(frac_cubed)
+            .ok_or_else(|| "ASERT polynomial overflow".to_string())?;
 
-        let poly_add = (f1.saturating_add(f2).saturating_add(f3).saturating_add(1u128 << 47)) >> 48;
-        let factor_fp16 = (RADIX_16 + poly_add) as u64;
+        let poly_sum = f1
+            .checked_add(f2)
+            .and_then(|sum| sum.checked_add(f3))
+            .and_then(|sum| sum.checked_add(1u128 << 47))
+            .ok_or_else(|| "ASERT polynomial sum overflow".to_string())?;
+        let poly_add = poly_sum >> 48;
+        let factor_fp16 = RADIX_16
+            .checked_add(poly_add)
+            .ok_or_else(|| "ASERT factor overflow".to_string())? as u64;
 
         let net_shift = (shifts as i32) - 16;
         let computed = match anchor_target.mul_u64_and_shift(factor_fp16, net_shift) {
@@ -456,32 +484,52 @@ impl AsertDifficultyEngine {
         if current_height <= anchor_height || anchor_target == 0 {
             return anchor_target.max(1);
         }
-        let height_diff = (current_height - anchor_height) as i128;
-        let ideal_time = height_diff.saturating_mul(TARGET_BLOCK_TIME_SECS as i128);
-        let actual_time = (current_timestamp as i128).saturating_sub(anchor_timestamp as i128);
-
-        let exponent_fp16 = ((actual_time - ideal_time).saturating_mul(RADIX_16 as i128))
-            / ASERT_HALF_LIFE_SECS;
+        let exponent_fp16 = match (|| {
+            let height_diff = current_height.checked_sub(anchor_height)? as i128;
+            let ideal_time = height_diff.checked_mul(TARGET_BLOCK_TIME_SECS as i128)?;
+            let actual_time = (current_timestamp as i128).checked_sub(anchor_timestamp as i128)?;
+            let time_delta = actual_time.checked_sub(ideal_time)?;
+            time_delta.checked_mul(RADIX_16 as i128)
+        })() {
+            Some(value) => value / ASERT_HALF_LIFE_SECS,
+            None => return anchor_target.max(1),
+        };
         let mut shifts = (exponent_fp16 >> 16).clamp(-62, 62);
         let frac = (exponent_fp16 & 0xFFFF) as u128;
 
-        let f1 = 195_766_423_245_049u128.saturating_mul(frac);
-        let f2 = 971_821_376u128.saturating_mul(frac).saturating_mul(frac);
-        let f3 = 5_127u128
-            .saturating_mul(frac)
-            .saturating_mul(frac)
-            .saturating_mul(frac);
-        let poly_add = (f1.saturating_add(f2).saturating_add(f3).saturating_add(1u128 << 47)) >> 48;
-        let factor_fp16 = RADIX_16.saturating_add(poly_add);
+        let factor_fp16 = match (|| {
+            let frac_squared = frac.checked_mul(frac)?;
+            let frac_cubed = frac_squared.checked_mul(frac)?;
+            let f1 = 195_766_423_245_049u128.checked_mul(frac)?;
+            let f2 = 971_821_376u128.checked_mul(frac_squared)?;
+            let f3 = 5_127u128.checked_mul(frac_cubed)?;
+            let poly_sum = f1
+                .checked_add(f2)?
+                .checked_add(f3)?
+                .checked_add(1u128 << 47)?;
+            RADIX_16.checked_add(poly_sum >> 48)
+        })() {
+            Some(value) => value,
+            None => return anchor_target.max(1),
+        };
 
-        let mut next = anchor_target.saturating_mul(factor_fp16);
-        shifts -= 16;
+        let mut next = anchor_target.checked_mul(factor_fp16).unwrap_or(u128::MAX);
+        let Some(adjusted_shifts) = shifts.checked_sub(16) else {
+            return anchor_target.max(1);
+        };
+        shifts = adjusted_shifts;
 
         if shifts >= 0 {
             let s = (shifts as u32).min(63);
-            next = next.saturating_mul(1u128 << s);
+            let Some(multiplier) = 1u128.checked_shl(s) else {
+                return anchor_target.max(1);
+            };
+            next = next.checked_mul(multiplier).unwrap_or(u128::MAX);
         } else {
-            let s = ((-shifts) as u32).min(127);
+            let Some(positive_shift) = shifts.checked_neg() else {
+                return anchor_target.max(1);
+            };
+            let s = (positive_shift as u32).min(127);
             next >>= s;
         }
         next.clamp(1, u128::MAX / 2)

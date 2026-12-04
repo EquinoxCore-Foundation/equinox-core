@@ -1,6 +1,9 @@
 ﻿#![allow(dead_code)]
 // src/config.rs
-// Equinox (EQX) L1 — Master Protocol Constants, 21M Hard-Cap, 5-Year Time-Lock & 120-Year Halving Engine
+// Equinox (EQX) L1 — Master Protocol Constants, Network Isolation (Mainnet & Testnet),
+// 21M Hard-Cap, 5-Year Time-Lock & 120-Year Halving Engine
+
+use serde::{Deserialize, Serialize};
 
 pub const TOKEN_NAME: &str = "Equinox";
 pub const SYMBOL: &str = "EQX";
@@ -16,12 +19,36 @@ pub const PREMINE_MARKETING_AND_DEV: u64 = 300_000 * COIN;
 pub const PREMINE_ECOSYSTEM_RESERVE: u64 = 200_000 * COIN;
 pub const PREMINE_OWNER_TOTAL: u64 = 1_200_000 * COIN;
 
-pub const CHAIN_ID: u64 = 9333;
 pub const PROTOCOL_VERSION: u32 = 1;
-pub const NETWORK_MAGIC: [u8; 4] = *b"EQX1";
-pub const ADDRESS_VERSION_BYTE: u8 = 0x21;
-pub const DEFAULT_P2P_PORT: u16 = 9333;
-pub const DEFAULT_RPC_PORT: u16 = 8545;
+
+// Mainnet isolated protocol parameters
+pub const MAINNET_CHAIN_ID: u64 = 9333;
+pub const MAINNET_MAGIC_BYTES: [u8; 4] = [0x45, 0x51, 0x58, 0x01];
+pub const MAINNET_P2P_PORT: u16 = 9332;
+pub const MAINNET_RPC_PORT: u16 = 9333;
+pub const MAINNET_DATA_DIR: &str = "data/mainnet";
+pub const MAINNET_ADDRESS_PREFIX: &str = "eqx";
+pub const MAINNET_ADDRESS_VERSION_BYTE: u8 = 0x21;
+pub const MAINNET_INITIAL_DIFFICULTY_BITS: u32 = 4;
+pub const MAINNET_GENESIS_TIMESTAMP: u64 = 1_729_468_800;
+
+// Testnet isolated protocol parameters
+pub const TESTNET_CHAIN_ID: u64 = 19333;
+pub const TESTNET_MAGIC_BYTES: [u8; 4] = [0x45, 0x51, 0x58, 0x02];
+pub const TESTNET_P2P_PORT: u16 = 19332;
+pub const TESTNET_RPC_PORT: u16 = 19333;
+pub const TESTNET_DATA_DIR: &str = "data/testnet";
+pub const TESTNET_ADDRESS_PREFIX: &str = "teqx";
+pub const TESTNET_ADDRESS_VERSION_BYTE: u8 = 0x6f;
+pub const TESTNET_INITIAL_DIFFICULTY_BITS: u32 = 2;
+pub const TESTNET_GENESIS_TIMESTAMP: u64 = 1_730_000_000;
+
+// Backwards-compatible default aliases pointing to Mainnet parameters
+pub const CHAIN_ID: u64 = MAINNET_CHAIN_ID;
+pub const NETWORK_MAGIC: [u8; 4] = MAINNET_MAGIC_BYTES;
+pub const ADDRESS_VERSION_BYTE: u8 = MAINNET_ADDRESS_VERSION_BYTE;
+pub const DEFAULT_P2P_PORT: u16 = MAINNET_P2P_PORT;
+pub const DEFAULT_RPC_PORT: u16 = MAINNET_RPC_PORT;
 
 pub const TARGET_BLOCK_TIME_SECS: u64 = 15;
 pub const BLOCKS_PER_DAY: u64 = 86_400 / TARGET_BLOCK_TIME_SECS;
@@ -51,6 +78,159 @@ pub const BFT_FINALITY_CHECKPOINT_INTERVAL: u64 = 10;
 pub const MAX_ALLOWED_REORG_DEPTH: u64 = 10;
 pub const PEER_BAN_SCORE_THRESHOLD: u32 = 100;
 pub const PEER_BAN_DURATION_SECS: u64 = 86_400;
+
+/// Supported Equinox blockchain networks within the unified binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Network {
+    Mainnet,
+    Testnet,
+}
+
+impl Default for Network {
+    /// Defaults to Testnet during development unless explicitly overridden via `--network mainnet`.
+    fn default() -> Self {
+        Self::Testnet
+    }
+}
+
+impl Network {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Mainnet => "mainnet",
+            Self::Testnet => "testnet",
+        }
+    }
+
+    pub fn from_str_name(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "mainnet" | "main" => Ok(Self::Mainnet),
+            "testnet" | "test" => Ok(Self::Testnet),
+            other => Err(format!(
+                "Invalid network '{}': expected 'mainnet' or 'testnet'",
+                other
+            )),
+        }
+    }
+
+    /// Parses `--network mainnet` / `--network testnet` (or `--network=<val>`) from CLI args.
+    /// Defaults to `Network::Testnet` when no flag is provided.
+    pub fn from_cli_args(args: &[String]) -> Result<Self, String> {
+        let mut selected: Option<Network> = None;
+        let mut idx = 0usize;
+
+        while idx < args.len() {
+            let arg = args[idx].as_str();
+            if arg == "--network" {
+                let value = args.get(idx + 1).ok_or_else(|| {
+                    "Missing value for '--network' flag: expected 'mainnet' or 'testnet'"
+                        .to_string()
+                })?;
+                selected = Some(Self::from_str_name(value)?);
+                idx += 2;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--network=") {
+                selected = Some(Self::from_str_name(value)?);
+                idx += 1;
+                continue;
+            }
+            if arg == "--mainnet" {
+                selected = Some(Self::Mainnet);
+            } else if arg == "--testnet" {
+                selected = Some(Self::Testnet);
+            }
+            idx += 1;
+        }
+
+        Ok(selected.unwrap_or_default())
+    }
+
+    pub fn config(&self) -> NetworkConfig {
+        NetworkConfig::for_network(*self)
+    }
+}
+
+/// Complete, isolated protocol and runtime configuration for a specific Equinox network.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    pub network: Network,
+    pub chain_id: u64,
+    pub magic_bytes: [u8; 4],
+    pub p2p_port: u16,
+    pub rpc_port: u16,
+    pub data_dir: String,
+    pub address_prefix: String,
+    pub address_version_byte: u8,
+    pub faucet_enabled: bool,
+    pub initial_difficulty_bits: u32,
+    pub genesis_timestamp: u64,
+    pub max_supply: u64,
+    pub premine_supply: u64,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self::testnet()
+    }
+}
+
+impl NetworkConfig {
+    pub fn mainnet() -> Self {
+        Self {
+            network: Network::Mainnet,
+            chain_id: MAINNET_CHAIN_ID,
+            magic_bytes: MAINNET_MAGIC_BYTES,
+            p2p_port: MAINNET_P2P_PORT,
+            rpc_port: MAINNET_RPC_PORT,
+            data_dir: MAINNET_DATA_DIR.to_string(),
+            address_prefix: MAINNET_ADDRESS_PREFIX.to_string(),
+            address_version_byte: MAINNET_ADDRESS_VERSION_BYTE,
+            faucet_enabled: false,
+            initial_difficulty_bits: MAINNET_INITIAL_DIFFICULTY_BITS,
+            genesis_timestamp: MAINNET_GENESIS_TIMESTAMP,
+            max_supply: MAX_SUPPLY,
+            premine_supply: PREMINE_SUPPLY,
+        }
+    }
+
+    pub fn testnet() -> Self {
+        Self {
+            network: Network::Testnet,
+            chain_id: TESTNET_CHAIN_ID,
+            magic_bytes: TESTNET_MAGIC_BYTES,
+            p2p_port: TESTNET_P2P_PORT,
+            rpc_port: TESTNET_RPC_PORT,
+            data_dir: TESTNET_DATA_DIR.to_string(),
+            address_prefix: TESTNET_ADDRESS_PREFIX.to_string(),
+            address_version_byte: TESTNET_ADDRESS_VERSION_BYTE,
+            faucet_enabled: true,
+            initial_difficulty_bits: TESTNET_INITIAL_DIFFICULTY_BITS,
+            genesis_timestamp: TESTNET_GENESIS_TIMESTAMP,
+            max_supply: MAX_SUPPLY,
+            premine_supply: PREMINE_SUPPLY,
+        }
+    }
+
+    pub fn for_network(network: Network) -> Self {
+        match network {
+            Network::Mainnet => Self::mainnet(),
+            Network::Testnet => Self::testnet(),
+        }
+    }
+
+    pub fn from_cli_args(args: &[String]) -> Result<Self, String> {
+        Ok(Self::for_network(Network::from_cli_args(args)?))
+    }
+
+    /// Mainnet strictly forbids faucet functionality regardless of any field mutation.
+    #[inline]
+    pub const fn is_faucet_enabled(&self) -> bool {
+        match self.network {
+            Network::Mainnet => false,
+            Network::Testnet => self.faucet_enabled,
+        }
+    }
+}
 
 pub fn calculate_block_reward(block_height: u64) -> u64 {
     if block_height == 0 {
@@ -104,4 +284,72 @@ pub const fn is_timelock_expired(unlock_height: u64, current_block_height: u64) 
     current_block_height >= unlock_height
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn test_network_config_isolation_and_mainnet_faucet_disabled() {
+        let mainnet = NetworkConfig::mainnet();
+        assert_eq!(mainnet.network, Network::Mainnet);
+        assert_eq!(mainnet.chain_id, 9333);
+        assert_eq!(mainnet.magic_bytes, [0x45, 0x51, 0x58, 0x01]);
+        assert_eq!(mainnet.p2p_port, 9332);
+        assert_eq!(mainnet.rpc_port, 9333);
+        assert_eq!(mainnet.data_dir, "data/mainnet");
+        assert_eq!(mainnet.address_prefix, "eqx");
+        assert!(!mainnet.faucet_enabled);
+        assert!(!mainnet.is_faucet_enabled());
+        assert_eq!(mainnet.max_supply, 21_000_000 * COIN);
+        assert_eq!(mainnet.premine_supply, 2_000_000 * COIN);
+
+        let testnet = NetworkConfig::testnet();
+        assert_eq!(testnet.network, Network::Testnet);
+        assert_eq!(testnet.chain_id, 19333);
+        assert_eq!(testnet.magic_bytes, [0x45, 0x51, 0x58, 0x02]);
+        assert_eq!(testnet.p2p_port, 19332);
+        assert_eq!(testnet.rpc_port, 19333);
+        assert_eq!(testnet.data_dir, "data/testnet");
+        assert_eq!(testnet.address_prefix, "teqx");
+        assert!(testnet.faucet_enabled);
+        assert!(testnet.is_faucet_enabled());
+        assert!(testnet.initial_difficulty_bits < mainnet.initial_difficulty_bits);
+
+        // Even if mutated in memory, Mainnet strictly reports faucet disabled.
+        let mut tampered_mainnet = NetworkConfig::mainnet();
+        tampered_mainnet.faucet_enabled = true;
+        assert!(!tampered_mainnet.is_faucet_enabled());
+    }
+
+    #[test]
+    fn test_network_cli_flag_parsing_defaults_to_testnet() {
+        let no_flags = vec!["equinox-core".to_string()];
+        assert_eq!(Network::from_cli_args(&no_flags).unwrap(), Network::Testnet);
+
+        let mainnet_flag = vec![
+            "equinox-core".to_string(),
+            "--network".to_string(),
+            "mainnet".to_string(),
+        ];
+        assert_eq!(
+            Network::from_cli_args(&mainnet_flag).unwrap(),
+            Network::Mainnet
+        );
+
+        let testnet_eq = vec![
+            "equinox-core".to_string(),
+            "--network=testnet".to_string(),
+        ];
+        assert_eq!(
+            Network::from_cli_args(&testnet_eq).unwrap(),
+            Network::Testnet
+        );
+
+        let invalid = vec![
+            "equinox-core".to_string(),
+            "--network".to_string(),
+            "devnet".to_string(),
+        ];
+        assert!(Network::from_cli_args(&invalid).is_err());
+    }
+}

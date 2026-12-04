@@ -3,7 +3,7 @@
 // Equinox (EQX) L1 — Audit-Grade Transaction Mempool, Dual Double-Spend Guard (OutPoint + Key-Image),
 // Anti-DoS Fee-Priority Eviction & Collision-Safe Compact Block Reconstruction Engine.
 
-use crate::config::{MAX_BLOCK_SIZE_BYTES, MAX_SUPPLY, MIN_RELAY_TX_FEE};
+use crate::config::{Network, NetworkConfig, CHAIN_ID, MAX_BLOCK_SIZE_BYTES, MAX_SUPPLY, MIN_RELAY_TX_FEE};
 use crate::crypto::hash::{compute_short_txid, Hash256, ShortTxId};
 use crate::primitives::block::{Block, CompactBlock};
 use crate::primitives::transaction::Transaction;
@@ -18,8 +18,10 @@ pub const MAX_MEMPOOL_TXS: usize = 5_000;
 pub const MAX_SINGLE_TX_BYTES: usize = 100 * 1024;
 
 /// আনকনফার্মড ট্রানজ্যাকশন পুল ও কম্প্যাক্ট ব্লক রিকনস্ট্রাকশন ইঞ্জিন
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Mempool {
+    pub chain_id: u64,
+    pub network: Option<Network>,
     /// TxID -> Transaction
     transactions: HashMap<Hash256, Transaction>,
     /// বর্তমানে মেমপুলের ট্রানজ্যাকশনগুলো যেসব OutPoint খরচ করতে চাইছে তার লক সেট (OutPoint -> TxID)
@@ -28,9 +30,27 @@ pub struct Mempool {
     spent_key_images: HashMap<Hash256, Hash256>,
 }
 
+impl Default for Mempool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Mempool {
     pub fn new() -> Self {
         Self {
+            chain_id: CHAIN_ID,
+            network: None,
+            transactions: HashMap::new(),
+            spent_outpoints: HashMap::new(),
+            spent_key_images: HashMap::new(),
+        }
+    }
+
+    pub fn with_network(config: &NetworkConfig) -> Self {
+        Self {
+            chain_id: config.chain_id,
+            network: Some(config.network),
             transactions: HashMap::new(),
             spent_outpoints: HashMap::new(),
             spent_key_images: HashMap::new(),
@@ -51,7 +71,13 @@ impl Mempool {
                 MIN_RELAY_TX_FEE
             ));
         }
-        let _total_out = tx.total_output_amount()?;
+        if tx.chain_id != self.chain_id {
+            return Err(format!(
+                "Cross-network transaction rejected: expected chain_id {}, got {}",
+                self.chain_id, tx.chain_id
+            ));
+        }
+        let _total_out = tx.total_output_amount_for_network(self.network)?;
 
         // ৩. বাইনারি সাইজ বাউন্ডারি চেক (OOM স্প্যাম প্রতিরোধ)
         let encoded_size = bincode::serialize(&tx)
@@ -93,8 +119,8 @@ impl Mempool {
             }
         }
 
-        // ৫. Ed25519 ক্রিপ্টোগ্রাফিক সিগনেচার যাচাই
-        if !tx.verify_signatures() {
+        // ৫. Ed25519 ক্রিপ্টোগ্রাফিক সিগনেচার যাচাই (chain_id সহ)
+        if !tx.verify_signatures_for_chain(self.chain_id) {
             return Err("ট্রানজ্যাকশনের ডিজিটাল সিগনেচার যাচাই ব্যর্থ হয়েছে!".to_string());
         }
 
@@ -351,5 +377,25 @@ mod tests {
         let reconstructed = mempool.reconstruct_from_compact_block(&compact).unwrap();
 
         assert_eq!(reconstructed, original_block);
+    }
+
+    #[test]
+    fn test_mempool_rejects_cross_network_transaction_replay() {
+        let mainnet_cfg = NetworkConfig::mainnet();
+        let testnet_cfg = NetworkConfig::testnet();
+        let mut mainnet_pool = Mempool::with_network(&mainnet_cfg);
+
+        let kp = KeyPair::generate();
+        let recipient = crate::wallet::address::pubkey_to_address_for_network(&kp.public_key(), &testnet_cfg);
+        let mut testnet_tx = Transaction::new_for_chain(
+            vec![TxInput::new(OutPoint::new([0x33u8; 32], 0), kp.public_key())],
+            vec![TxOutput::new(5 * COIN, recipient)],
+            1_730_000_015,
+            10_000,
+            testnet_cfg.chain_id,
+        );
+        testnet_tx.sign_input_for_chain(0, &kp, testnet_cfg.chain_id).unwrap();
+
+        assert!(mainnet_pool.add_transaction(testnet_tx).is_err());
     }
 }

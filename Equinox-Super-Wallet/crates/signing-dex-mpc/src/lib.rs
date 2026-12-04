@@ -905,12 +905,7 @@ impl RpcSecurityGuard {
         hex::encode(mac.finalize().into_bytes())
     }
 
-    pub fn verify_rate_limit_and_response(
-        &mut self,
-        expected_req_id: u64,
-        raw_response_json: &str,
-        current_unix: u64,
-    ) -> Result<serde_json::Value, ExecutionError> {
+    pub fn record_rpc_request(&mut self, current_unix: u64) -> Result<(), ExecutionError> {
         if current_unix.saturating_sub(self.window_start_unix) >= 60 {
             self.window_start_unix = current_unix;
             self.request_count = 0;
@@ -921,7 +916,15 @@ impl RpcSecurityGuard {
             ));
         }
         self.request_count += 1;
+        Ok(())
+    }
 
+    pub fn verify_rate_limit_and_response(
+        &mut self,
+        expected_req_id: u64,
+        raw_response_json: &str,
+        _current_unix: u64,
+    ) -> Result<serde_json::Value, ExecutionError> {
         if raw_response_json.len() > 256 * 1024 {
             return Err(ExecutionError::RpcSecurityViolation(
                 "Malicious oversized RPC response (>256KB)".into(),

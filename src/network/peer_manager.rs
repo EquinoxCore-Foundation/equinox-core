@@ -3,12 +3,13 @@
 // Equinox (EQX) L1 — Audit-Grade Active Peer Connection Handler, Dual-Stack (IPv4/IPv6) Subnet Guard,
 // Inbound/Outbound Slot Reservation (Anti-Eclipse) & 12-Byte Checksummed Wire Framing Engine.
 
-use crate::config::NETWORK_MAGIC;
+use crate::config::{NetworkConfig, NETWORK_MAGIC, PROTOCOL_VERSION};
 use crate::crypto::hash::{constant_time_eq, sha256d, Hash256};
 use crate::network::banman::{BanManager, MisbehaviorReason};
 use crate::network::discovery::{PeerNodeInfo, MAX_SANE_BLOCK_HEIGHT};
 use crate::primitives::block::{Block, BlockHeader, CompactBlock};
 use crate::primitives::transaction::Transaction;
+use bincode::Options;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -43,6 +44,9 @@ pub enum PeerManagerError {
     #[error("অবৈধ নেটওয়ার্ক ম্যাজিক বাইটস (ভিন্ন ব্লকচেইন বা হ্যাকার প্যাকেট)")]
     InvalidMagicBytes,
 
+    #[error("Cross-network chain_id mismatch (expected {expected}, got {got})")]
+    ChainIdMismatch { expected: u64, got: u64 },
+
     #[error("মেসেজ সাইজ সীমার বাইরে বা ক্ষতিগ্রস্ত পেলোড: {0}")]
     FrameDecodeError(String),
 }
@@ -59,6 +63,7 @@ pub enum P2PMessage {
     /// কানেকশন শুরুর হ্যান্ডশেক মেসেজ
     Version {
         protocol_version: u32,
+        chain_id: u64,
         best_height: u64,
         finalized_checkpoint: u64,
         node_id: Hash256,
@@ -113,6 +118,7 @@ pub struct ConnectedPeer {
 /// নোড কানেকশন হ্যান্ডলার ও মেসেজ ফ্রেমিং ইঞ্জিন
 #[derive(Clone, Debug)]
 pub struct PeerManager {
+    pub network_config: NetworkConfig,
     peers: HashMap<String, ConnectedPeer>,
     pub ban_manager: BanManager,
 }
@@ -125,7 +131,12 @@ impl Default for PeerManager {
 
 impl PeerManager {
     pub fn new() -> Self {
+        Self::with_network(NetworkConfig::mainnet())
+    }
+
+    pub fn with_network(network_config: NetworkConfig) -> Self {
         Self {
+            network_config,
             peers: HashMap::new(),
             ban_manager: BanManager::new(),
         }
@@ -270,6 +281,101 @@ impl PeerManager {
         }
     }
 
+    /// Validates peer `chain_id` against `self.network_config.chain_id` before completing handshake.
+    /// Rejects and penalizes cross-network peers.
+    pub fn validate_handshake_version(
+        &mut self,
+        socket_addr: &str,
+        peer_chain_id: u64,
+        best_height: u64,
+        finalized_checkpoint: u64,
+        current_timestamp: u64,
+    ) -> Result<(), PeerManagerError> {
+        if peer_chain_id != self.network_config.chain_id {
+            self.penalize_peer(
+                socket_addr,
+                MisbehaviorReason::InvalidMagicBytes,
+                current_timestamp,
+            );
+            return Err(PeerManagerError::ChainIdMismatch {
+                expected: self.network_config.chain_id,
+                got: peer_chain_id,
+            });
+        }
+        self.complete_handshake(socket_addr, best_height, finalized_checkpoint, current_timestamp);
+        Ok(())
+    }
+
+    /// Processes a raw incoming handshake wire frame (`Version`), rejecting mismatched `magic_bytes` or `chain_id`.
+    pub fn process_handshake_frame(
+        &mut self,
+        socket_addr: &str,
+        frame: &[u8],
+        local_node_id: Hash256,
+        local_best_height: u64,
+        local_finalized_height: u64,
+        current_timestamp: u64,
+    ) -> Result<P2PMessage, PeerManagerError> {
+        if !self.peers.contains_key(socket_addr.trim()) {
+            self.register_peer(socket_addr, PeerDirection::Inbound, current_timestamp)?;
+        }
+
+        let msg = match self.decode_frame(frame) {
+            Ok(m) => m,
+            Err(PeerManagerError::InvalidMagicBytes) => {
+                self.penalize_peer(
+                    socket_addr,
+                    MisbehaviorReason::InvalidMagicBytes,
+                    current_timestamp,
+                );
+                return Err(PeerManagerError::InvalidMagicBytes);
+            }
+            Err(e) => {
+                self.penalize_peer(
+                    socket_addr,
+                    MisbehaviorReason::MalformedMessage,
+                    current_timestamp,
+                );
+                return Err(e);
+            }
+        };
+
+        match msg {
+            P2PMessage::Version {
+                chain_id,
+                best_height,
+                finalized_checkpoint,
+                ..
+            } => {
+                self.validate_handshake_version(
+                    socket_addr,
+                    chain_id,
+                    best_height,
+                    finalized_checkpoint,
+                    current_timestamp,
+                )?;
+                Ok(P2PMessage::Version {
+                    protocol_version: PROTOCOL_VERSION,
+                    chain_id: self.network_config.chain_id,
+                    best_height: local_best_height,
+                    finalized_checkpoint: local_finalized_height,
+                    node_id: local_node_id,
+                    listen_port: self.network_config.p2p_port,
+                })
+            }
+            _ => {
+                self.penalize_peer(
+                    socket_addr,
+                    MisbehaviorReason::MalformedMessage,
+                    current_timestamp,
+                );
+                Err(PeerManagerError::FrameDecodeError(
+                    "Expected Version handshake message".to_string(),
+                ))
+            }
+        }
+    }
+
     /// ক্ষতিকর আচরণ করা পিয়ারকে পেনাল্টি দেয় এবং ১০০ পয়েন্ট হলে কানেকশন কেটে ব্যান করে
     pub fn penalize_peer(
         &mut self,
@@ -289,9 +395,26 @@ impl PeerManager {
         banned
     }
 
+    /// Encodes a `P2PMessage` using this manager's configured network magic bytes.
+    pub fn encode_frame(&self, msg: &P2PMessage) -> Result<Vec<u8>, PeerManagerError> {
+        Self::encode_wire_frame_with_magic(msg, self.network_config.magic_bytes)
+    }
+
+    /// Decodes a wire frame verifying this manager's configured network magic bytes.
+    pub fn decode_frame(&self, frame: &[u8]) -> Result<P2PMessage, PeerManagerError> {
+        Self::decode_wire_frame_with_magic(frame, self.network_config.magic_bytes)
+    }
+
     /// P2P মেসেজকে সুরক্ষিত ১২-বাইট হেডারযুক্ত বাইনারি ওয়্যার ফ্রেমে
     /// (`[Magic 4B] + [Length 4B] + [SHA256d Checksum 4B] + [Payload]`) রূপান্তর করে
     pub fn encode_wire_frame(msg: &P2PMessage) -> Result<Vec<u8>, PeerManagerError> {
+        Self::encode_wire_frame_with_magic(msg, NETWORK_MAGIC)
+    }
+
+    pub fn encode_wire_frame_with_magic(
+        msg: &P2PMessage,
+        magic_bytes: [u8; 4],
+    ) -> Result<Vec<u8>, PeerManagerError> {
         let payload = bincode::serialize(msg)
             .map_err(|e| PeerManagerError::FrameDecodeError(e.to_string()))?;
 
@@ -305,7 +428,7 @@ impl PeerManager {
         let checksum_hash = sha256d(&payload);
 
         let mut frame = Vec::with_capacity(WIRE_HEADER_BYTES + payload.len());
-        frame.extend_from_slice(&NETWORK_MAGIC);
+        frame.extend_from_slice(&magic_bytes);
         frame.extend_from_slice(&len_bytes);
         frame.extend_from_slice(&checksum_hash[..4]);
         frame.extend_from_slice(&payload);
@@ -315,13 +438,20 @@ impl PeerManager {
 
     /// বাইনারি ওয়্যার ফ্রেম থেকে কনস্ট্যান্ট-টাইমে ম্যাজিক বাইটস ও ৪-বাইট `sha256d` চেকসাম যাচাই করে `P2PMessage` ডিকোড করে
     pub fn decode_wire_frame(frame: &[u8]) -> Result<P2PMessage, PeerManagerError> {
+        Self::decode_wire_frame_with_magic(frame, NETWORK_MAGIC)
+    }
+
+    pub fn decode_wire_frame_with_magic(
+        frame: &[u8],
+        expected_magic: [u8; 4],
+    ) -> Result<P2PMessage, PeerManagerError> {
         if frame.len() < WIRE_HEADER_BYTES {
             return Err(PeerManagerError::FrameDecodeError(
                 "ফ্রেম হেডার অসম্পূর্ণ (ন্যূনতম ১২ বাইট প্রয়োজন)".to_string(),
             ));
         }
 
-        if !constant_time_eq(&frame[0..4], &NETWORK_MAGIC) {
+        if !constant_time_eq(&frame[0..4], &expected_magic) {
             return Err(PeerManagerError::InvalidMagicBytes);
         }
 
@@ -329,9 +459,14 @@ impl PeerManager {
         len_bytes.copy_from_slice(&frame[4..8]);
         let expected_len = u32::from_le_bytes(len_bytes) as usize;
 
+        let Some(expected_frame_len) = WIRE_HEADER_BYTES.checked_add(expected_len) else {
+            return Err(PeerManagerError::FrameDecodeError(
+                "পেলোডের ফ্রেম দৈর্ঘ্য overflow করেছে".to_string(),
+            ));
+        };
         if expected_len == 0
             || expected_len > MAX_P2P_MESSAGE_BYTES
-            || frame.len() < WIRE_HEADER_BYTES + expected_len
+            || frame.len() != expected_frame_len
         {
             return Err(PeerManagerError::FrameDecodeError(
                 "পেলোড সাইজ মেলেনি বা সীমার বাইরে".to_string(),
@@ -348,7 +483,11 @@ impl PeerManager {
             ));
         }
 
-        bincode::deserialize(payload)
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .with_limit(MAX_P2P_MESSAGE_BYTES as u64)
+            .deserialize(payload)
             .map_err(|e| PeerManagerError::FrameDecodeError(e.to_string()))
     }
 
@@ -414,5 +553,99 @@ mod tests {
         let last_idx = encoded.len() - 1;
         encoded[last_idx] ^= 0x01;
         assert!(PeerManager::decode_wire_frame(&encoded).is_err());
+    }
+
+    #[test]
+    fn test_wire_frame_rejects_trailing_data_and_oversized_vector_claims() {
+        let mut frame = PeerManager::encode_wire_frame(&P2PMessage::Ping(7)).unwrap();
+        frame.push(0);
+        assert!(PeerManager::decode_wire_frame(&frame).is_err());
+
+        let mut frame = PeerManager::encode_wire_frame(&P2PMessage::Peers(Vec::new())).unwrap();
+        let payload_len = frame.len() - WIRE_HEADER_BYTES;
+        frame[WIRE_HEADER_BYTES + 4..WIRE_HEADER_BYTES + 12]
+            .copy_from_slice(&u64::MAX.to_le_bytes());
+        frame[4..8].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        let checksum = sha256d(&frame[WIRE_HEADER_BYTES..]);
+        frame[8..12].copy_from_slice(&checksum[..4]);
+        assert!(PeerManager::decode_wire_frame(&frame).is_err());
+    }
+
+    #[test]
+    fn test_cross_network_p2p_handshake_rejection() {
+        let mainnet_cfg = NetworkConfig::mainnet();
+        let testnet_cfg = NetworkConfig::testnet();
+        let now = 1_730_000_000;
+
+        let mut mainnet_pm = PeerManager::with_network(mainnet_cfg.clone());
+        let testnet_pm = PeerManager::with_network(testnet_cfg.clone());
+
+        let testnet_version = P2PMessage::Version {
+            protocol_version: PROTOCOL_VERSION,
+            chain_id: testnet_cfg.chain_id,
+            best_height: 10,
+            finalized_checkpoint: 5,
+            node_id: [0x22u8; 32],
+            listen_port: testnet_cfg.p2p_port,
+        };
+
+        // 1. Testnet frame (Testnet magic bytes) rejected by Mainnet node
+        let testnet_frame = testnet_pm.encode_frame(&testnet_version).unwrap();
+        let res_magic = mainnet_pm.process_handshake_frame(
+            "198.51.100.10:19332",
+            &testnet_frame,
+            [0x11u8; 32],
+            0,
+            0,
+            now,
+        );
+        assert_eq!(res_magic, Err(PeerManagerError::InvalidMagicBytes));
+        assert!(mainnet_pm.ban_manager.is_banned("198.51.100.10", now));
+
+        // 2. Spoofed frame using Mainnet magic bytes but Testnet chain_id (19333) is rejected
+        let spoofed_magic_frame =
+            PeerManager::encode_wire_frame_with_magic(&testnet_version, mainnet_cfg.magic_bytes)
+                .unwrap();
+        let res_chain = mainnet_pm.process_handshake_frame(
+            "198.51.100.11:19332",
+            &spoofed_magic_frame,
+            [0x11u8; 32],
+            0,
+            0,
+            now,
+        );
+        assert_eq!(
+            res_chain,
+            Err(PeerManagerError::ChainIdMismatch {
+                expected: mainnet_cfg.chain_id,
+                got: testnet_cfg.chain_id,
+            })
+        );
+        assert!(mainnet_pm.ban_manager.is_banned("198.51.100.11", now));
+
+        // 3. Matching Mainnet magic + chain_id succeeds
+        let mainnet_version = P2PMessage::Version {
+            protocol_version: PROTOCOL_VERSION,
+            chain_id: mainnet_cfg.chain_id,
+            best_height: 5,
+            finalized_checkpoint: 0,
+            node_id: [0x33u8; 32],
+            listen_port: mainnet_cfg.p2p_port,
+        };
+        let valid_frame = mainnet_pm.encode_frame(&mainnet_version).unwrap();
+        let reply = mainnet_pm
+            .process_handshake_frame("198.51.100.12:9332", &valid_frame, [0x11u8; 32], 1, 0, now)
+            .unwrap();
+        match reply {
+            P2PMessage::Version {
+                chain_id,
+                listen_port,
+                ..
+            } => {
+                assert_eq!(chain_id, mainnet_cfg.chain_id);
+                assert_eq!(listen_port, mainnet_cfg.p2p_port);
+            }
+            other => panic!("Expected Version reply, got {:?}", other),
+        }
     }
 }

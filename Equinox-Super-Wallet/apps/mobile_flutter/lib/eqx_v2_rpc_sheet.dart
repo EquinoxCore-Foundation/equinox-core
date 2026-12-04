@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'services/biometric_service.dart';
 import 'package:http/http.dart' as http;
 import 'eqx_multichain_sheet.dart';
 
@@ -291,6 +292,11 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
       _txResult = null;
     });
     try {
+      if (!await BiometricService.authenticateIfEnabled(
+        reason: 'Authenticate to broadcast this transaction.',
+      )) {
+        throw StateError('Transaction broadcast was not authorized.');
+      }
       final res = await _client.call('eqx_sendRawTransaction', [rawHex]);
       if (!mounted) return;
       setState(() => _txResult = res);

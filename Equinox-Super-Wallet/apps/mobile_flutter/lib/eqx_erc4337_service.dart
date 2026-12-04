@@ -4,6 +4,7 @@ import 'package:bip32/bip32.dart' as bip32;
 import 'package:bip39/bip39.dart' as bip39;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
+import 'services/biometric_service.dart';
 import 'package:web3dart/crypto.dart';
 import 'package:web3dart/web3dart.dart';
 import 'eqx_multichain_vault.dart';
@@ -22,12 +23,14 @@ class BaseSepoliaState {
 
 class UserOpResult {
   final bool submitted;
-  final String userOpHash;
+  final String? userOpHash;
+  final String? localSigningDigest;
   final String message;
 
   const UserOpResult({
     required this.submitted,
     required this.userOpHash,
+    required this.localSigningDigest,
     required this.message,
   });
 }
@@ -35,8 +38,10 @@ class UserOpResult {
 class EqxErc4337Service {
   static const int chainId = 84532; // Base Sepolia
   static const String baseSepoliaRpc = 'https://sepolia.base.org';
-  static const String entryPointV07 = '0x0000000071727De22E5E9d8BAf0edAc6f37da032';
-  static const String usdcContract = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
+  static const String entryPointV07 =
+      '0x0000000071727De22E5E9d8BAf0edAc6f37da032';
+  static const String usdcContract =
+      '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 
   static const _paymasterKey = 'eqx_base_sepolia_paymaster_url_v1';
   static const _storage = FlutterSecureStorage(
@@ -52,12 +57,8 @@ class EqxErc4337Service {
   }
 
   static Future<EthPrivateKey> _loadOwnerKey() async {
-    String? seed = await EqxMultiChainVault.loadSeedSecurely();
-    if (seed == null || !EqxMultiChainVault.isValidMnemonic(seed)) {
-      seed = EqxMultiChainVault.generateNewMnemonic();
-      await EqxMultiChainVault.saveSeedSecurely(seed);
-    }
-    final seedBytes = bip39.mnemonicToSeed(seed.trim());
+    final seed = await EqxMultiChainVault.requireUnlockedSeed();
+    final seedBytes = bip39.mnemonicToSeed(seed);
     final root = bip32.BIP32.fromSeed(seedBytes);
     final child = root.derivePath("m/44'/60'/0'/0/0");
     return EthPrivateKey(child.privateKey!);
@@ -81,7 +82,8 @@ class EqxErc4337Service {
 
   static Future<String> _fetchUsdcBalance(String address) async {
     try {
-      final cleanAddr = address.toLowerCase().replaceFirst('0x', '').padLeft(64, '0');
+      final cleanAddr =
+          address.toLowerCase().replaceFirst('0x', '').padLeft(64, '0');
       final data = '0x70a08231$cleanAddr'; // balanceOf(address)
       final res = await http
           .post(
@@ -100,14 +102,21 @@ class EqxErc4337Service {
           .timeout(const Duration(seconds: 6));
       if (res.statusCode == 200) {
         final body = jsonDecode(res.body) as Map<String, dynamic>;
-        final hexStr = (body['result'] ?? '0x0').toString().replaceFirst('0x', '');
-        final raw = hexStr.isEmpty ? BigInt.zero : BigInt.parse(hexStr, radix: 16);
+        final result = body['result']?.toString();
+        if (body['error'] != null ||
+            result == null ||
+            !RegExp(r'^0x[a-fA-F0-9]+$').hasMatch(result)) {
+          return 'Unavailable';
+        }
+        final hexStr = result.replaceFirst('0x', '');
+        final raw =
+            hexStr.isEmpty ? BigInt.zero : BigInt.parse(hexStr, radix: 16);
         final whole = raw ~/ BigInt.from(1000000);
         final frac = (raw % BigInt.from(1000000)).toString().padLeft(6, '0');
         return '$whole.${frac.substring(0, 4)}';
       }
     } catch (_) {}
-    return '0.0000';
+    return 'Unavailable';
   }
 
   static Future<String> _fetchEthBalance(String address) async {
@@ -126,18 +135,30 @@ class EqxErc4337Service {
           .timeout(const Duration(seconds: 6));
       if (res.statusCode == 200) {
         final body = jsonDecode(res.body) as Map<String, dynamic>;
-        final hexVal = (body['result'] ?? '0x0').toString().replaceFirst('0x', '');
-        final wei = hexVal.isEmpty ? BigInt.zero : BigInt.parse(hexVal, radix: 16);
+        final result = body['result']?.toString();
+        if (body['error'] != null ||
+            result == null ||
+            !RegExp(r'^0x[a-fA-F0-9]+$').hasMatch(result)) {
+          return 'Unavailable';
+        }
+        final hexVal = result.replaceFirst('0x', '');
+        final wei =
+            hexVal.isEmpty ? BigInt.zero : BigInt.parse(hexVal, radix: 16);
         final eth = wei / BigInt.from(10).pow(18);
         return eth.toStringAsFixed(5);
       }
     } catch (_) {}
-    return '0.00000';
+    return 'Unavailable';
   }
 
   /// Encodes ERC-20 transfer(address,uint256) strictly using BigInt (6 decimals for USDC)
-  static String encodeUsdcTransferCalldata(String recipientHex, BigInt amountMicroUsdc) {
-    final cleanTo = recipientHex.trim().toLowerCase().replaceFirst('0x', '').padLeft(64, '0');
+  static String encodeUsdcTransferCalldata(
+      String recipientHex, BigInt amountMicroUsdc) {
+    final cleanTo = recipientHex
+        .trim()
+        .toLowerCase()
+        .replaceFirst('0x', '')
+        .padLeft(64, '0');
     final amtHex = amountMicroUsdc.toRadixString(16).padLeft(64, '0');
     return '0xa9059cbb$cleanTo$amtHex';
   }
@@ -146,8 +167,10 @@ class EqxErc4337Service {
     final clean = amountText.trim();
     if (clean.isEmpty) return BigInt.zero;
     final parts = clean.split('.');
-    final whole = BigInt.tryParse(parts[0].isEmpty ? '0' : parts[0]) ?? BigInt.zero;
-    final fracStr = parts.length > 1 ? parts[1].padRight(6, '0').substring(0, 6) : '000000';
+    final whole =
+        BigInt.tryParse(parts[0].isEmpty ? '0' : parts[0]) ?? BigInt.zero;
+    final fracStr =
+        parts.length > 1 ? parts[1].padRight(6, '0').substring(0, 6) : '000000';
     final frac = BigInt.tryParse(fracStr) ?? BigInt.zero;
     return whole * BigInt.from(1000000) + frac;
   }
@@ -159,11 +182,17 @@ class EqxErc4337Service {
   }) async {
     final rec = recipient.trim();
     if (!RegExp(r'^0x[a-fA-F0-9]{40}$').hasMatch(rec)) {
-      throw Exception('Invalid EVM recipient address (must be 0x + 40 hex chars)');
+      throw Exception(
+          'Invalid EVM recipient address (must be 0x + 40 hex chars)');
     }
     final microAmt = parseUsdcToMicro(amountUsdc);
     if (microAmt <= BigInt.zero) {
       throw Exception('Amount must be greater than 0 USDC');
+    }
+    if (!await BiometricService.authenticateIfEnabled(
+      reason: 'Authenticate to authorize this USDC transaction.',
+    )) {
+      throw StateError('Transaction signing was not authorized.');
     }
 
     final ownerKey = await _loadOwnerKey();
@@ -199,8 +228,10 @@ class EqxErc4337Service {
     if (rpc.isEmpty) {
       return UserOpResult(
         submitted: false,
-        userOpHash: bytesToHex(digest, include0x: true),
-        message: 'Locally signed ERC-4337 UserOp ready! Add a free Pimlico/CDP Base Sepolia Paymaster URL to broadcast gasless on-chain.',
+        userOpHash: null,
+        localSigningDigest: bytesToHex(digest, include0x: true),
+        message:
+            'Local signature preview only. No UserOperation was submitted.',
       );
     }
 
@@ -223,13 +254,21 @@ class EqxErc4337Service {
     }
     final sponsorJson = jsonDecode(sponsorRes.body) as Map<String, dynamic>;
     if (sponsorJson['error'] != null) {
-      throw Exception('Paymaster Error: ${sponsorJson['error']['message'] ?? sponsorJson['error']}');
+      throw Exception(
+          'Paymaster Error: ${sponsorJson['error']['message'] ?? sponsorJson['error']}');
     }
 
     final sponsored = sponsorJson['result'] as Map<String, dynamic>?;
-    if (sponsored != null) {
-      userOp.addAll(sponsored);
+    if (sponsored == null || sponsored.isEmpty) {
+      throw StateError('Paymaster did not return sponsorship data.');
     }
+    final paymaster = sponsored['paymaster']?.toString() ?? '';
+    final paymasterData = sponsored['paymasterData']?.toString() ?? '';
+    if (!RegExp(r'^0x[a-fA-F0-9]{40}$').hasMatch(paymaster) ||
+        !RegExp(r'^0x[a-fA-F0-9]*$').hasMatch(paymasterData)) {
+      throw StateError('Paymaster response is missing valid sponsorship data.');
+    }
+    userOp.addAll(sponsored);
 
     // 2. Submit Sponsored UserOp to Bundler (eth_sendUserOperation)
     final sendRes = await http
@@ -245,15 +284,24 @@ class EqxErc4337Service {
         )
         .timeout(const Duration(seconds: 10));
 
+    if (sendRes.statusCode != 200) {
+      throw Exception('Bundler HTTP ${sendRes.statusCode}');
+    }
     final sendJson = jsonDecode(sendRes.body) as Map<String, dynamic>;
     if (sendJson['error'] != null) {
-      throw Exception('Bundler Error: ${sendJson['error']['message'] ?? sendJson['error']}');
+      throw Exception(
+          'Bundler Error: ${sendJson['error']['message'] ?? sendJson['error']}');
     }
-    final opHash = sendJson['result'].toString();
+    final opHash = sendJson['result']?.toString();
+    if (opHash == null || !RegExp(r'^0x[a-fA-F0-9]{64}$').hasMatch(opHash)) {
+      throw StateError('Bundler did not return a valid UserOperation hash.');
+    }
     return UserOpResult(
       submitted: true,
       userOpHash: opHash,
-      message: 'Gasless UserOperation submitted to Base Sepolia Bundler!',
+      localSigningDigest: null,
+      message:
+          'Bundler accepted the UserOperation for submission. On-chain execution is not yet confirmed.',
     );
   }
 }

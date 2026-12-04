@@ -2,23 +2,26 @@
 #![forbid(unsafe_code)]
 
 use crate::config::{
-    CHAIN_ID, COIN, DEFAULT_RPC_PORT, MAX_SUPPLY, MIN_RELAY_TX_FEE, SYMBOL, TOKEN_DECIMALS,
-    TOKEN_NAME,
+    NetworkConfig, COIN, MAX_SUPPLY, MIN_RELAY_TX_FEE, SYMBOL, TOKEN_DECIMALS, TOKEN_NAME,
 };
 use crate::consensus::tokenomics::TokenomicsEngine;
-use crate::crypto::hash::constant_time_eq;
+use crate::crypto::hash::{constant_time_eq, sha256d};
 use crate::dex::LiquidityPool;
+use crate::evm_engine::EquinoxEvmEngine;
 use crate::mempool::fee_estimator::FeeEstimator;
 use crate::mempool::pool::Mempool;
-use crate::primitives::transaction::Transaction;
+use crate::primitives::transaction::{Transaction, TxOutput};
+use crate::state::outpoint::OutPoint;
 use crate::state::utxo_set::UtxoSet;
 use crate::storage::flatfile::FlatFileStorage;
-use crate::wallet::address::is_valid_address;
+use crate::token_registry::NativeTokenRegistry;
+use crate::wallet::address::is_valid_address_for_network;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -89,10 +92,15 @@ impl JsonRpcResponse {
 }
 
 pub struct RpcSharedState {
+    pub network_config: NetworkConfig,
+    pub dex_state_path: PathBuf,
+    pub token_state_path: PathBuf,
     pub utxo_set: UtxoSet,
     pub mempool: Mempool,
     pub fee_estimator: FeeEstimator,
     pub dex_pool: LiquidityPool,
+    pub evm_engine: EquinoxEvmEngine,
+    pub token_registry: NativeTokenRegistry,
     pub storage: Option<FlatFileStorage>,
     pub best_height: u64,
     pub finalized_height: u64,
@@ -100,6 +108,7 @@ pub struct RpcSharedState {
     pub pending_p2p_relays: VecDeque<Transaction>,
     pub required_api_bearer_token: Option<String>,
     pub tx_height_index: HashMap<[u8; 32], u64>,
+    pub faucet_nonce: u64,
 }
 
 impl RpcSharedState {
@@ -111,7 +120,35 @@ impl RpcSharedState {
         finalized_height: u64,
         peer_count: usize,
     ) -> Self {
-                let default_dex = if let Ok(saved_pool) = LiquidityPool::load_from_file("dex_state.dat") {
+        let default_cfg = NetworkConfig::testnet();
+        let default_dir = PathBuf::from(&default_cfg.data_dir);
+        Self::new_with_network(
+            utxo_set,
+            mempool,
+            storage,
+            best_height,
+            finalized_height,
+            peer_count,
+            default_cfg,
+            default_dir,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_network(
+        utxo_set: UtxoSet,
+        mempool: Mempool,
+        storage: Option<FlatFileStorage>,
+        best_height: u64,
+        finalized_height: u64,
+        peer_count: usize,
+        network_config: NetworkConfig,
+        data_dir: PathBuf,
+    ) -> Self {
+        let dex_state_path = data_dir.join("dex_state.dat");
+        let token_state_path = data_dir.join("token_registry.json");
+
+        let default_dex = if let Ok(saved_pool) = LiquidityPool::load_from_file(&dex_state_path) {
             saved_pool
         } else {
             let mut pool = LiquidityPool::new(SYMBOL.to_string(), "USDT".to_string());
@@ -122,6 +159,10 @@ impl RpcSharedState {
             );
             pool
         };
+
+        let token_registry =
+            NativeTokenRegistry::load_from_disk(&token_state_path).unwrap_or_default();
+        let evm_engine = EquinoxEvmEngine::new(network_config.chain_id);
 
         let mut initial_tx_index = HashMap::new();
         if let Some(ref disk) = storage {
@@ -135,10 +176,15 @@ impl RpcSharedState {
         }
 
         Self {
+            network_config,
+            dex_state_path,
+            token_state_path,
             utxo_set,
             mempool,
             fee_estimator: FeeEstimator::new(),
             dex_pool: default_dex,
+            evm_engine,
+            token_registry,
             storage,
             best_height,
             finalized_height,
@@ -146,6 +192,7 @@ impl RpcSharedState {
             pending_p2p_relays: VecDeque::new(),
             required_api_bearer_token: None,
             tx_height_index: initial_tx_index,
+            faucet_nonce: 0,
         }
     }
 }
@@ -163,7 +210,10 @@ impl IpRateLimiter {
             self.counts.clear();
         }
         if self.counts.len() >= MAX_TRACKED_RATE_LIMIT_IPS && !self.counts.contains_key(ip) {
-            return false;
+            // Anti-DoS state exhaustion: evict an existing entry instead of rejecting all new IPs
+            if let Some(first_key) = self.counts.keys().next().cloned() {
+                self.counts.remove(&first_key);
+            }
         }
         let counter = self.counts.entry(ip.to_string()).or_insert(0);
         if *counter >= MAX_RPC_REQUESTS_PER_MINUTE {
@@ -177,13 +227,37 @@ impl IpRateLimiter {
 pub struct RpcServer;
 
 impl RpcServer {
+    fn validate_bind_policy(bind_addr: &str, has_bearer_token: bool) -> Result<(), String> {
+        let address: SocketAddr = bind_addr
+            .parse()
+            .map_err(|e| format!("Invalid RPC bind address ({}): {}", bind_addr, e))?;
+        if !address.ip().is_loopback() && !has_bearer_token {
+            return Err(
+                "Non-loopback RPC binds require a non-empty bearer token".to_string(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn start_background(
         bind_addr: Option<&str>,
         shared_state: Arc<Mutex<RpcSharedState>>,
     ) -> Result<String, String> {
+        let (default_rpc_port, has_bearer_token) = {
+            let guard = shared_state
+                .lock()
+                .map_err(|_| "RPC state lock poisoned while checking bind policy".to_string())?;
+            let has_token = guard
+                .required_api_bearer_token
+                .as_ref()
+                .map(|token| !token.is_empty())
+                .unwrap_or(false);
+            (guard.network_config.rpc_port, has_token)
+        };
         let addr_str = bind_addr
             .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("127.0.0.1:{}", DEFAULT_RPC_PORT));
+            .unwrap_or_else(|| format!("127.0.0.1:{}", default_rpc_port));
+        Self::validate_bind_policy(&addr_str, has_bearer_token)?;
 
         let listener = TcpListener::bind(&addr_str)
             .map_err(|e| format!("Failed to bind RPC port ({}): {}", addr_str, e))?;
@@ -263,8 +337,16 @@ impl RpcServer {
         let mut buf = Vec::with_capacity(8192);
         let mut temp = [0u8; 8192];
         let mut expected_total_len: Option<usize> = None;
+        let read_deadline = std::time::Instant::now() + Duration::from_secs(10);
 
         loop {
+            // Anti-Slowloris guard: enforce strict 10-second overall wall-clock deadline on complete HTTP payload read
+            if std::time::Instant::now() > read_deadline {
+                let err_resp =
+                    JsonRpcResponse::error(Value::Null, -32000, "Request Timeout: Slowloris guard triggered");
+                return Self::write_http_json(&mut stream, 408, &err_resp);
+            }
+
             let to_read = match expected_total_len {
                 Some(target_len) => {
                     let remaining = target_len.saturating_sub(buf.len());
@@ -290,20 +372,72 @@ impl RpcServer {
                             .or_else(|| buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2)));
                         if let Some((hdr_end, sep_len)) = pos_opt {
                             let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
-                            let mut content_len = 0usize;
-                            for line in hdr_str.lines() {
+                            let mut content_len = None;
+                            let mut transfer_encoding = false;
+                            for line in hdr_str.lines().skip(1) {
                                 if let Some((k, v)) = line.split_once(':') {
                                     if k.trim().eq_ignore_ascii_case("Content-Length") {
-                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
-                                        break;
+                                        if content_len.is_some() {
+                                            let err_resp = JsonRpcResponse::error(
+                                                Value::Null,
+                                                -32600,
+                                                "Duplicate Content-Length header",
+                                            );
+                                            return Self::write_http_json(&mut stream, 400, &err_resp);
+                                        }
+                                        let Ok(parsed_len) = v.trim().parse::<usize>() else {
+                                            let err_resp = JsonRpcResponse::error(
+                                                Value::Null,
+                                                -32600,
+                                                "Invalid Content-Length header",
+                                            );
+                                            return Self::write_http_json(&mut stream, 400, &err_resp);
+                                        };
+                                        content_len = Some(parsed_len);
+                                    } else if k.trim().eq_ignore_ascii_case("Transfer-Encoding") {
+                                        transfer_encoding = true;
                                     }
                                 }
                             }
-                            expected_total_len = Some(hdr_end + sep_len + content_len);
+                            let is_post = hdr_str
+                                .lines()
+                                .next()
+                                .map(|line| line.starts_with("POST "))
+                                .unwrap_or(false);
+                            if transfer_encoding || (is_post && content_len.is_none()) {
+                                let err_resp = JsonRpcResponse::error(
+                                    Value::Null,
+                                    -32600,
+                                    "Unsupported or missing HTTP request framing",
+                                );
+                                return Self::write_http_json(&mut stream, 400, &err_resp);
+                            }
+                            let content_len = content_len.unwrap_or(0);
+                            if content_len > MAX_RPC_BODY_BYTES {
+                                let err_resp =
+                                    JsonRpcResponse::error(Value::Null, -32600, "Payload Too Large (Content-Length exceeds 256KB)");
+                                return Self::write_http_json(&mut stream, 413, &err_resp);
+                            }
+                            expected_total_len = hdr_end
+                                .checked_add(sep_len)
+                                .and_then(|s| s.checked_add(content_len));
+                            if expected_total_len.is_none() {
+                                let err_resp =
+                                    JsonRpcResponse::error(Value::Null, -32600, "Invalid Content-Length overflow");
+                                return Self::write_http_json(&mut stream, 400, &err_resp);
+                            }
                         }
                     }
                     if let Some(target_len) = expected_total_len {
                         if buf.len() >= target_len {
+                            if buf.len() > target_len {
+                                let err_resp = JsonRpcResponse::error(
+                                    Value::Null,
+                                    -32600,
+                                    "Unexpected bytes after HTTP request body",
+                                );
+                                return Self::write_http_json(&mut stream, 400, &err_resp);
+                            }
                             buf.truncate(target_len);
                             break;
                         }
@@ -328,9 +462,6 @@ impl RpcServer {
 
         if trimmed_req.starts_with("OPTIONS ") || trimmed_req.starts_with("OPTIONS\r") || trimmed_req.starts_with("OPTIONS\n") || trimmed_req == "OPTIONS" {
             let cors_headers = "HTTP/1.1 204 No Content\r\n\
-Access-Control-Allow-Origin: *\r\n\
-Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n\
-Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
 Content-Length: 0\r\n\
 Connection: close\r\n\r\n";
             let _ = stream.write_all(cors_headers.as_bytes());
@@ -348,9 +479,6 @@ Connection: close\r\n\r\n";
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\n\
 Content-Type: {}\r\n\
-Access-Control-Allow-Origin: *\r\n\
-Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n\
-Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
 Content-Length: {}\r\n\
 Connection: close\r\n\r\n{}",
                     content_type,
@@ -407,7 +535,9 @@ Connection: close\r\n\r\n{}",
             "/" | "/health" => Some((
                 json!({
                     "status": "ok",
-                    "chain_id": CHAIN_ID,
+                    "network": state.network_config.network.as_str(),
+                    "chain_id": state.network_config.chain_id,
+                    "faucet_enabled": state.network_config.is_faucet_enabled(),
                     "height": state.best_height
                 })
                 .to_string(),
@@ -448,6 +578,7 @@ Connection: close\r\n\r\n{}",
         let status_text = match status_code {
             200 => "200 OK",
             401 => "401 Unauthorized",
+            408 => "408 Request Timeout",
             413 => "413 Payload Too Large",
             429 => "429 Too Many Requests",
             503 => "503 Service Unavailable",
@@ -457,9 +588,6 @@ Connection: close\r\n\r\n{}",
         let http_response = format!(
             "HTTP/1.1 {}\r\n\
 Content-Type: application/json; charset=utf-8\r\n\
-Access-Control-Allow-Origin: *\r\n\
-Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n\
-Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
 Content-Length: {}\r\n\
 Connection: close\r\n\r\n{}",
             status_text,
@@ -509,20 +637,113 @@ Connection: close\r\n\r\n{}",
             other => other,
         };
 
-        let token_params = serde_json::to_value(&req.params).unwrap_or(serde_json::Value::Null);
-    if let Some(token_res) = crate::token_rpc::handle_token_rpc(normalized_method, &token_params) {
-        return JsonRpcResponse::success(req_id, token_res);
-    }
-    if let Some(evm_res) = crate::evm_rpc::handle_evm_rpc(normalized_method, &token_params) {
-        return JsonRpcResponse::success(req_id, evm_res);
-    }
+        // Security Hardening: Strictly enforce NetworkConfig.faucet_enabled for all faucet/test-mint endpoints.
+        let is_faucet_method = matches!(
+            normalized_method,
+            "eqx_evmFund" | "eqx_faucet" | "eqx_testMint" | "eqx_faucetMint"
+        );
+        if is_faucet_method && !state.network_config.is_faucet_enabled() {
+            return JsonRpcResponse::error(
+                req_id,
+                -32601,
+                format!(
+                    "Faucet endpoint '{}' is strictly disabled on mainnet (faucet_enabled == false)",
+                    normalized_method
+                ),
+            );
+        }
 
-    match normalized_method {
-            "eth_chainId" => {
-                JsonRpcResponse::success(req_id, json!(format!("0x{:x}", CHAIN_ID)))
+        let token_params = serde_json::to_value(&req.params).unwrap_or(serde_json::Value::Null);
+        let token_save_path = state.token_state_path.clone();
+        if let Some(token_res) = crate::token_rpc::handle_token_rpc_with_registry(
+            normalized_method,
+            &token_params,
+            &mut state.token_registry,
+            Some(&token_save_path),
+        ) {
+            return JsonRpcResponse::success(req_id, token_res);
+        }
+        let net_cfg_snapshot = state.network_config.clone();
+        if let Some(evm_res) = crate::evm_rpc::handle_evm_rpc_with_config(
+            normalized_method,
+            &token_params,
+            &net_cfg_snapshot,
+            &mut state.evm_engine,
+        ) {
+            return match evm_res {
+                Ok(val) => JsonRpcResponse::success(req_id, val),
+                Err((code, msg)) => JsonRpcResponse::error(req_id, code, msg),
+            };
+        }
+
+        let active_chain_id = state.network_config.chain_id;
+        let active_network = state.network_config.network;
+
+        match normalized_method {
+            "eqx_faucet" | "eqx_testMint" | "eqx_faucetMint" => {
+                let Some(addr_str) = Self::extract_first_string_param(&req.params) else {
+                    return JsonRpcResponse::error(req_id, -32602, "Missing faucet recipient address");
+                };
+                let trimmed = addr_str.trim();
+                if !is_valid_address_for_network(trimmed, active_network) {
+                    return JsonRpcResponse::error(
+                        req_id,
+                        -32602,
+                        format!(
+                            "Invalid {} address for faucet: {}",
+                            active_network.as_str(),
+                            trimmed
+                        ),
+                    );
+                }
+
+                let amount_atomic = Self::extract_second_u64_param(&req.params)
+                    .unwrap_or(10 * COIN)
+                    .max(1);
+                let current_supply = state.utxo_set.verify_supply_invariant().unwrap_or(0);
+                let Some(new_supply) = current_supply.checked_add(amount_atomic) else {
+                    return JsonRpcResponse::error(req_id, -32010, "Faucet amount overflow");
+                };
+                if new_supply > MAX_SUPPLY {
+                    return JsonRpcResponse::error(
+                        req_id,
+                        -32010,
+                        "Faucet mint would exceed 21M MAX_SUPPLY cap",
+                    );
+                }
+
+                state.faucet_nonce = state.faucet_nonce.wrapping_add(1);
+                let mut seed = Vec::with_capacity(64);
+                seed.extend_from_slice(b"EQX_TESTNET_FAUCET_UTXO_V1");
+                seed.extend_from_slice(&active_chain_id.to_le_bytes());
+                seed.extend_from_slice(&state.faucet_nonce.to_le_bytes());
+                seed.extend_from_slice(trimmed.as_bytes());
+                let txid = sha256d(&seed);
+                let outpoint = OutPoint::new(txid, 0);
+                let output = TxOutput::new(amount_atomic, trimmed.to_string());
+                if let Err(e) = state.utxo_set.add_utxo_checked(outpoint, output) {
+                    return JsonRpcResponse::error(req_id, -32010, e);
+                }
+
+                JsonRpcResponse::success(
+                    req_id,
+                    json!({
+                        "ok": true,
+                        "network": active_network.as_str(),
+                        "chain_id": active_chain_id,
+                        "address": trimmed,
+                        "amount_atomic": amount_atomic,
+                        "amount_eqx": Self::format_atomic_to_eqx(amount_atomic),
+                        "txid": hex::encode(txid)
+                    }),
+                )
             }
 
-            "net_version" => JsonRpcResponse::success(req_id, json!(CHAIN_ID.to_string())),
+            "eth_chainId" => {
+                JsonRpcResponse::success(req_id, json!(format!("0x{:x}", active_chain_id)))
+            }
+
+            "net_version" => JsonRpcResponse::success(req_id, json!(active_chain_id.to_string())),
 
             "eth_blockNumber" | "eqx_blockNumber" => {
                 JsonRpcResponse::success(req_id, json!(format!("0x{:x}", state.best_height)))
@@ -539,8 +760,8 @@ Connection: close\r\n\r\n{}",
                 let amount_atomic = req.params.as_array().and_then(|a| a.get(2)).and_then(|v| v.as_u64()).unwrap_or(0);
                 let asset = req.params.as_array().and_then(|a| a.get(3)).and_then(|v| v.as_str()).unwrap_or(SYMBOL);
 
-                let sender_valid = is_valid_address(sender.trim());
-                let recipient_valid = is_valid_address(recipient.trim())
+                let sender_valid = is_valid_address_for_network(sender.trim(), active_network);
+                let recipient_valid = is_valid_address_for_network(recipient.trim(), active_network)
                     || (recipient.starts_with("0x") && recipient.len() == 42)
                     || (recipient.starts_with("bc1") && recipient.len() >= 42)
                     || (recipient.starts_with("T") && recipient.len() == 34)
@@ -564,7 +785,7 @@ Connection: close\r\n\r\n{}",
                         "protocol": "EQUINOX_SWIFT_ISO20022_NON_CUSTODIAL",
                         "uetr": uetr,
                         "bic_routing_code": "EQXINB2LXXX",
-                        "chain_id": CHAIN_ID,
+                        "chain_id": active_chain_id,
                         "asset": asset,
                         "sender_valid": sender_valid,
                         "recipient_valid": recipient_valid,
@@ -580,13 +801,14 @@ Connection: close\r\n\r\n{}",
             "eqx_validateAddress" => {
                 let addr_str =
                     Self::extract_first_string_param(&req.params).unwrap_or_default();
-                let valid = is_valid_address(addr_str.trim());
+                let valid = is_valid_address_for_network(addr_str.trim(), active_network);
                 JsonRpcResponse::success(
                     req_id,
                     json!({
                         "isvalid": valid,
                         "address": addr_str.trim(),
-                        "chain_id": CHAIN_ID
+                        "network": active_network.as_str(),
+                        "chain_id": active_chain_id
                     }),
                 )
             }
@@ -610,7 +832,7 @@ Connection: close\r\n\r\n{}",
                     return JsonRpcResponse::error(req_id, -32602, "Missing wallet address param");
                 };
                 let trimmed = addr_str.trim();
-                if !is_valid_address(trimmed) {
+                if !is_valid_address_for_network(trimmed, active_network) {
                     return JsonRpcResponse::error(
                         req_id,
                         -32602,
@@ -647,7 +869,7 @@ Connection: close\r\n\r\n{}",
                     return JsonRpcResponse::error(req_id, -32602, "Missing wallet address param");
                 };
                 let trimmed = addr_str.trim();
-                if !is_valid_address(trimmed) {
+                if !is_valid_address_for_network(trimmed, active_network) {
                     return JsonRpcResponse::error(
                         req_id,
                         -32602,
@@ -684,7 +906,7 @@ Connection: close\r\n\r\n{}",
                 let Some(tx_hex) = Self::extract_first_string_param(&req.params) else {
                     return JsonRpcResponse::error(req_id, -32602, "Missing TxHash parameter");
                 };
-                let clean = tx_hex.trim().trim_start_matches("0x");
+                let clean = tx_hex.trim().strip_prefix("0x").or_else(|| tx_hex.trim().strip_prefix("0X")).unwrap_or(tx_hex.trim());
                 let Ok(bytes) = hex::decode(clean) else {
                     return JsonRpcResponse::error(req_id, -32602, "Invalid hex TxHash");
                 };
@@ -814,7 +1036,7 @@ Connection: close\r\n\r\n{}",
                     req_id,
                     json!({
                         "router_mode": "NON_CUSTODIAL_AMM_V2",
-                        "chain_id": CHAIN_ID,
+                        "chain_id": active_chain_id,
                         "token_a": state.dex_pool.token_a,
                         "token_b": state.dex_pool.token_b,
                         "reserve_a_atomic": eqx_res.to_string(),
@@ -832,7 +1054,7 @@ Connection: close\r\n\r\n{}",
                 let Some(provider_addr) = Self::extract_first_string_param(&req.params) else {
                     return JsonRpcResponse::error(req_id, -32602, "Missing provider EQX address");
                 };
-                if !is_valid_address(provider_addr.trim()) {
+                if !is_valid_address_for_network(provider_addr.trim(), active_network) {
                     return JsonRpcResponse::error(req_id, -32602, "Invalid Equinox provider address");
                 }
                 let amount_a = req
@@ -848,13 +1070,14 @@ Connection: close\r\n\r\n{}",
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
 
+                let dex_path = state.dex_state_path.clone();
                 match state.dex_pool.add_liquidity(
                     provider_addr.trim(),
                     amount_a as u128,
                     amount_b as u128,
                 ) {
                     Ok(minted_lp) => {
-                        let _ = state.dex_pool.save_to_file("dex_state.dat");
+                        let _ = state.dex_pool.save_to_file(&dex_path);
                         JsonRpcResponse::success(
                             req_id,
                             json!({
@@ -889,12 +1112,13 @@ Connection: close\r\n\r\n{}",
                     .and_then(|v| v.as_u64())
                     .unwrap_or(1);
 
+                let dex_path = state.dex_state_path.clone();
                 match state
                     .dex_pool
                     .swap(token_in.trim(), amount_in as u128, min_out as u128)
                 {
                     Ok(actual_out) => {
-                        let _ = state.dex_pool.save_to_file("dex_state.dat");
+                        let _ = state.dex_pool.save_to_file(&dex_path);
                         JsonRpcResponse::success(
                             req_id,
                             json!({
@@ -964,7 +1188,7 @@ Connection: close\r\n\r\n{}",
                 let Some(raw_hex) = Self::extract_first_string_param(&req.params) else {
                     return JsonRpcResponse::error(req_id, -32602, "Hex raw_tx string required");
                 };
-                let clean_hex = raw_hex.trim().trim_start_matches("0x");
+                let clean_hex = raw_hex.trim().strip_prefix("0x").or_else(|| raw_hex.trim().strip_prefix("0X")).unwrap_or(raw_hex.trim());
                 let Ok(tx_bytes) = hex::decode(clean_hex) else {
                     return JsonRpcResponse::error(req_id, -32602, "Invalid hex encoding");
                 };
@@ -996,7 +1220,9 @@ Connection: close\r\n\r\n{}",
                 JsonRpcResponse::success(
                     req_id,
                     json!({
-                        "chain_id": CHAIN_ID,
+                        "network": active_network.as_str(),
+                        "chain_id": active_chain_id,
+                        "faucet_enabled": state.network_config.is_faucet_enabled(),
                         "token_name": TOKEN_NAME,
                         "symbol": SYMBOL,
                         "decimals": TOKEN_DECIMALS,
@@ -1061,6 +1287,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_public_rpc_bind_requires_bearer_token() {
+        assert!(RpcServer::validate_bind_policy("127.0.0.1:8545", false).is_ok());
+        assert!(RpcServer::validate_bind_policy("[::1]:8545", false).is_ok());
+        assert!(RpcServer::validate_bind_policy("0.0.0.0:8545", false).is_err());
+        assert!(RpcServer::validate_bind_policy("0.0.0.0:8545", true).is_ok());
+    }
+
+    #[test]
     fn test_rpc_cex_aliases_rate_limiter_and_supply_endpoints() {
         let shared = Arc::new(Mutex::new(RpcSharedState::new(
             UtxoSet::new(),
@@ -1084,6 +1318,106 @@ mod tests {
             assert!(limiter.check_and_increment("203.0.113.5", 1_000));
         }
         assert!(!limiter.check_and_increment("203.0.113.5", 1_000));
+    }
+
+    #[test]
+    fn test_localhost_rate_limit_and_eviction() {
+        let mut limiter = IpRateLimiter::default();
+        for ip in ["127.0.0.1", "::1", "localhost"] {
+            for _ in 0..MAX_RPC_REQUESTS_PER_MINUTE {
+                assert!(limiter.check_and_increment(ip, 1_000));
+            }
+            assert!(!limiter.check_and_increment(ip, 1_000));
+        }
+
+        // Fill table up to MAX_TRACKED_RATE_LIMIT_IPS
+        for i in 0..MAX_TRACKED_RATE_LIMIT_IPS {
+            let ip = format!("10.0.{}.{}", (i / 256) % 256, i % 256);
+            limiter.check_and_increment(&ip, 1_000);
+        }
+
+        // New IP must not be locked out due to state exhaustion
+        assert!(limiter.check_and_increment("198.51.100.1", 1_000));
+    }
+
+    #[test]
+    fn test_mainnet_faucet_lock() {
+        let mainnet_cfg = NetworkConfig::mainnet();
+        assert!(!mainnet_cfg.faucet_enabled);
+        assert!(!mainnet_cfg.is_faucet_enabled());
+
+        let mainnet_shared = Arc::new(Mutex::new(RpcSharedState::new_with_network(
+            UtxoSet::new(),
+            Mempool::with_network(&mainnet_cfg),
+            None,
+            100,
+            90,
+            8,
+            mainnet_cfg.clone(),
+            std::env::temp_dir().join("eqx_rpc_mainnet_faucet_test"),
+        )));
+
+        // Every faucet / test-mint endpoint must strictly return an error on Mainnet
+        for method in ["eqx_evmFund", "eqx_faucet", "eqx_testMint", "eqx_faucetMint"] {
+            let fund_req = format!(
+                r#"{{"jsonrpc":"2.0","id":42,"method":"{}","params":{{"address":"0x1111111111111111111111111111111111111111"}}}}"#,
+                method
+            );
+            let resp = RpcServer::process_json_rpc_payload(&fund_req, &mainnet_shared);
+            assert!(
+                resp.error.is_some(),
+                "Mainnet must reject faucet method {}",
+                method
+            );
+            assert!(resp.error.unwrap().message.contains("disabled on mainnet"));
+        }
+
+        // Testnet allows faucet calls and reports Testnet chain_id (19333)
+        let testnet_cfg = NetworkConfig::testnet();
+        assert!(testnet_cfg.faucet_enabled);
+        let testnet_shared = Arc::new(Mutex::new(RpcSharedState::new_with_network(
+            UtxoSet::new(),
+            Mempool::with_network(&testnet_cfg),
+            None,
+            10,
+            0,
+            1,
+            testnet_cfg.clone(),
+            std::env::temp_dir().join("eqx_rpc_testnet_faucet_test"),
+        )));
+
+        let evm_fund_req = r#"{"jsonrpc":"2.0","id":43,"method":"eqx_evmFund","params":{"address":"0x1111111111111111111111111111111111111111"}}"#;
+        let testnet_resp = RpcServer::process_json_rpc_payload(evm_fund_req, &testnet_shared);
+        assert!(testnet_resp.error.is_none());
+        assert_eq!(testnet_resp.result.unwrap()["ok"], true);
+
+        let chain_req = r#"{"jsonrpc":"2.0","id":44,"method":"eth_chainId","params":[]}"#;
+        assert_eq!(
+            RpcServer::process_json_rpc_payload(chain_req, &mainnet_shared).result,
+            Some(json!("0x2475"))
+        );
+        assert_eq!(
+            RpcServer::process_json_rpc_payload(chain_req, &testnet_shared).result,
+            Some(json!("0x4b85"))
+        );
+    }
+
+    #[test]
+    fn test_case_insensitive_hex_prefix_handling() {
+        let shared = Arc::new(Mutex::new(RpcSharedState::new(
+            UtxoSet::new(),
+            Mempool::new(),
+            None,
+            100,
+            90,
+            8,
+        )));
+
+        // Uppercase 0X prefix should not return "Invalid hex TxHash" error
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"eqx_getTransactionByHash","params":["0X112233445566778899001122334455667788990011223344556677889900aabb"]}"#;
+        let resp = RpcServer::process_json_rpc_payload(req, &shared);
+        // It correctly parsed hex (returns -32004 Transaction not found, rather than -32602 Invalid hex)
+        assert_eq!(resp.error.unwrap().code, -32004);
     }
 }
 

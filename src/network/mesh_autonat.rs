@@ -3,7 +3,7 @@
 // Equinox (EQX) L1 — Serverless Internet P2P Mesh, Gossip Peer Exchange (PEX),
 // AutoNAT Public-IP Consensus & Simultaneous Hole-Punching Rendezvous Engine.
 
-use crate::config::DEFAULT_P2P_PORT;
+use crate::config::{NetworkConfig, DEFAULT_P2P_PORT};
 use crate::crypto::hash::{sha256d_tagged, Hash256};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -163,6 +163,17 @@ impl ServerlessP2PMesh {
     /// ৪. একই ওয়াইফাই বা লোকাল নেটওয়ার্কে (LAN) থাকা কম্পিউটার রেজিস্টার করে
     pub fn register_lan_peer(&mut self, lan_ip: &str, port: u16) -> bool {
         let p = if port == 0 { DEFAULT_P2P_PORT } else { port };
+        let endpoint = format!("{}:{}", lan_ip.trim(), p);
+        self.lan_discovered_endpoints.insert(endpoint)
+    }
+
+    pub fn register_lan_peer_for_network(
+        &mut self,
+        lan_ip: &str,
+        port: u16,
+        config: &NetworkConfig,
+    ) -> bool {
+        let p = if port == 0 { config.p2p_port } else { port };
         let endpoint = format!("{}:{}", lan_ip.trim(), p);
         self.lan_discovered_endpoints.insert(endpoint)
     }

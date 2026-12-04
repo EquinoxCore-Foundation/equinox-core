@@ -26,11 +26,7 @@ class _EqxMultiChainSheetState extends State<EqxMultiChainSheet> {
       _error = null;
     });
     try {
-      String? seed = await EqxMultiChainVault.loadSeedSecurely();
-      if (seed == null || !EqxMultiChainVault.isValidMnemonic(seed)) {
-        seed = EqxMultiChainVault.generateNewMnemonic();
-        await EqxMultiChainVault.saveSeedSecurely(seed);
-      }
+      final seed = await EqxMultiChainVault.requireUnlockedSeed();
       final addrs = await EqxMultiChainVault.deriveAddresses(seed);
       final list = await EqxMultiChainVault.fetchAllBalances(addrs);
       if (!mounted) return;
@@ -66,7 +62,10 @@ class _EqxMultiChainSheetState extends State<EqxMultiChainSheet> {
                 children: [
                   Text(
                     'Multi-Chain Sovereign Vault',
-                    style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+                    style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold),
                   ),
                   Text(
                     'Hardware Encrypted BIP-39 • Read-Only Receive',
@@ -105,7 +104,10 @@ class _EqxMultiChainSheetState extends State<EqxMultiChainSheet> {
                       backgroundColor: const Color(0xFF1E293B),
                       child: Text(
                         item.symbol,
-                        style: const TextStyle(color: Colors.amber, fontSize: 10, fontWeight: FontWeight.bold),
+                        style: const TextStyle(
+                            color: Colors.amber,
+                            fontSize: 10,
+                            fontWeight: FontWeight.bold),
                       ),
                     ),
                     const SizedBox(width: 12),
@@ -115,12 +117,16 @@ class _EqxMultiChainSheetState extends State<EqxMultiChainSheet> {
                         children: [
                           Text(
                             '${item.chainName} (${item.status})',
-                            style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 13),
                           ),
                           const SizedBox(height: 2),
                           Text(
                             '${item.address.substring(0, 10)}...${item.address.substring(item.address.length - 8)}',
-                            style: const TextStyle(color: Colors.white54, fontSize: 11),
+                            style: const TextStyle(
+                                color: Colors.white54, fontSize: 11),
                           ),
                         ],
                       ),
@@ -130,19 +136,27 @@ class _EqxMultiChainSheetState extends State<EqxMultiChainSheet> {
                       children: [
                         Text(
                           '${item.balance} ${item.symbol}',
-                          style: const TextStyle(color: Color(0xFF00E5A0), fontWeight: FontWeight.bold, fontSize: 12),
+                          style: const TextStyle(
+                              color: Color(0xFF00E5A0),
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12),
                         ),
                         InkWell(
                           onTap: () {
-                            Clipboard.setData(ClipboardData(text: item.address));
+                            Clipboard.setData(
+                                ClipboardData(text: item.address));
                             HapticFeedback.lightImpact();
                             ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(content: Text('${item.symbol} Receive Address Copied!')),
+                              SnackBar(
+                                  content: Text(
+                                      '${item.symbol} Receive Address Copied!')),
                             );
                           },
                           child: const Padding(
                             padding: EdgeInsets.only(top: 4),
-                            child: Text('Copy Address', style: TextStyle(color: Color(0xFF38BDF8), fontSize: 11)),
+                            child: Text('Copy Address',
+                                style: TextStyle(
+                                    color: Color(0xFF38BDF8), fontSize: 11)),
                           ),
                         ),
                       ],

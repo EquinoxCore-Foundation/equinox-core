@@ -1,3 +1,4 @@
+use crate::config::NetworkConfig;
 use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
@@ -197,7 +198,14 @@ impl RpcHardeningGuard {
         }
     }
 
-    /// Blocks oversized RPC bodies and disables faucet methods (`eqx_evmFund`) on mainnet.
+    pub fn from_network_config(config: &NetworkConfig) -> Self {
+        Self {
+            max_body_bytes: DEFAULT_MAX_RPC_BODY_BYTES,
+            is_mainnet: !config.is_faucet_enabled(),
+        }
+    }
+
+    /// Blocks oversized RPC bodies and disables faucet/test-mint methods on mainnet.
     pub fn validate_rpc_request(&self, method: &str, body_len: usize) -> Result<(), String> {
         if body_len > self.max_body_bytes {
             return Err(format!(
@@ -205,8 +213,13 @@ impl RpcHardeningGuard {
                 body_len, self.max_body_bytes
             ));
         }
-        if self.is_mainnet && method == "eqx_evmFund" {
-            return Err("eqx_evmFund is strictly disabled on mainnet".to_string());
+        if self.is_mainnet
+            && matches!(
+                method,
+                "eqx_evmFund" | "eqx_faucet" | "eqx_testMint" | "eqx_faucetMint"
+            )
+        {
+            return Err(format!("{} is strictly disabled on mainnet", method));
         }
         Ok(())
     }

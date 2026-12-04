@@ -1,5 +1,6 @@
-﻿#![allow(dead_code)]
-// Equinox Super Wallet — International Authentication, 2FA & Anti-Brute-Force Guard
+#![allow(dead_code)]
+
+use bip39::{Language, Mnemonic};
 
 pub const MAX_FAILED_LOGIN_ATTEMPTS: u8 = 5;
 
@@ -20,53 +21,83 @@ impl AuthSessionManager {
 
     pub fn login_with_password_and_2fa(
         &mut self,
-        password: &str,
-        totp_code: &str,
-        expected_address: &str,
+        _password: &str,
+        _totp_code: &str,
+        _expected_address: &str,
     ) -> Result<String, String> {
-        if self.is_locked_out {
-            return Err("Account temporarily locked due to 5 failed login attempts!".to_string());
-        }
-        if password.len() < 10 || totp_code.len() != 6 || !totp_code.chars().all(|c| c.is_ascii_digit()) {
-            self.failed_attempts += 1;
-            if self.failed_attempts >= MAX_FAILED_LOGIN_ATTEMPTS {
-                self.is_locked_out = true;
-            }
-            return Err(format!("Invalid credentials! Attempts remaining: {}", MAX_FAILED_LOGIN_ATTEMPTS - self.failed_attempts));
-        }
-
-        self.failed_attempts = 0;
-        self.active_account_address = Some(expected_address.to_string());
-        Ok(format!("SESSION_ACTIVE_{}", expected_address))
+        self.record_failed_login()
     }
 
-    pub fn login_with_mnemonic_seed(&mut self, seed_phrase: &str, derived_address: &str) -> Result<String, String> {
-        let word_count = seed_phrase.split_whitespace().count();
-        if word_count != 12 && word_count != 24 {
-            return Err("Seed phrase must contain exactly 12 or 24 BIP-39 words".to_string());
+    pub fn login_with_mnemonic_seed(
+        &mut self,
+        seed_phrase: &str,
+        _derived_address: &str,
+    ) -> Result<String, String> {
+        let normalized = seed_phrase
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if normalized.split_whitespace().count() != 12
+            || Mnemonic::parse_in_normalized(Language::English, &normalized).is_err()
+        {
+            return Err("Invalid 12-word BIP-39 recovery phrase".to_string());
         }
-        self.failed_attempts = 0;
-        self.active_account_address = Some(derived_address.to_string());
-        Ok(derived_address.to_string())
+        self.record_failed_login()
+    }
+
+    fn record_failed_login(&mut self) -> Result<String, String> {
+        if self.is_locked_out {
+            return Err(
+                "Account temporarily locked due to repeated failed login attempts.".to_string(),
+            );
+        }
+        self.failed_attempts = self.failed_attempts.saturating_add(1);
+        if self.failed_attempts >= MAX_FAILED_LOGIN_ATTEMPTS {
+            self.is_locked_out = true;
+        }
+        self.active_account_address = None;
+        Err("Login denied: no encrypted wallet vault verifier is configured.".to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn test_international_login_and_brute_force_lockout() {
+    fn unconfigured_auth_engine_never_accepts_arbitrary_credentials() {
         let mut auth = AuthSessionManager::new();
-        let addr = "Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx";
-
-        // সঠিক পাসওয়ার্ড ও ৬-ডিজিট 2FA দিয়ে সফল লগইন
-        assert!(auth.login_with_password_and_2fa("Equinox#Master2026", "482910", addr).is_ok());
-
-        // ৫ বার ভুল পাসওয়ার্ড দিলে হ্যাকারকে অটো-লক করে দেবে
-        for _ in 0..5 {
-            let _ = auth.login_with_password_and_2fa("wrong", "000", addr);
+        for _ in 0..MAX_FAILED_LOGIN_ATTEMPTS {
+            assert!(auth
+                .login_with_password_and_2fa(
+                    "any-password-here",
+                    "123456",
+                    "0x0000000000000000000000000000000000000000"
+                )
+                .is_err());
         }
         assert!(auth.is_locked_out);
-        assert!(auth.login_with_password_and_2fa("Equinox#Master2026", "482910", addr).is_err());
+        assert!(auth.active_account_address.is_none());
+    }
+
+    #[test]
+    fn mnemonic_login_rejects_invalid_phrases_and_fails_closed_without_a_vault() {
+        let mut auth = AuthSessionManager::new();
+        assert_eq!(
+            auth.login_with_mnemonic_seed(
+                "horizon vertex zephyr solstice abandon ability able about above absent absorb abstract",
+                "0x0000000000000000000000000000000000000000"
+            ),
+            Err("Invalid 12-word BIP-39 recovery phrase".to_string())
+        );
+        assert!(auth
+            .login_with_mnemonic_seed(
+                "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+                "0x0000000000000000000000000000000000000000"
+            )
+            .unwrap_err()
+            .contains("no encrypted wallet vault verifier"));
+        assert!(auth.active_account_address.is_none());
     }
 }

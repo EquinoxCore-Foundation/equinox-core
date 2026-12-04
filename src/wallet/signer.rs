@@ -4,6 +4,7 @@
 // Features: Unconditional RAM Zeroization on All Exit Paths, Weak-Key Rejection,
 // Duplicate/Out-of-Bounds Index Guard & Post-Signature Cryptographic Verification.
 
+use crate::config::NetworkConfig;
 use crate::crypto::keys::{verify_signature, KeyPair};
 use crate::primitives::transaction::Transaction;
 use std::collections::HashSet;
@@ -94,5 +95,26 @@ impl OfflineSigner {
     ) -> Result<(), String> {
         let all_indices: Vec<usize> = (0..tx.inputs.len()).collect();
         Self::sign_transaction(tx, &all_indices, secret_key_bytes)
+    }
+
+    /// Signs the specified transaction inputs binding the signature to `config.chain_id`.
+    pub fn sign_transaction_for_network(
+        tx: &mut Transaction,
+        input_indices: &[usize],
+        secret_key_bytes: &[u8; 32],
+        config: &NetworkConfig,
+    ) -> Result<(), String> {
+        tx.chain_id = config.chain_id;
+        Self::sign_transaction(tx, input_indices, secret_key_bytes)
+    }
+
+    /// Signs all inputs binding the transaction and signatures to `config.chain_id`.
+    pub fn sign_all_inputs_for_network(
+        tx: &mut Transaction,
+        secret_key_bytes: &[u8; 32],
+        config: &NetworkConfig,
+    ) -> Result<(), String> {
+        tx.chain_id = config.chain_id;
+        Self::sign_all_inputs(tx, secret_key_bytes)
     }
 }

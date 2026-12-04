@@ -1,6 +1,5 @@
-// ignore: avoid_web_libraries_in_flutter
-import 'dart:html' as html;
+import 'package:web/web.dart' as web;
 
 void openFullTab() {
-  html.window.open(html.window.location.href, '_blank');
+  web.window.open(web.window.location.href, '_blank');
 }

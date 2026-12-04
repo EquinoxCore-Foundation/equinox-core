@@ -1,7 +1,13 @@
 ﻿// File: src/consensus/validator.rs
 #![forbid(unsafe_code)]
 
-use crate::config::{calculate_capped_block_reward, MAX_SUPPLY, PREMINE_SUPPLY};
+use crate::config::{
+    calculate_capped_block_reward, NetworkConfig, MAX_SUPPLY, OWNER_TIER1_UNLOCKED_AMOUNT,
+    OWNER_TIER1_UNLOCK_HEIGHT, OWNER_TIER2_LOCKED_AMOUNT, OWNER_TIER2_UNLOCK_HEIGHT,
+    OWNER_TIER3_YEAR4_AMOUNT, OWNER_TIER3_YEAR4_UNLOCK_HEIGHT, OWNER_TIER3_YEAR5_AMOUNT,
+    OWNER_TIER3_YEAR5_UNLOCK_HEIGHT, PREMINE_ECOSYSTEM_RESERVE, PREMINE_EXCHANGE_LIQUIDITY,
+    PREMINE_MARKETING_AND_DEV, PREMINE_SUPPLY,
+};
 use crate::consensus::tokenomics::TokenomicsEngine;
 use crate::crypto::hash::{constant_time_eq, Hash256, ZERO_HASH};
 use crate::primitives::block::{Block, BlockHeader};
@@ -44,6 +50,43 @@ impl ConsensusValidator {
         utxo_set: &mut UtxoSet,
         spent_key_images: &mut HashSet<Hash256>,
         current_total_supply: u64,
+    ) -> Result<BlockValidationOutcome, String> {
+        Self::validate_and_apply_block_internal(
+            block,
+            parent_header,
+            utxo_set,
+            spent_key_images,
+            current_total_supply,
+            None,
+        )
+    }
+
+    /// Validates and applies a block while enforcing `NetworkConfig` chain_id and address isolation.
+    pub fn validate_and_apply_block_for_network(
+        block: &Block,
+        parent_header: Option<&BlockHeader>,
+        utxo_set: &mut UtxoSet,
+        spent_key_images: &mut HashSet<Hash256>,
+        current_total_supply: u64,
+        config: &NetworkConfig,
+    ) -> Result<BlockValidationOutcome, String> {
+        Self::validate_and_apply_block_internal(
+            block,
+            parent_header,
+            utxo_set,
+            spent_key_images,
+            current_total_supply,
+            Some(config),
+        )
+    }
+
+    fn validate_and_apply_block_internal(
+        block: &Block,
+        parent_header: Option<&BlockHeader>,
+        utxo_set: &mut UtxoSet,
+        spent_key_images: &mut HashSet<Hash256>,
+        current_total_supply: u64,
+        network_config: Option<&NetworkConfig>,
     ) -> Result<BlockValidationOutcome, String> {
         block.verify_structural_integrity()?;
         let height = block.header.height;
@@ -88,7 +131,16 @@ impl ConsensusValidator {
         let mut undo_added_key_images: Vec<Hash256> = Vec::new();
 
         for (tx_idx, tx) in block.transactions.iter().enumerate() {
-            let tx_out_sum = tx.total_output_amount()?;
+            if let Some(cfg) = network_config {
+                if tx.chain_id != cfg.chain_id {
+                    return Err(format!(
+                        "Cross-network replay rejected on tx #{}: expected chain_id {}, got {}",
+                        tx_idx, cfg.chain_id, tx.chain_id
+                    ));
+                }
+            }
+            let tx_out_sum =
+                tx.total_output_amount_for_network(network_config.map(|c| c.network))?;
 
             if tx_idx == 0 {
                 if !tx.is_coinbase() || tx.fee != 0 {
@@ -100,7 +152,11 @@ impl ConsensusValidator {
                 if tx.is_coinbase() {
                     return Err(format!("Unexpected coinbase at transaction index #{}", tx_idx));
                 }
-                if !tx.verify_signatures() {
+                let sig_valid = match network_config {
+                    Some(cfg) => tx.verify_signatures_for_chain(cfg.chain_id),
+                    None => tx.verify_signatures(),
+                };
+                if !sig_valid {
                     return Err(format!(
                         "Ed25519 signature verification failed on transaction #{}",
                         tx_idx
@@ -180,11 +236,38 @@ impl ConsensusValidator {
             .checked_add(total_fees_collected)
             .ok_or_else(|| "Coinbase subsidy + fees overflow".to_string())?;
 
-        if height == 0 && coinbase_out_sum != PREMINE_SUPPLY {
-            return Err(format!(
-                "Genesis coinbase output ({}) must equal PREMINE_SUPPLY ({})",
-                coinbase_out_sum, PREMINE_SUPPLY
-            ));
+        if height == 0 {
+            if coinbase_out_sum != PREMINE_SUPPLY {
+                return Err(format!(
+                    "Genesis coinbase output ({}) must equal PREMINE_SUPPLY ({})",
+                    coinbase_out_sum, PREMINE_SUPPLY
+                ));
+            }
+
+            let mut actual_vesting: Vec<(u64, u64)> = block.transactions[0]
+                .outputs
+                .iter()
+                .map(|out| (out.amount, out.unlock_height))
+                .collect();
+            actual_vesting.sort_unstable();
+
+            let mut expected_vesting = vec![
+                (PREMINE_EXCHANGE_LIQUIDITY, 0),
+                (PREMINE_MARKETING_AND_DEV, 0),
+                (PREMINE_ECOSYSTEM_RESERVE, 0),
+                (OWNER_TIER1_UNLOCKED_AMOUNT, OWNER_TIER1_UNLOCK_HEIGHT),
+                (OWNER_TIER2_LOCKED_AMOUNT, OWNER_TIER2_UNLOCK_HEIGHT),
+                (OWNER_TIER3_YEAR4_AMOUNT, OWNER_TIER3_YEAR4_UNLOCK_HEIGHT),
+                (OWNER_TIER3_YEAR5_AMOUNT, OWNER_TIER3_YEAR5_UNLOCK_HEIGHT),
+            ];
+            expected_vesting.sort_unstable();
+
+            if actual_vesting != expected_vesting {
+                return Err(
+                    "Genesis block does not match the required premine amount and vesting schedule"
+                        .to_string(),
+                );
+            }
         }
         if coinbase_out_sum > max_allowed_coinbase {
             return Err(format!(
@@ -243,16 +326,19 @@ impl ConsensusValidator {
         let mut staged_utxos = utxo_set.clone();
         let mut staged_key_images = spent_key_images.clone();
 
+        // 1. Restore spent UTXOs first so intermediate chained UTXOs within the block are restored
+        for (spent_op, spent_out) in undo.spent_utxos.iter().rev() {
+            staged_utxos.add_utxo_checked(spent_op.clone(), spent_out.clone())?;
+        }
+
+        // 2. Remove created UTXOs
         for created_op in undo.created_outpoints.iter().rev() {
             if staged_utxos.remove_utxo(created_op).is_none() {
                 return Err("Rollback failed: expected created UTXO not found".to_string());
             }
         }
 
-        for (spent_op, spent_out) in undo.spent_utxos.iter().rev() {
-            staged_utxos.add_utxo_checked(spent_op.clone(), spent_out.clone())?;
-        }
-
+        // 3. Remove spent key images
         for ki in &undo.added_key_images {
             if !staged_key_images.remove(ki) {
                 return Err("Rollback failed: expected Key-Image not found".to_string());
@@ -345,6 +431,221 @@ mod tests {
         )
         .unwrap();
         assert_eq!(restored_supply, gen_out.new_total_supply_atomic);
+        assert_eq!(utxo_set.compute_state_root(), gen_state_root);
+        assert!(spent_images.is_empty());
+    }
+
+    #[test]
+    fn test_genesis_timelock_bypass_rejected() {
+        let kp = KeyPair::generate();
+        let addr = pubkey_to_address(&kp.public_key());
+
+        let mut fake_genesis = Block::genesis(&addr, &addr, &addr, &addr);
+        // Keep the 2M amount and output count, but remove the five-year lock.
+        fake_genesis.transactions[0].outputs[6].unlock_height = 0;
+        fake_genesis.mine(Some(50_000));
+
+        let mut utxo_set = UtxoSet::new();
+        let mut spent_images = HashSet::new();
+
+        let res = ConsensusValidator::validate_and_apply_block(
+            &fake_genesis,
+            None,
+            &mut utxo_set,
+            &mut spent_images,
+            0,
+        );
+
+        assert!(res.is_err());
+        let err_msg = res.unwrap_err();
+        assert!(err_msg.contains("required premine amount and vesting schedule"));
+    }
+
+    #[test]
+    fn test_rollback_intra_block_chained_transactions() {
+        let kp_owner = KeyPair::generate();
+        let kp_alice = KeyPair::generate();
+        let kp_bob = KeyPair::generate();
+        let kp_miner = KeyPair::generate();
+
+        let owner_addr = pubkey_to_address(&kp_owner.public_key());
+        let alice_addr = pubkey_to_address(&kp_alice.public_key());
+        let bob_addr = pubkey_to_address(&kp_bob.public_key());
+        let miner_addr = pubkey_to_address(&kp_miner.public_key());
+
+        let mut utxo_set = UtxoSet::new();
+        let mut spent_images = HashSet::new();
+
+        let mut genesis = Block::genesis(&owner_addr, &miner_addr, &miner_addr, &miner_addr);
+        genesis.mine(Some(50_000));
+
+        let gen_out = ConsensusValidator::validate_and_apply_block(
+            &genesis,
+            None,
+            &mut utxo_set,
+            &mut spent_images,
+            0,
+        )
+        .unwrap();
+        let gen_state_root = utxo_set.compute_state_root();
+
+        // tx1: Owner spends tier 1 output to create UTXO for Alice
+        let owner_outpoint = OutPoint::new(genesis.transactions[0].txid(), 3);
+        let mut tx1 = Transaction::new(
+            vec![TxInput::new(owner_outpoint, kp_owner.public_key())],
+            vec![
+                TxOutput::new(100_000 * COIN, alice_addr.clone()),
+                TxOutput::new(100_000 * COIN - 20_000, owner_addr),
+            ],
+            genesis.header.timestamp + 15,
+            20_000,
+        );
+        tx1.sign_input(0, &kp_owner).unwrap();
+        let tx1_id = tx1.txid();
+
+        // tx2: In the SAME block, Alice spends output 0 of tx1 to send coins to Bob!
+        let alice_outpoint = OutPoint::new(tx1_id, 0);
+        let mut tx2 = Transaction::new(
+            vec![TxInput::new(alice_outpoint, kp_alice.public_key())],
+            vec![
+                TxOutput::new(60_000 * COIN, bob_addr),
+                TxOutput::new(40_000 * COIN - 20_000, alice_addr),
+            ],
+            genesis.header.timestamp + 15,
+            20_000,
+        );
+        tx2.sign_input(0, &kp_alice).unwrap();
+
+        let cb1 = Transaction::new_coinbase(1, miner_addr, 40_000, genesis.header.timestamp + 15);
+        let mut blk1 = Block::new(
+            1,
+            genesis.hash(),
+            vec![cb1, tx1, tx2],
+            2,
+            genesis.header.timestamp + 15,
+        );
+        blk1.mine(Some(50_000));
+
+        let b1_out = ConsensusValidator::validate_and_apply_block(
+            &blk1,
+            Some(&genesis.header),
+            &mut utxo_set,
+            &mut spent_images,
+            gen_out.new_total_supply_atomic,
+        )
+        .unwrap();
+
+        // Rollback Block #1: Chained intra-block UTXO must be restored and removed cleanly without error
+        let restored_supply = ConsensusValidator::rollback_block(
+            &b1_out.undo_data,
+            &mut utxo_set,
+            &mut spent_images,
+        )
+        .unwrap();
+        assert_eq!(restored_supply, gen_out.new_total_supply_atomic);
+        assert_eq!(utxo_set.compute_state_root(), gen_state_root);
+        assert!(spent_images.is_empty());
+    }
+
+    #[test]
+    fn test_multi_block_reorg_sequential_rollback() {
+        let kp_owner = KeyPair::generate();
+        let kp_alice = KeyPair::generate();
+        let kp_bob = KeyPair::generate();
+        let kp_miner = KeyPair::generate();
+
+        let owner_addr = pubkey_to_address(&kp_owner.public_key());
+        let alice_addr = pubkey_to_address(&kp_alice.public_key());
+        let bob_addr = pubkey_to_address(&kp_bob.public_key());
+        let miner_addr = pubkey_to_address(&kp_miner.public_key());
+
+        let mut utxo_set = UtxoSet::new();
+        let mut spent_images = HashSet::new();
+
+        let mut genesis = Block::genesis(&owner_addr, &miner_addr, &miner_addr, &miner_addr);
+        genesis.mine(Some(50_000));
+        let gen_out = ConsensusValidator::validate_and_apply_block(
+            &genesis,
+            None,
+            &mut utxo_set,
+            &mut spent_images,
+            0,
+        )
+        .unwrap();
+        let gen_state_root = utxo_set.compute_state_root();
+
+        // Block 1: owner -> alice
+        let owner_op = OutPoint::new(genesis.transactions[0].txid(), 3);
+        let mut tx1 = Transaction::new(
+            vec![TxInput::new(owner_op, kp_owner.public_key())],
+            vec![
+                TxOutput::new(50_000 * COIN, alice_addr.clone()),
+                TxOutput::new(150_000 * COIN - 20_000, owner_addr.clone()),
+            ],
+            genesis.header.timestamp + 10,
+            20_000,
+        );
+        tx1.sign_input(0, &kp_owner).unwrap();
+
+        let cb1 = Transaction::new_coinbase(1, miner_addr.clone(), 20_000, genesis.header.timestamp + 10);
+        let mut blk1 = Block::new(1, genesis.hash(), vec![cb1, tx1.clone()], 2, genesis.header.timestamp + 10);
+        blk1.mine(Some(50_000));
+
+        let b1_out = ConsensusValidator::validate_and_apply_block(
+            &blk1,
+            Some(&genesis.header),
+            &mut utxo_set,
+            &mut spent_images,
+            gen_out.new_total_supply_atomic,
+        )
+        .unwrap();
+        let b1_state_root = utxo_set.compute_state_root();
+
+        // Block 2: alice -> bob
+        let alice_op = OutPoint::new(tx1.txid(), 0);
+        let mut tx2 = Transaction::new(
+            vec![TxInput::new(alice_op, kp_alice.public_key())],
+            vec![
+                TxOutput::new(20_000 * COIN, bob_addr),
+                TxOutput::new(30_000 * COIN - 20_000, alice_addr),
+            ],
+            blk1.header.timestamp + 10,
+            20_000,
+        );
+        tx2.sign_input(0, &kp_alice).unwrap();
+
+        let cb2 = Transaction::new_coinbase(2, miner_addr, 20_000, blk1.header.timestamp + 10);
+        let mut blk2 = Block::new(2, blk1.hash(), vec![cb2, tx2], 2, blk1.header.timestamp + 10);
+        blk2.mine(Some(50_000));
+
+        let b2_out = ConsensusValidator::validate_and_apply_block(
+            &blk2,
+            Some(&blk1.header),
+            &mut utxo_set,
+            &mut spent_images,
+            b1_out.new_total_supply_atomic,
+        )
+        .unwrap();
+
+        // Now sequential rollback for Reorg:
+        // 1. Rollback Block 2
+        let supply_after_rb2 = ConsensusValidator::rollback_block(
+            &b2_out.undo_data,
+            &mut utxo_set,
+            &mut spent_images,
+        )
+        .expect("Rollback block 2 must succeed");
+        assert_eq!(supply_after_rb2, b1_out.new_total_supply_atomic);
+        assert_eq!(utxo_set.compute_state_root(), b1_state_root);
+
+        // 2. Rollback Block 1
+        let supply_after_rb1 = ConsensusValidator::rollback_block(
+            &b1_out.undo_data,
+            &mut utxo_set,
+            &mut spent_images,
+        )
+        .expect("Rollback block 1 must succeed");
+        assert_eq!(supply_after_rb1, gen_out.new_total_supply_atomic);
         assert_eq!(utxo_set.compute_state_root(), gen_state_root);
         assert!(spent_images.is_empty());
     }

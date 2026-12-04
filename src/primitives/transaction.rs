@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::config::{
-    calculate_block_reward, is_timelock_expired, CHAIN_ID, MAX_SUPPLY, MIN_RELAY_TX_FEE,
+    calculate_block_reward, is_timelock_expired, Network, CHAIN_ID, MAX_SUPPLY, MIN_RELAY_TX_FEE,
 };
 use crate::crypto::hash::{sha256d, sha256d_tagged, Hash256};
 use crate::crypto::keys::{
@@ -10,7 +10,7 @@ use crate::crypto::keys::{
     SignatureVerificationTask,
 };
 use crate::state::outpoint::OutPoint;
-use crate::wallet::address::is_valid_address;
+use crate::wallet::address::{is_valid_address, is_valid_address_for_network};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -109,6 +109,7 @@ impl TxOutput {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transaction {
     pub version: u32,
+    pub chain_id: u64,
     pub inputs: Vec<TxInput>,
     pub outputs: Vec<TxOutput>,
     pub timestamp: u64,
@@ -122,8 +123,19 @@ impl Transaction {
         timestamp: u64,
         fee: u64,
     ) -> Self {
+        Self::new_for_chain(inputs, outputs, timestamp, fee, CHAIN_ID)
+    }
+
+    pub fn new_for_chain(
+        inputs: Vec<TxInput>,
+        outputs: Vec<TxOutput>,
+        timestamp: u64,
+        fee: u64,
+        chain_id: u64,
+    ) -> Self {
         Self {
             version: 1,
+            chain_id,
             inputs,
             outputs,
             timestamp,
@@ -137,6 +149,16 @@ impl Transaction {
         collected_fees: u64,
         timestamp: u64,
     ) -> Self {
+        Self::new_coinbase_for_chain(block_height, miner_address, collected_fees, timestamp, CHAIN_ID)
+    }
+
+    pub fn new_coinbase_for_chain(
+        block_height: u64,
+        miner_address: String,
+        collected_fees: u64,
+        timestamp: u64,
+        chain_id: u64,
+    ) -> Self {
         let base_reward = calculate_block_reward(block_height);
         let total_reward = base_reward
             .checked_add(collected_fees)
@@ -145,6 +167,7 @@ impl Transaction {
 
         Self {
             version: 1,
+            chain_id,
             inputs: Vec::new(),
             outputs: vec![TxOutput::new(total_reward, miner_address)],
             timestamp,
@@ -159,9 +182,14 @@ impl Transaction {
 
     /// CHAIN_ID এবং দৈর্ঘ্য-প্রিফিক্সসহ ক্যানোনিকাল সাইনিং মেসেজ (Replay ও Boundary Shifting প্রতিরোধী)
     pub fn signing_message(&self) -> Vec<u8> {
+        self.signing_message_for_chain(self.chain_id)
+    }
+
+    /// Canonical signing message parameterized by `chain_id` for cross-network replay protection.
+    pub fn signing_message_for_chain(&self, chain_id: u64) -> Vec<u8> {
         let mut buf = Vec::with_capacity(280);
         buf.extend_from_slice(TX_SIGNING_DOMAIN);
-        buf.extend_from_slice(&CHAIN_ID.to_le_bytes());
+        buf.extend_from_slice(&chain_id.to_le_bytes());
         buf.extend_from_slice(&self.version.to_le_bytes());
         buf.extend_from_slice(&self.timestamp.to_le_bytes());
         buf.extend_from_slice(&self.fee.to_le_bytes());
@@ -194,17 +222,36 @@ impl Transaction {
     }
 
     pub fn sign_input(&mut self, input_index: usize, keypair: &KeyPair) -> Result<(), String> {
+        self.sign_input_for_chain(input_index, keypair, self.chain_id)
+    }
+
+    /// Sets `self.chain_id = chain_id` and signs `input_index` with `chain_id` domain separation.
+    pub fn sign_input_for_chain(
+        &mut self,
+        input_index: usize,
+        keypair: &KeyPair,
+        chain_id: u64,
+    ) -> Result<(), String> {
         if input_index >= self.inputs.len() {
             return Err(format!("Input index #{} out of bounds", input_index));
         }
+        self.chain_id = chain_id;
         self.inputs[input_index].public_key = keypair.public_key();
-        let msg = self.signing_message();
+        let msg = self.signing_message_for_chain(chain_id);
         let sig = keypair.sign(&msg);
         self.inputs[input_index].signature = sig;
         Ok(())
     }
 
     pub fn verify_signatures(&self) -> bool {
+        self.verify_signatures_for_chain(self.chain_id)
+    }
+
+    /// Verifies that `self.chain_id == expected_chain_id` and all input signatures are valid for `expected_chain_id`.
+    pub fn verify_signatures_for_chain(&self, expected_chain_id: u64) -> bool {
+        if self.chain_id != expected_chain_id {
+            return false;
+        }
         if self.is_coinbase() {
             return true;
         }
@@ -220,7 +267,7 @@ impl Transaction {
             }
         }
 
-        let msg = self.signing_message();
+        let msg = self.signing_message_for_chain(expected_chain_id);
         if self.inputs.len() == 1 {
             let inp = &self.inputs[0];
             return verify_signature(&inp.public_key, &msg, &inp.signature);
@@ -240,6 +287,10 @@ impl Transaction {
     }
 
     pub fn total_output_amount(&self) -> Result<u64, String> {
+        self.total_output_amount_for_network(None)
+    }
+
+    pub fn total_output_amount_for_network(&self, network: Option<Network>) -> Result<u64, String> {
         if self.outputs.is_empty() {
             return Err("Transaction must contain at least 1 output".to_string());
         }
@@ -249,7 +300,11 @@ impl Transaction {
             if out.amount == 0 || out.amount > MAX_SUPPLY {
                 return Err(format!("Invalid output amount: {}", out.amount));
             }
-            if !is_valid_address(&out.recipient_address) {
+            let addr_ok = match network {
+                Some(net) => is_valid_address_for_network(&out.recipient_address, net),
+                None => is_valid_address(&out.recipient_address),
+            };
+            if !addr_ok {
                 return Err(format!(
                     "Invalid recipient wallet address: {}",
                     out.recipient_address
@@ -311,5 +366,34 @@ mod tests {
         dup_tx.sign_input(0, &kp).unwrap();
         dup_tx.sign_input(1, &kp).unwrap();
         assert!(!dup_tx.verify_signatures());
+    }
+
+    #[test]
+    fn test_cross_network_transaction_replay_protection() {
+        use crate::config::{NetworkConfig, MAINNET_CHAIN_ID, TESTNET_CHAIN_ID};
+        use crate::wallet::address::pubkey_to_address_for_network;
+
+        let mainnet_cfg = NetworkConfig::mainnet();
+        let testnet_cfg = NetworkConfig::testnet();
+        let kp = KeyPair::generate();
+        let recipient = pubkey_to_address_for_network(&kp.public_key(), &testnet_cfg);
+        let op = OutPoint::new([0x77u8; 32], 0);
+
+        let mut tx = Transaction::new_for_chain(
+            vec![TxInput::new(op, kp.public_key())],
+            vec![TxOutput::new(5 * COIN, recipient)],
+            1_730_000_015,
+            10_000,
+            testnet_cfg.chain_id,
+        );
+        tx.sign_input_for_chain(0, &kp, TESTNET_CHAIN_ID).unwrap();
+
+        // Valid on Testnet (19333), rejected on Mainnet (9333)
+        assert!(tx.verify_signatures_for_chain(TESTNET_CHAIN_ID));
+        assert!(!tx.verify_signatures_for_chain(MAINNET_CHAIN_ID));
+
+        // Even if an attacker mutates tx.chain_id to Mainnet's 9333, signature verification fails
+        tx.chain_id = mainnet_cfg.chain_id;
+        assert!(!tx.verify_signatures_for_chain(MAINNET_CHAIN_ID));
     }
 }

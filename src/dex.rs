@@ -335,15 +335,46 @@ impl LiquidityPool {
                 .map_err(|e| format!("DEX fsync error: {}", e))?;
         }
 
+        let mut bak_os = target.as_os_str().to_os_string();
+        bak_os.push(".bak");
+        let bak_path = PathBuf::from(bak_os);
+
+        if target.exists() {
+            let _ = fs::copy(target, &bak_path);
+        }
+
         fs::rename(&tmp_path, target).map_err(|e| format!("DEX atomic rename error: {}", e))?;
         Ok(())
     }
 
     pub fn load_from_file<P: AsRef<Path>>(file_path: P) -> Result<Self, String> {
-        let bytes =
-            fs::read(file_path.as_ref()).map_err(|e| format!("DEX read error: {}", e))?;
-        let envelope: DexDiskEnvelope =
-            bincode::deserialize(&bytes).map_err(|e| format!("DEX decode error: {}", e))?;
+        let target = file_path.as_ref();
+        let mut bak_os = target.as_os_str().to_os_string();
+        bak_os.push(".bak");
+        let bak_path = PathBuf::from(bak_os);
+
+        let bytes = if let Ok(b) = fs::read(target) {
+            if !b.is_empty() {
+                b
+            } else if bak_path.exists() {
+                fs::read(&bak_path).map_err(|e| format!("DEX backup read error: {}", e))?
+            } else {
+                return Err("DEX file is empty and no backup exists".to_string());
+            }
+        } else if bak_path.exists() {
+            fs::read(&bak_path).map_err(|e| format!("DEX backup read error: {}", e))?
+        } else {
+            return Err("DEX file not found".to_string());
+        };
+
+        let envelope: DexDiskEnvelope = match bincode::deserialize(&bytes) {
+            Ok(env) => env,
+            Err(_) if bak_path.exists() => {
+                let bak_bytes = fs::read(&bak_path).map_err(|e| format!("DEX backup read error: {}", e))?;
+                bincode::deserialize(&bak_bytes).map_err(|e| format!("DEX decode error: {}", e))?
+            }
+            Err(e) => return Err(format!("DEX decode error: {}", e)),
+        };
 
         if !constant_time_eq(&envelope.magic, &DEX_SNAPSHOT_MAGIC) {
             return Err("Invalid DEX file magic bytes".to_string());

@@ -2,13 +2,18 @@
 #![forbid(unsafe_code)]
 
 use crate::{ExecutionError, RpcSecurityGuard, SignedRawTransaction};
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
+
+const MAX_RPC_REQUEST_BYTES: usize = 256 * 1024;
+const MAX_RPC_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_RAW_TX_HEX_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TestnetNetwork {
@@ -150,6 +155,30 @@ impl LiveTestnetBroadcaster {
             .map_err(|e| ExecutionError::InvalidTransactionParams(e.to_string()))
     }
 
+    fn read_limited_response(response: Response) -> Result<String, ExecutionError> {
+        if response
+            .content_length()
+            .map_or(false, |len| len > MAX_RPC_RESPONSE_BYTES as u64)
+        {
+            return Err(ExecutionError::RpcSecurityViolation(
+                "RPC response exceeds the 256KB limit".into(),
+            ));
+        }
+
+        let mut bytes = Vec::with_capacity(MAX_RPC_RESPONSE_BYTES.min(8192));
+        response
+            .take((MAX_RPC_RESPONSE_BYTES as u64) + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| ExecutionError::RpcSecurityViolation(e.to_string()))?;
+        if bytes.len() > MAX_RPC_RESPONSE_BYTES {
+            return Err(ExecutionError::RpcSecurityViolation(
+                "RPC response exceeds the 256KB limit".into(),
+            ));
+        }
+        String::from_utf8(bytes)
+            .map_err(|e| ExecutionError::RpcSecurityViolation(e.to_string()))
+    }
+
     /// JSON-RPC 2.0 রিকোয়েস্ট পাঠায় এবং রেট-লিমিট, পেলোড সাইজ ও রিকোয়েস্ট আইডি যাচাই করে
     fn send_json_rpc(
         &mut self,
@@ -160,7 +189,9 @@ impl LiveTestnetBroadcaster {
     ) -> Result<Value, ExecutionError> {
         RpcSecurityGuard::validate_endpoint_url(url)?;
         let req_id = self.next_rpc_id;
-        self.next_rpc_id += 1;
+        self.next_rpc_id = req_id
+            .checked_add(1)
+            .ok_or_else(|| ExecutionError::RpcSecurityViolation("RPC request ID overflow".into()))?;
 
         let body_json = json!({
             "jsonrpc": "2.0",
@@ -169,6 +200,12 @@ impl LiveTestnetBroadcaster {
             "params": params,
         })
         .to_string();
+        if body_json.len() > MAX_RPC_REQUEST_BYTES {
+            return Err(ExecutionError::RpcSecurityViolation(
+                "RPC request exceeds the 256KB limit".into(),
+            ));
+        }
+        self.security_guard.record_rpc_request(current_unix)?;
 
         let hmac_sig = self
             .security_guard
@@ -184,9 +221,7 @@ impl LiveTestnetBroadcaster {
             .send()
             .map_err(|e| ExecutionError::RpcSecurityViolation(format!("HTTP transport error: {}", e)))?;
 
-        let raw_text = resp
-            .text()
-            .map_err(|e| ExecutionError::RpcSecurityViolation(e.to_string()))?;
+        let raw_text = Self::read_limited_response(resp)?;
 
         let validated = self
             .security_guard
@@ -223,7 +258,8 @@ impl LiveTestnetBroadcaster {
         let nonce_hex = nonce_val.as_str().ok_or_else(|| {
             ExecutionError::RpcSecurityViolation("Invalid nonce hex from RPC".into())
         })?;
-        let nonce = Self::parse_hex_u128(nonce_hex)? as u64;
+        let nonce = u64::try_from(Self::parse_hex_u128(nonce_hex)?)
+            .map_err(|e| ExecutionError::InvalidTransactionParams(e.to_string()))?;
 
         let gas_val = self.send_json_rpc(&url, "eth_gasPrice", json!([]), current_unix)?;
         let gas_hex = gas_val.as_str().ok_or_else(|| {
@@ -241,6 +277,12 @@ impl LiveTestnetBroadcaster {
         signed_tx: &SignedRawTransaction,
         current_unix: u64,
     ) -> Result<BroadcastReceipt, ExecutionError> {
+        if signed_tx.raw_tx_hex.len() > MAX_RAW_TX_HEX_BYTES {
+            return Err(ExecutionError::InvalidTransactionParams(
+                "Raw transaction exceeds the 256KB limit".into(),
+            ));
+        }
+
         if let Some(expected_cid) = network.expected_chain_id() {
             if signed_tx.chain_id != expected_cid {
                 return Err(ExecutionError::ChainIdMismatch {
@@ -310,6 +352,7 @@ impl LiveTestnetBroadcaster {
                 RpcSecurityGuard::validate_endpoint_url(&url)?;
                 let post_url = format!("{}/tx", url.trim_end_matches('/'));
                 let clean_raw = signed_tx.raw_tx_hex.trim().trim_start_matches("0x");
+                self.security_guard.record_rpc_request(current_unix)?;
 
                 let resp = self
                     .http_client
@@ -319,19 +362,16 @@ impl LiveTestnetBroadcaster {
                     .send()
                     .map_err(|e| ExecutionError::RpcSecurityViolation(e.to_string()))?;
 
-                if !resp.status().is_success() {
-                    let err_txt = resp.text().unwrap_or_default();
+                let status = resp.status();
+                let response_text = Self::read_limited_response(resp)?;
+                if !status.is_success() {
                     return Err(ExecutionError::RpcSecurityViolation(format!(
                         "Bitcoin Signet broadcast rejected: {}",
-                        err_txt
+                        response_text
                     )));
                 }
 
-                let txid = resp
-                    .text()
-                    .map_err(|e| ExecutionError::RpcSecurityViolation(e.to_string()))?
-                    .trim()
-                    .to_string();
+                let txid = response_text.trim().to_string();
 
                 if txid.len() != 64 || hex::decode(&txid).is_err() {
                     return Err(ExecutionError::RpcSecurityViolation(format!(

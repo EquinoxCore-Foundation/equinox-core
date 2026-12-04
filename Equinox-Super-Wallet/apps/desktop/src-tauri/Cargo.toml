@@ -2,3 +2,13 @@
 name = "eqx-tauri-wallet-core"
 version = "1.0.0"
 edition = "2021"
+
+[dependencies]
+aes-gcm = { version = "0.10", features = ["aes", "alloc"] }
+equinox-key-vault = { path = "../../../crates/key-vault" }
+pbkdf2 = "0.12"
+rand = "0.8"
+sha2 = "0.10"
+zeroize = { version = "1.7", features = ["alloc"] }
+
+[workspace]

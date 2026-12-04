@@ -142,28 +142,77 @@ impl EquinoxEvmEngine {
         }
     }
 
-    /// Deterministic journal persistence: writes the journal to a JSON file atomically.
+    /// Deterministic journal persistence: writes the journal to a JSON file atomically with fsync and .bak backup.
     pub fn save_journal<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create data dir: {}", e))?;
+        let target_path = path.as_ref();
+        if let Some(parent) = target_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create data dir: {}", e))?;
+            }
         }
-        let tmp_path = path.with_extension("json.tmp");
+        let mut tmp_os = target_path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = std::path::PathBuf::from(tmp_os);
+
+        let mut bak_os = target_path.as_os_str().to_os_string();
+        bak_os.push(".bak");
+        let bak_path = std::path::PathBuf::from(bak_os);
+
         let json = serde_json::to_string_pretty(&self.journal)
             .map_err(|e| format!("Serialize error: {}", e))?;
-        std::fs::write(&tmp_path, json.as_bytes())
-            .map_err(|e| format!("Write tmp error: {}", e))?;
-        std::fs::rename(&tmp_path, path)
+
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("Failed to create tmp journal file: {}", e))?;
+            f.write_all(json.as_bytes())
+                .map_err(|e| format!("Write tmp error: {}", e))?;
+            f.sync_all()
+                .map_err(|e| format!("fsync tmp error: {}", e))?;
+        }
+
+        if target_path.exists() {
+            let _ = std::fs::copy(target_path, &bak_path);
+        }
+
+        std::fs::rename(&tmp_path, target_path)
             .map_err(|e| format!("Rename error: {}", e))?;
         Ok(())
     }
 
-    /// Loads and replays a journal to reconstruct the EVM state deterministically.
+    /// Loads and replays a journal to reconstruct the EVM state deterministically with automatic .bak recovery.
     pub fn load_and_replay_journal<P: AsRef<Path>>(chain_id: u64, path: P) -> Result<Self, String> {
-        let data = std::fs::read_to_string(path.as_ref())
-            .map_err(|e| format!("Read error: {}", e))?;
-        let entries: Vec<EvmJournalEntry> = serde_json::from_str(&data)
+        let target_path = path.as_ref();
+        let mut bak_os = target_path.as_os_str().to_os_string();
+        bak_os.push(".bak");
+        let bak_path = std::path::PathBuf::from(bak_os);
+
+        let data = match std::fs::read_to_string(target_path) {
+            Ok(d) if !d.trim().is_empty() => match serde_json::from_str::<Vec<EvmJournalEntry>>(&d) {
+                Ok(_) => Ok(d),
+                Err(e) => Err(format!("Primary deserialize error: {}", e)),
+            },
+            Ok(_) => Err("Primary journal file is empty (0 bytes)".to_string()),
+            Err(e) => Err(format!("Primary read error: {}", e)),
+        };
+
+        let raw_json = match data {
+            Ok(valid_json) => valid_json,
+            Err(_) if bak_path.exists() => {
+                let bak_data = std::fs::read_to_string(&bak_path)
+                    .map_err(|e| format!("Backup read error: {}", e))?;
+                let _ = std::fs::copy(&bak_path, target_path);
+                bak_data
+            }
+            Err(e) => return Err(e),
+        };
+
+        let entries: Vec<EvmJournalEntry> = serde_json::from_str(&raw_json)
             .map_err(|e| format!("Deserialize error: {}", e))?;
 
         let mut engine = Self::new(chain_id);
@@ -286,6 +335,36 @@ mod tests {
         let mut replayed = replayed;
         let (replayed_ret, _) = replayed.call_contract(deployer, contract_addr, vec![], U256::ZERO, 100_000).unwrap();
         assert_eq!(original_ret, replayed_ret);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_evm_journal_backup_recovery() {
+        let dir = std::env::temp_dir().join("eqx_evm_backup_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal_path = dir.join("evm_state.json");
+
+        let mut engine = EquinoxEvmEngine::new(9333);
+        let user = Address::from([0x77; 20]);
+        engine.fund_account(user, U256::from(500_000));
+        engine.save_journal(&journal_path).expect("save 1");
+
+        // Fund again and save (creates .bak)
+        engine.fund_account(user, U256::from(300_000));
+        engine.save_journal(&journal_path).expect("save 2");
+
+        let bak_path = dir.join("evm_state.json.bak");
+        assert!(bak_path.exists());
+
+        // Corrupt primary file with 0 bytes
+        std::fs::write(&journal_path, b"").unwrap();
+
+        // Must recover from .bak
+        let replayed = EquinoxEvmEngine::load_and_replay_journal(9333, &journal_path)
+            .expect("Must recover from .bak on empty primary");
+        assert!(replayed.journal.len() >= 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

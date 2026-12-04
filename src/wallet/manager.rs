@@ -4,8 +4,11 @@
 // Features: 12/24-Word Creation, Atomic Keystore Persistence, BIP-44 External/Change Address
 // Derivation, Strict Password Policy Enforcement & Automatic RAM Zeroization (ZeroizeOnDrop).
 
+use crate::config::NetworkConfig;
 use crate::crypto::keys::KeyPair;
-use crate::wallet::address::{pubkey_to_address, verify_address_ownership};
+use crate::wallet::address::{
+    pubkey_to_address, pubkey_to_address_for_network, verify_address_ownership,
+};
 use crate::wallet::hd_derivation::HDWallet;
 use crate::wallet::keystore::WalletKeystore;
 use crate::wallet::mnemonic::{
@@ -197,6 +200,28 @@ impl WalletManager {
     pub fn get_change_address(&self, account: u32, index: u32) -> Result<String, String> {
         let kp = self.get_keypair_full(account, 1, index)?;
         Ok(pubkey_to_address(&kp.public_key()))
+    }
+
+    /// Returns a network-prefixed receiving address (`eqx...` on Mainnet, `teqx...` on Testnet).
+    pub fn get_address_for_network(
+        &self,
+        account: u32,
+        index: u32,
+        config: &NetworkConfig,
+    ) -> Result<String, String> {
+        let kp = self.get_keypair(account, index)?;
+        Ok(pubkey_to_address_for_network(&kp.public_key(), config))
+    }
+
+    /// Returns a network-prefixed change address (`change = 1`).
+    pub fn get_change_address_for_network(
+        &self,
+        account: u32,
+        index: u32,
+        config: &NetworkConfig,
+    ) -> Result<String, String> {
+        let kp = self.get_keypair_full(account, 1, index)?;
+        Ok(pubkey_to_address_for_network(&kp.public_key(), config))
     }
 
     /// প্রদত্ত ওয়ালেট অ্যাড্রেসটি নির্দিষ্ট `(account, index)` কি-পেয়ারের মালিকানাধীন কি না তা যাচাই করে

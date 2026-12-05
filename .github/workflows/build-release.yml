@@ -81,10 +81,13 @@ jobs:
           channel: stable
 
       - name: Build Super Wallet Linux Desktop
+        env:
+          CXXFLAGS: "-Wno-deprecated-literal-operator -Wno-error=deprecated-literal-operator"
         working-directory: Equinox-Super-Wallet/apps/mobile_flutter
         run: |
           flutter config --enable-linux-desktop
           if [ ! -d "linux" ]; then flutter create --platforms=linux .; fi
+          sed -i 's/-Wall -Werror/-Wall -Werror -Wno-deprecated-literal-operator -Wno-error=deprecated-literal-operator/g' linux/CMakeLists.txt
           flutter pub get
           flutter build linux --release
 

@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
+import 'services/network_controller.dart';
 import 'widgets/pro_candlestick_chart.dart';
 
 class LiveTicker {
@@ -126,13 +127,19 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
   @override
   void initState() {
     super.initState();
-    _refreshAll();
-    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _refreshAll());
+    if (NetworkController.instance.backgroundPollingEnabled) {
+      _refreshAll();
+      _timer = Timer.periodic(const Duration(seconds: 5), (_) => _refreshAll());
+    } else {
+      _loading = false;
+      _feedStatus = 'Offline';
+    }
   }
 
   @override
   void dispose() {
     _timer?.cancel();
+    _timer = null;
     _amountCtrl.dispose();
     super.dispose();
   }

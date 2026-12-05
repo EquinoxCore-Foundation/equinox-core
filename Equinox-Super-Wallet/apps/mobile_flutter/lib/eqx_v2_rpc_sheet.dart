@@ -208,7 +208,7 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
       ),
     );
     NetworkController.instance.addListener(_onNetworkChanged);
-    if (_tabIndex == 2) {
+    if (_tabIndex == 2 && NetworkController.instance.backgroundPollingEnabled) {
       _loadMetrics();
     }
   }
@@ -236,7 +236,7 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
       _txResult = null;
       _faucetResult = null;
     });
-    if (_tabIndex == 2) {
+    if (_tabIndex == 2 && NetworkController.instance.backgroundPollingEnabled) {
       _loadMetrics();
     }
   }
@@ -541,7 +541,9 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
             _tabIndex = idx;
             _errorText = null;
           });
-          if (idx == 2 && _metricsResult == null) {
+          if (idx == 2 &&
+              _metricsResult == null &&
+              NetworkController.instance.backgroundPollingEnabled) {
             _loadMetrics();
           }
         },

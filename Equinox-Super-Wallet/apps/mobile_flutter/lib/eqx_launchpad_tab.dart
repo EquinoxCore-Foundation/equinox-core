@@ -44,7 +44,9 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
   void initState() {
     super.initState();
     NetworkController.instance.addListener(_onNetworkChanged);
-    _syncFromNode();
+    if (NetworkController.instance.backgroundPollingEnabled) {
+      _syncFromNode();
+    }
   }
 
   @override
@@ -62,7 +64,9 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
       _nodeOnline = false;
       _tokens = [];
     });
-    _syncFromNode();
+    if (NetworkController.instance.backgroundPollingEnabled) {
+      _syncFromNode();
+    }
   }
 
   Future<void> _syncFromNode() async {

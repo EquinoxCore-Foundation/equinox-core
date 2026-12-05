@@ -16,39 +16,55 @@ void main() {
       'abandon abandon abandon abandon abandon abandon abandon abandon '
       'abandon abandon abandon about';
 
-  setUp(() {
-    NetworkController.instance.resetForTesting();
-    PosTransactionHistory.clear();
-  });
+  const storageChannel =
+      MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
+  late Map<String, String> storedValues;
 
-  test(
-      'switching between Mainnet and Testnet updates chainId, rpcUrl, '
-      'addressPrefix, faucetEnabled, and clears caches', () async {
-    const storageChannel =
-        MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
-    final storedValues = <String, String>{};
+  setUp(() {
+    storedValues = <String, String>{};
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(storageChannel, (call) async {
-      final arguments = call.arguments as Map<Object?, Object?>;
-      final key = arguments['key'] as String;
+      final arguments = call.arguments as Map<Object?, Object?>?;
+      final key = arguments?['key'] as String?;
       switch (call.method) {
         case 'read':
-          return storedValues[key];
+          return key == null ? null : storedValues[key];
         case 'write':
-          storedValues[key] = arguments['value'] as String;
+          if (key != null) {
+            storedValues[key] = arguments?['value'] as String? ?? '';
+          }
           return null;
         case 'delete':
-          storedValues.remove(key);
+          if (key != null) {
+            storedValues.remove(key);
+          }
+          return null;
+        case 'deleteAll':
+          storedValues.clear();
           return null;
         default:
           return null;
       }
     });
-    addTearDown(() {
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(storageChannel, null);
-    });
+    NetworkController.instance.resetForTesting(
+      backgroundPollingEnabled: false,
+    );
+    PosTransactionHistory.clear();
+  });
 
+  tearDown(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(storageChannel, null);
+    NetworkController.instance.resetForTesting(
+      backgroundPollingEnabled: false,
+    );
+    PosTransactionHistory.clear();
+    EqxMultiChainVault.lockVault();
+  });
+
+  test(
+      'switching between Mainnet and Testnet updates chainId, rpcUrl, '
+      'addressPrefix, faucetEnabled, and clears caches', () async {
     final controller = NetworkController.instance;
     await controller.initialize();
 
@@ -114,31 +130,6 @@ void main() {
 
   test('Mainnet strictly disables faucet and rejects teqx... recipient addresses',
       () async {
-    const storageChannel =
-        MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
-    final storedValues = <String, String>{};
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(storageChannel, (call) async {
-      final arguments = call.arguments as Map<Object?, Object?>;
-      final key = arguments['key'] as String;
-      switch (call.method) {
-        case 'read':
-          return storedValues[key];
-        case 'write':
-          storedValues[key] = arguments['value'] as String;
-          return null;
-        case 'delete':
-          storedValues.remove(key);
-          return null;
-        default:
-          return null;
-      }
-    });
-    addTearDown(() {
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(storageChannel, null);
-    });
-
     final controller = NetworkController.instance;
     await controller.switchNetwork(EquinoxNetwork.mainnet);
 
@@ -254,22 +245,24 @@ void main() {
         home: Scaffold(body: EqxEasyPaySheet(initialAsset: 'EQX')),
       ),
     );
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 100));
 
     await tester.enterText(
       find.byKey(const ValueKey('easy-pay-recipient-input')),
       'teqx1crossnetworkrecipient123',
     );
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
     expect(find.byKey(const ValueKey('easy-pay-prefix-error')), findsOneWidget);
     expect(
-      find.textContaining('Testnet address (teqx...) cannot be used on Equinox Mainnet'),
+      find.textContaining(
+        'Rejected Testnet address (teqx...) on Equinox Mainnet',
+      ),
       findsOneWidget,
     );
 
     // Switching to Testnet accepts teqx... and rejects eqx...
     await NetworkController.instance.switchNetwork(EquinoxNetwork.testnet);
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
     expect(find.byKey(const ValueKey('easy-pay-prefix-error')), findsNothing);
     expect(find.text('TESTNET MODE — No Real Value'), findsOneWidget);
 
@@ -277,12 +270,17 @@ void main() {
       find.byKey(const ValueKey('easy-pay-recipient-input')),
       'eqx1crossnetworkrecipient123',
     );
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
     expect(find.byKey(const ValueKey('easy-pay-prefix-error')), findsOneWidget);
     expect(
-      find.textContaining('Mainnet address (eqx...) cannot be used on Equinox Testnet'),
+      find.textContaining(
+        'Rejected Mainnet address (eqx...) on Equinox Testnet',
+      ),
       findsOneWidget,
     );
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
   });
 
   testWidgets(
@@ -311,14 +309,19 @@ void main() {
 
     // Switch to Mainnet via the top header NetworkSwitcherPill.
     await tester.tap(find.byKey(const ValueKey('network-switcher-pill')).first);
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
     await tester.tap(find.text('Equinox Mainnet').last);
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
 
     expect(NetworkController.instance.activeNetwork, EquinoxNetwork.mainnet);
     expect(find.byKey(const ValueKey('testnet-mode-banner')), findsNothing);
     expect(find.byKey(const ValueKey('wallet-testnet-faucet-btn')), findsNothing);
     expect(tester.takeException(), isNull);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
   });
 
   testWidgets(
@@ -341,9 +344,12 @@ void main() {
     expect(find.textContaining('http://127.0.0.1:19333'), findsWidgets);
 
     await NetworkController.instance.switchNetwork(EquinoxNetwork.mainnet);
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
 
     expect(find.byKey(const ValueKey('rpc-testnet-faucet-btn')), findsNothing);
     expect(find.textContaining('http://127.0.0.1:9333'), findsWidgets);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
   });
 }

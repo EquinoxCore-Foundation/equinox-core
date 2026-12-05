@@ -194,10 +194,12 @@ class NetworkController extends ChangeNotifier {
   List<Map<String, dynamic>> _cachedTransactions = [];
   int _cacheEpoch = 0;
   bool _initialized = false;
+  bool _backgroundPollingEnabled = true;
 
   EquinoxNetwork get activeNetwork => _activeNetwork;
   int get cacheEpoch => _cacheEpoch;
   bool get isInitialized => _initialized;
+  bool get backgroundPollingEnabled => _backgroundPollingEnabled;
   List<Map<String, dynamic>> get cachedBalances =>
       List.unmodifiable(_cachedBalances);
   List<Map<String, dynamic>> get cachedUtxos => List.unmodifiable(_cachedUtxos);
@@ -364,9 +366,15 @@ class NetworkController extends ChangeNotifier {
   }
 
   @visibleForTesting
+  void setBackgroundPollingEnabled(bool enabled) {
+    _backgroundPollingEnabled = enabled;
+  }
+
+  @visibleForTesting
   void resetForTesting({
     EquinoxNetwork network = EquinoxNetwork.testnet,
     Map<EquinoxNetwork, String?>? customRpcOverrides,
+    bool backgroundPollingEnabled = true,
   }) {
     _activeNetwork = network;
     _customRpcOverrides[EquinoxNetwork.mainnet] =
@@ -375,6 +383,7 @@ class NetworkController extends ChangeNotifier {
         customRpcOverrides?[EquinoxNetwork.testnet];
     _cacheEpoch = 0;
     _initialized = false;
+    _backgroundPollingEnabled = backgroundPollingEnabled;
     clearSessionCaches();
     _runCacheClearHooks();
     notifyListeners();

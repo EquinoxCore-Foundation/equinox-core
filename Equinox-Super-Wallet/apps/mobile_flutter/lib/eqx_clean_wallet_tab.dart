@@ -36,7 +36,11 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   void initState() {
     super.initState();
     NetworkController.instance.addListener(_onNetworkChanged);
-    _loadRealVault();
+    if (NetworkController.instance.backgroundPollingEnabled) {
+      _loadRealVault();
+    } else {
+      _loading = false;
+    }
   }
 
   @override
@@ -48,14 +52,17 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   void _onNetworkChanged() {
     if (!mounted) return;
     // Immediately clear cached balances, UTXOs, and tx history on switch.
+    final shouldPoll = NetworkController.instance.backgroundPollingEnabled;
     setState(() {
       _addrs = null;
       _balances = [];
-      _loading = true;
+      _loading = shouldPoll;
     });
     NetworkController.instance.clearSessionCaches();
     PosTransactionHistory.clear();
-    _loadRealVault();
+    if (shouldPoll) {
+      _loadRealVault();
+    }
   }
 
   Future<void> _loadRealVault() async {

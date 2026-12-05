@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'services/network_controller.dart';
 import 'services/swap_aggregator_service.dart';
 
 /// Full-featured Multi-Coin Swap screen for the Markets/Swap tab
@@ -23,13 +24,16 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
   @override
   void initState() {
     super.initState();
-    _fetchQuote();
+    if (NetworkController.instance.backgroundPollingEnabled) {
+      _fetchQuote();
+    }
   }
 
   @override
   void dispose() {
     _amountCtrl.dispose();
     _debounce?.cancel();
+    _debounce = null;
     super.dispose();
   }
 

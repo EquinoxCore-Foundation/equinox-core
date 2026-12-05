@@ -6,6 +6,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
+import '../services/network_controller.dart';
+
 class CandlePoint {
   final double open;
   final double high;
@@ -81,17 +83,23 @@ class _ProCandlestickChartState extends State<ProCandlestickChart>
           _clampPanOffset();
         });
       });
-    _loadCandles();
-    _refreshTimer = Timer.periodic(
-      const Duration(seconds: 30),
-      (_) => _loadCandles(),
-    );
+    if (NetworkController.instance.backgroundPollingEnabled) {
+      _loadCandles();
+      _refreshTimer = Timer.periodic(
+        const Duration(seconds: 30),
+        (_) => _loadCandles(),
+      );
+    } else {
+      _isLoading = false;
+      _offline = true;
+    }
   }
 
   @override
   void didUpdateWidget(covariant ProCandlestickChart oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.symbol != widget.symbol) {
+    if (oldWidget.symbol != widget.symbol &&
+        NetworkController.instance.backgroundPollingEnabled) {
       _loadCandles(clearExisting: true);
     }
   }
@@ -100,6 +108,7 @@ class _ProCandlestickChartState extends State<ProCandlestickChart>
   void dispose() {
     _requestId++;
     _refreshTimer?.cancel();
+    _refreshTimer = null;
     _zoomController.dispose();
     super.dispose();
   }

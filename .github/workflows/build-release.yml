@@ -1,4 +1,4 @@
-name: Build Node, Windows EXE, Android APK & Extension
+name: Build All Platforms (Windows, Linux, macOS, Android, iOS, Extension)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-windows:
-    name: Windows EXE (Node + Super Wallet)
+    name: Windows (Node EXE + Super Wallet EXE)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,27 +15,8 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build Equinox Core Node (.exe)
+      - name: Build Equinox Core Windows Node (.exe)
         run: cargo build --release
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-
-      - name: Build Super Wallet Windows (.exe)
-        env:
-          CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
-        working-directory: Equinox-Super-Wallet/apps/mobile_flutter
-        run: |
-          flutter config --enable-windows-desktop
-          flutter pub get
-          flutter build windows --release
-
-      - name: Package Windows Super Wallet ZIP
-        shell: pwsh
-        run: |
-          Compress-Archive -Path "Equinox-Super-Wallet/apps/mobile_flutter/build/windows/x64/runner/Release/*" -DestinationPath "Equinox-Super-Wallet-Windows-x64.zip" -Force
 
       - name: Upload Windows Node EXE
         uses: actions/upload-artifact@v4
@@ -43,11 +24,124 @@ jobs:
           name: equinox-core-windows-exe
           path: target/release/equinox-core.exe
 
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Build Super Wallet Windows (.exe)
+        working-directory: Equinox-Super-Wallet/apps/mobile_flutter
+        env:
+          CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
+        run: |
+          flutter config --enable-windows-desktop
+          if (!(Test-Path "windows")) { flutter create --platforms=windows . }
+          flutter pub get
+          flutter build windows --release
+
+      - name: Package Windows Super Wallet ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "Equinox-Super-Wallet/apps/mobile_flutter/build/windows/x64/runner/Release/*" -DestinationPath "$env:GITHUB_WORKSPACE/Equinox-Super-Wallet-Windows-x64.zip" -Force
+
       - name: Upload Super Wallet Windows ZIP
         uses: actions/upload-artifact@v4
         with:
           name: equinox-super-wallet-windows-x64
           path: Equinox-Super-Wallet-Windows-x64.zip
+
+  build-linux:
+    name: Linux (Server Node + Desktop Wallet)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev clang cmake ninja-build libgtk-3-dev liblzma-dev libsecret-1-dev libjsoncpp-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Equinox Core Linux Server Node
+        run: |
+          cargo build --release
+          tar -czf "$GITHUB_WORKSPACE/equinox-core-linux-x86_64.tar.gz" -C target/release equinox-core
+
+      - name: Upload Linux Server Node
+        uses: actions/upload-artifact@v4
+        with:
+          name: equinox-core-linux-server
+          path: equinox-core-linux-x86_64.tar.gz
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Build Super Wallet Linux Desktop
+        working-directory: Equinox-Super-Wallet/apps/mobile_flutter
+        run: |
+          flutter config --enable-linux-desktop
+          if [ ! -d "linux" ]; then flutter create --platforms=linux .; fi
+          flutter pub get
+          flutter build linux --release
+
+      - name: Package Linux Super Wallet
+        run: |
+          tar -czf "$GITHUB_WORKSPACE/Equinox-Super-Wallet-Linux-x64.tar.gz" -C Equinox-Super-Wallet/apps/mobile_flutter/build/linux/x64/release/bundle .
+
+      - name: Upload Linux Desktop Wallet
+        uses: actions/upload-artifact@v4
+        with:
+          name: equinox-super-wallet-linux-desktop
+          path: Equinox-Super-Wallet-Linux-x64.tar.gz
+
+  build-macos:
+    name: macOS (Node + Super Wallet App)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Equinox Core macOS Node
+        run: |
+          cargo build --release
+          tar -czf "$GITHUB_WORKSPACE/equinox-core-macos-arm64.tar.gz" -C target/release equinox-core
+
+      - name: Upload macOS Node
+        uses: actions/upload-artifact@v4
+        with:
+          name: equinox-core-macos-node
+          path: equinox-core-macos-arm64.tar.gz
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Build Super Wallet macOS App
+        working-directory: Equinox-Super-Wallet/apps/mobile_flutter
+        run: |
+          flutter config --enable-macos-desktop
+          if [ ! -d "macos" ]; then flutter create --platforms=macos .; fi
+          flutter pub get
+          flutter build macos --release
+
+      - name: Package macOS App ZIP
+        run: |
+          cd Equinox-Super-Wallet/apps/mobile_flutter/build/macos/Build/Products/Release
+          APP_NAME=$(ls -d *.app | head -n 1)
+          ditto -c -k --sequesterRsrc --keepParent "$APP_NAME" "$GITHUB_WORKSPACE/Equinox-Super-Wallet-macOS.zip"
+
+      - name: Upload macOS App ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: equinox-super-wallet-macos-app
+          path: Equinox-Super-Wallet-macOS.zip
 
   build-android:
     name: Android Mobile App (.apk)
@@ -78,6 +172,38 @@ jobs:
           name: equinox-super-wallet-android-apk
           path: Equinox-Super-Wallet/apps/mobile_flutter/build/app/outputs/flutter-apk/app-release.apk
 
+  build-ios-unsigned:
+    name: Apple iOS Unsigned (.ipa)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Build Unsigned iOS App
+        working-directory: Equinox-Super-Wallet/apps/mobile_flutter
+        run: |
+          if [ ! -d "ios" ]; then flutter create --platforms=ios .; fi
+          flutter pub get
+          flutter build ios --release --no-codesign
+
+      - name: Package Unsigned IPA
+        run: |
+          cd Equinox-Super-Wallet/apps/mobile_flutter/build/ios/iphoneos
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R Runner.app Payload/
+          zip -ry "$GITHUB_WORKSPACE/Equinox-Super-Wallet-iOS-unsigned.ipa" Payload
+
+      - name: Upload Unsigned iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: equinox-super-wallet-ios-unsigned-ipa
+          path: Equinox-Super-Wallet-iOS-unsigned.ipa
+
   build-extension:
     name: Chrome & Edge Browser Extension
     runs-on: ubuntu-latest
@@ -98,10 +224,10 @@ jobs:
       - name: Package Extension ZIP
         run: |
           cd Equinox-Super-Wallet/apps/mobile_flutter/build/web
-          zip -r ../../Equinox-Super-Wallet-Extension.zip .
+          zip -r "$GITHUB_WORKSPACE/Equinox-Super-Wallet-Extension.zip" .
 
       - name: Upload Extension ZIP
         uses: actions/upload-artifact@v4
         with:
           name: equinox-super-wallet-extension
-          path: Equinox-Super-Wallet/apps/mobile_flutter/Equinox-Super-Wallet-Extension.zip
+          path: Equinox-Super-Wallet-Extension.zip

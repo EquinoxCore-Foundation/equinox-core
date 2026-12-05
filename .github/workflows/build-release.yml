@@ -1,0 +1,105 @@
+﻿name: Build Node, Windows EXE, Android APK & Extension
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Windows EXE (Node + Super Wallet)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Equinox Core Node (.exe)
+        run: cargo build --release
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Build Super Wallet Windows (.exe)
+        working-directory: Equinox-Super-Wallet/apps/mobile_flutter
+        run: |
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release
+
+      - name: Package Windows Super Wallet ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "Equinox-Super-Wallet/apps/mobile_flutter/build/windows/x64/runner/Release/*" -DestinationPath "Equinox-Super-Wallet-Windows-x64.zip" -Force
+
+      - name: Upload Windows Node EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: equinox-core-windows-exe
+          path: target/release/equinox-core.exe
+
+      - name: Upload Super Wallet Windows ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: equinox-super-wallet-windows-x64
+          path: Equinox-Super-Wallet-Windows-x64.zip
+
+  build-android:
+    name: Android Mobile App (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Build Android Release APK
+        working-directory: Equinox-Super-Wallet/apps/mobile_flutter
+        run: |
+          flutter pub get
+          flutter build apk --release
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: equinox-super-wallet-android-apk
+          path: Equinox-Super-Wallet/apps/mobile_flutter/build/app/outputs/flutter-apk/app-release.apk
+
+  build-extension:
+    name: Chrome & Edge Browser Extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Build Web Extension (CSP Safe)
+        working-directory: Equinox-Super-Wallet/apps/mobile_flutter
+        run: |
+          flutter pub get
+          flutter build web --release --csp
+
+      - name: Package Extension ZIP
+        run: |
+          cd Equinox-Super-Wallet/apps/mobile_flutter/build/web
+          zip -r ../../../../Equinox-Super-Wallet-Extension.zip .
+
+      - name: Upload Extension ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: equinox-super-wallet-extension
+          path: Equinox-Super-Wallet/apps/mobile_flutter/Equinox-Super-Wallet-Extension.zip

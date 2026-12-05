@@ -24,6 +24,8 @@ jobs:
           channel: stable
 
       - name: Build Super Wallet Windows (.exe)
+        env:
+          CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
         working-directory: Equinox-Super-Wallet/apps/mobile_flutter
         run: |
           flutter config --enable-windows-desktop
@@ -68,7 +70,7 @@ jobs:
         working-directory: Equinox-Super-Wallet/apps/mobile_flutter
         run: |
           flutter pub get
-          flutter build apk --release
+          flutter build apk --release --android-skip-build-dependency-validation
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4

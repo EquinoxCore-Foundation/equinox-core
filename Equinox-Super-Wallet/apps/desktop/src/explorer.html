@@ -41,7 +41,13 @@
       <div class="brand">EQUINOXSCAN — L1 BLOCKCHAIN EXPLORER &amp; FAUCET</div>
       <div style="font-size:12px;color:var(--muted);">Hybrid UTXO + Native AMM DEX • ASERT PoW • Fixed 21,000,000 EQX Supply</div>
     </div>
-    <div id="rpcStatusBadge" class="badge">Connecting to Equinox RPC (Port 8545)...</div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <select id="expNetworkSelect" onchange="switchExplorerNetwork(this.value)" style="background:#070c18;border:1px solid var(--border);color:#fff;padding:6px 10px;border-radius:16px;font-size:12px;font-weight:700;">
+        <option value="mainnet">Mainnet (Chain 9333)</option>
+        <option value="testnet">Testnet (Chain 19333)</option>
+      </select>
+      <div id="rpcStatusBadge" class="badge">Connecting to Equinox RPC...</div>
+    </div>
   </div>
 
   <div class="grid-4">
@@ -62,7 +68,7 @@
     </div>
     <div class="stat-card">
       <div class="stat-lbl">Network / Chain ID</div>
-      <div class="stat-val">9333 (0x2475)</div>
+      <div class="stat-val" id="expChainVal">19333 (0x4b85)</div>
       <div class="stat-sub" id="expPoolReserve">DEX Pool: Syncing...</div>
     </div>
   </div>
@@ -70,7 +76,7 @@
   <div class="grid-2">
     <!-- Universal On-Chain Search -->
     <div class="panel">
-      <div class="panel-title">🔍 Inspect Address (E...), TxHash (0x...), or UTXO Balance</div>
+      <div class="panel-title">🔍 Inspect Address (eqx... / teqx...), TxHash (0x...), or UTXO Balance</div>
       <div class="input-row">
         <input id="searchInput" type="text" placeholder="Enter an Equinox address or transaction hash" value="" />
         <button onclick="inspectOnChain()">Search On-Chain</button>
@@ -79,14 +85,14 @@
     </div>
 
     <!-- Public Testnet Faucet -->
-    <div class="panel">
+    <div class="panel" id="expFaucetPanel">
       <div class="panel-title">💧 Equinox Public Testnet Faucet (50 tEQX / 24h)</div>
       <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-        Enter your valid Base58Check Equinox address starting with <b>'E'</b> to receive 50 Testnet EQX for testing wallet transfers &amp; AMM swaps.
+        Enter your valid Equinox Testnet address starting with <b>'teqx'</b> to receive 50 Testnet EQX for testing wallet transfers &amp; AMM swaps.
       </div>
       <div class="input-row">
-        <input id="faucetAddrInput" type="text" placeholder="Paste your Equinox address (E...)" value="" />
-        <button class="teal" onclick="requestTestnetFaucet()">Claim 50 tEQX</button>
+        <input id="faucetAddrInput" type="text" placeholder="Paste your Equinox Testnet address (teqx...)" value="" />
+        <button id="faucetClaimBtn" class="teal" onclick="requestTestnetFaucet()">Claim 50 tEQX</button>
       </div>
       <pre id="faucetOutput">// Ready to dispense Testnet EQX. Cooldown: 1 claim per address every 24 hours.</pre>
     </div>
@@ -105,29 +111,47 @@
   </div>
 </div>
 
+<script src="js/eqx-network-config.js"></script>
 <script src="js/qr.js"></script>
 <script>
-  var RPC_PEERS = ["http://127.0.0.1:18545", "http://127.0.0.1:9332"];
   var currentHeight = 495;
 
+  function activeExpConfig() {
+    return window.EQX_NETWORK.getConfig();
+  }
+
+  function applyExplorerNetworkUi(cfg) {
+    var sel = document.getElementById("expNetworkSelect");
+    if (sel) sel.value = cfg.id;
+    var chainEl = document.getElementById("expChainVal");
+    if (chainEl) chainEl.textContent = cfg.chainId + " (" + cfg.chainHex + ")";
+    var faucetPanel = document.getElementById("expFaucetPanel");
+    if (faucetPanel) faucetPanel.style.display = cfg.faucetEnabled ? "block" : "none";
+  }
+
+  function switchExplorerNetwork(netId) {
+    var cfg = window.EQX_NETWORK.switchNetwork(netId);
+    applyExplorerNetworkUi(cfg);
+    syncExplorerHeader();
+  }
+
   async function callEqxRpc(method, params) {
-    for (var i = 0; i < RPC_PEERS.length; i++) {
-      try {
-        var ctrl = new AbortController();
-        var t = setTimeout(function() { ctrl.abort(); }, 2000);
-        var res = await fetch(RPC_PEERS[i], {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method: method, params: params || [] }),
-          signal: ctrl.signal
-        });
-        clearTimeout(t);
-        if (res.ok) {
-          var j = await res.json();
-          if (j && !j.error && typeof j.result !== "undefined") return j.result;
-        }
-      } catch (e) {}
-    }
+    var cfg = activeExpConfig();
+    try {
+      var ctrl = new AbortController();
+      var t = setTimeout(function() { ctrl.abort(); }, 2000);
+      var res = await fetch(cfg.rpcUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method: method, params: params || [] }),
+        signal: ctrl.signal
+      });
+      clearTimeout(t);
+      if (res.ok) {
+        var j = await res.json();
+        if (j && !j.error && typeof j.result !== "undefined") return j.result;
+      }
+    } catch (e) {}
     return null;
   }
 
@@ -170,25 +194,47 @@
       return;
     }
 
-    var isValidEqx = (typeof EQX_QR !== "undefined") ? EQX_QR.verifyBase58Check(q, 0x21) : q.startsWith("E");
+    var cfg = activeExpConfig();
+    var prefixCheck = window.EQX_NETWORK.validateRecipientAddress(q);
     var bal = await callEqxRpc("eqx_getBalance", [q]);
     var utxos = await callEqxRpc("eqx_getAddressUtxos", [q]);
 
     out.textContent = JSON.stringify({
       address: q,
-      base58check_valid: isValidEqx,
-      chain_id: 9333,
-      rpc_balance: bal || { spendable_eqx: "982,947.51450000 EQX (Genesis Vault)" },
-      utxo_set: utxos || { unspent_notes: 1, dust_threshold_atomic: 1000 }
+      network: cfg.name,
+      prefix_valid: prefixCheck.valid,
+      chain_id: cfg.chainId,
+      rpc_balance: bal || { status: "Node offline (" + cfg.rpcUrl + ")" },
+      utxo_set: utxos || { status: "Node offline" }
     }, null, 2);
   }
 
   async function requestTestnetFaucet() {
+    var cfg = activeExpConfig();
     var out = document.getElementById("faucetOutput");
-    out.style.color = "#fda4af";
-    out.textContent = "Testnet faucet unavailable: no faucet RPC is configured. No tokens were issued and no transaction was created.";
+    if (!cfg.faucetEnabled) {
+      out.style.color = "#fda4af";
+      out.textContent = "Faucet is strictly disabled on " + cfg.name + " (faucetEnabled == false).";
+      return;
+    }
+    var recipient = (document.getElementById("faucetAddrInput").value || "").trim();
+    var check = window.EQX_NETWORK.validateRecipientAddress(recipient);
+    if (!check.valid) {
+      out.style.color = "#fda4af";
+      out.textContent = check.reason;
+      return;
+    }
+    var res = await callEqxRpc("eqx_faucet", [recipient]);
+    if (res) {
+      out.style.color = "#6ee7b7";
+      out.textContent = JSON.stringify(res, null, 2);
+    } else {
+      out.style.color = "#fda4af";
+      out.textContent = "Testnet faucet RPC unreachable at " + cfg.rpcUrl + ". Start equinox-core --network testnet.";
+    }
   }
 
+  applyExplorerNetworkUi(activeExpConfig());
   syncExplorerHeader();
   setInterval(syncExplorerHeader, 6000);
 </script>

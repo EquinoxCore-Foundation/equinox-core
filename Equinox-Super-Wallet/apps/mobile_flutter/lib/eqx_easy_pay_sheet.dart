@@ -1,9 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'eqx_i18n.dart';
+import 'services/network_controller.dart';
+import 'widgets/network_switcher_pill.dart';
 
 class EqxEasyPaySheet extends StatefulWidget {
-  const EqxEasyPaySheet({super.key});
+  const EqxEasyPaySheet({super.key, this.initialAsset});
+
+  final String? initialAsset;
 
   @override
   State<EqxEasyPaySheet> createState() => _EqxEasyPaySheetState();
@@ -11,7 +15,7 @@ class EqxEasyPaySheet extends StatefulWidget {
 
 class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
   int _tab = 0; // 0 = Send, 1 = Pay Link, 2 = Split Bill
-  String _asset = 'USDC';
+  late String _asset;
   int _splitPeople = 2;
 
   final TextEditingController _recipientCtrl = TextEditingController();
@@ -27,13 +31,44 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
   double get _parsedBill => double.tryParse(_billTotalCtrl.text.trim()) ?? 0.0;
 
   @override
+  void initState() {
+    super.initState();
+    _asset = widget.initialAsset ?? 'USDC';
+    NetworkController.instance.addListener(_onNetworkChanged);
+  }
+
+  @override
   void dispose() {
+    NetworkController.instance.removeListener(_onNetworkChanged);
     _recipientCtrl.dispose();
     _amountCtrl.dispose();
     _noteCtrl.dispose();
     _myHandleCtrl.dispose();
     _billTotalCtrl.dispose();
     super.dispose();
+  }
+
+  void _onNetworkChanged() {
+    if (!mounted) return;
+    setState(() {
+      if (_asset == 'EQX' || _asset == 'tEQX') {
+        _asset = NetworkController.instance.symbol;
+      }
+    });
+  }
+
+  bool get _isEquinoxAsset => _asset == 'EQX' || _asset == 'tEQX';
+
+  String? _recipientPrefixError() {
+    final recipient = _recipientCtrl.text.trim();
+    if (recipient.isEmpty) return null;
+    final lower = recipient.toLowerCase();
+    if (_isEquinoxAsset ||
+        lower.startsWith('eqx') ||
+        lower.startsWith('teqx')) {
+      return NetworkController.instance.validateRecipientAddress(recipient);
+    }
+    return null;
   }
 
   void _toast(String msg, {bool isError = false}) {
@@ -141,9 +176,16 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
                     ],
                   ),
                   const SizedBox(height: 14),
-                  // Asset Selector (Default Stablecoin USDC / USDT / EQX)
+                  // Asset Selector (Default Stablecoin USDC / USDT / EQX or tEQX)
+                  const TestnetModeBanner(),
+                  if (NetworkController.instance.isTestnet)
+                    const SizedBox(height: 10),
                   Row(
-                    children: ['USDC', 'USDT', 'EQX'].map((sym) {
+                    children: [
+                      'USDC',
+                      'USDT',
+                      NetworkController.instance.symbol,
+                    ].map((sym) {
                       final active = _asset == sym;
                       return Expanded(
                         child: GestureDetector(
@@ -235,17 +277,54 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
 
   Widget _buildSendView() {
     final hasRecipient = _recipientCtrl.text.trim().isNotEmpty;
+    final prefixError = _recipientPrefixError();
+    final netConfig = NetworkController.instance.config;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         TextField(
+          key: const ValueKey('easy-pay-recipient-input'),
           controller: _recipientCtrl,
           onChanged: (_) => setState(() {}),
           style: const TextStyle(color: Colors.white, fontSize: 14),
-          decoration:
-              _inputDec(EqxI18n.t('recipient_hint'), Icons.alternate_email),
+          decoration: _inputDec(
+            _isEquinoxAsset
+                ? 'Recipient ${netConfig.name} address (${netConfig.addressPrefix}...)'
+                : EqxI18n.t('recipient_hint'),
+            Icons.alternate_email,
+          ),
         ),
-        if (hasRecipient) ...[
+        if (prefixError != null) ...[
+          const SizedBox(height: 8),
+          Container(
+            key: const ValueKey('easy-pay-prefix-error'),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: const Color(0xFFEF4444).withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: const Color(0xFFEF4444).withValues(alpha: 0.6),
+              ),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.error_outline_rounded,
+                    color: Color(0xFFFCA5A5), size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    prefixError,
+                    style: const TextStyle(
+                      color: Color(0xFFFCA5A5),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ] else if (hasRecipient) ...[
           const SizedBox(height: 8),
           Container(
             padding: const EdgeInsets.all(10),
@@ -300,6 +379,11 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
           onPressed: () {
             if (_recipientCtrl.text.trim().isEmpty) {
               _toast(EqxI18n.t('invalid_rec'), isError: true);
+              return;
+            }
+            final guardError = _recipientPrefixError();
+            if (guardError != null) {
+              _toast(guardError, isError: true);
               return;
             }
             if (_parsedAmount <= 0) {

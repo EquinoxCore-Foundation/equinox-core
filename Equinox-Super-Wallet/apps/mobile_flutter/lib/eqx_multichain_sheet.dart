@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'eqx_multichain_vault.dart';
+import 'services/network_controller.dart';
 
 class EqxMultiChainSheet extends StatefulWidget {
   const EqxMultiChainSheet({super.key});
@@ -17,19 +18,44 @@ class _EqxMultiChainSheetState extends State<EqxMultiChainSheet> {
   @override
   void initState() {
     super.initState();
+    NetworkController.instance.addListener(_onNetworkChanged);
+    _loadVault();
+  }
+
+  @override
+  void dispose() {
+    NetworkController.instance.removeListener(_onNetworkChanged);
+    super.dispose();
+  }
+
+  void _onNetworkChanged() {
+    if (!mounted) return;
+    setState(() {
+      _balances = [];
+      _error = null;
+      _loading = true;
+    });
     _loadVault();
   }
 
   Future<void> _loadVault() async {
+    final config = NetworkController.instance.config;
+    final requestEpoch = NetworkController.instance.cacheEpoch;
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
       final seed = await EqxMultiChainVault.requireUnlockedSeed();
-      final addrs = await EqxMultiChainVault.deriveAddresses(seed);
-      final list = await EqxMultiChainVault.fetchAllBalances(addrs);
-      if (!mounted) return;
+      final addrs =
+          await EqxMultiChainVault.deriveAddresses(seed, networkConfig: config);
+      final list = await EqxMultiChainVault.fetchAllBalances(
+        addrs,
+        networkConfig: config,
+      );
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       setState(() {
         _balances = list;
         _loading = false;

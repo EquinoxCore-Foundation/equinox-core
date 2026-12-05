@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'eqx_multichain_vault.dart';
+import 'services/network_controller.dart';
 
 class EqxCleanMerchantTab extends StatefulWidget {
   const EqxCleanMerchantTab({super.key});
@@ -21,20 +22,33 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
   @override
   void initState() {
     super.initState();
+    NetworkController.instance.addListener(_onNetworkChanged);
     _initAddresses();
   }
 
   @override
   void dispose() {
+    NetworkController.instance.removeListener(_onNetworkChanged);
     _amountCtrl.dispose();
     _memoCtrl.dispose();
     super.dispose();
   }
 
+  void _onNetworkChanged() {
+    if (!mounted) return;
+    setState(() => _addrs = null);
+    _initAddresses();
+  }
+
   Future<void> _initAddresses() async {
+    final config = NetworkController.instance.config;
+    final requestEpoch = NetworkController.instance.cacheEpoch;
     final seed = await EqxMultiChainVault.requireUnlockedSeed();
-    final addrs = await EqxMultiChainVault.deriveAddresses(seed);
-    if (mounted) setState(() => _addrs = addrs);
+    final addrs =
+        await EqxMultiChainVault.deriveAddresses(seed, networkConfig: config);
+    if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
+      setState(() => _addrs = addrs);
+    }
   }
 
   String get _activeAddress {
@@ -47,12 +61,13 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
   String get _paymentUri {
     final addr = _activeAddress;
     if (addr.isEmpty) return 'equinox:loading';
+    final config = NetworkController.instance.config;
     final amt = _amountCtrl.text.trim();
     final memo = Uri.encodeComponent(_memoCtrl.text.trim());
     if (_selectedChain == 'EQX') {
       return amt.isEmpty
-          ? 'equinox:$addr'
-          : 'equinox:$addr?amount=$amt${memo.isNotEmpty ? '&memo=$memo' : ''}';
+          ? 'equinox:$addr?chain=${config.chainId}'
+          : 'equinox:$addr?amount=$amt&chain=${config.chainId}${memo.isNotEmpty ? '&memo=$memo' : ''}';
     }
     if (_selectedChain == 'SOL') {
       return amt.isEmpty

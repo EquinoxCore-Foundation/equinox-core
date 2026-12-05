@@ -10,18 +10,23 @@ import 'package:http/http.dart' as http;
 import 'package:pointycastle/export.dart';
 import 'package:web3dart/web3dart.dart';
 import 'services/biometric_service.dart';
+import 'services/network_controller.dart';
 
 class MultiChainAddresses {
   final String evmAddress;
   final String solanaAddress;
   final String eqxAddress;
   final String bitcoinAddress;
+  final int chainId;
+  final String addressPrefix;
 
   const MultiChainAddresses({
     required this.evmAddress,
     required this.solanaAddress,
     required this.eqxAddress,
     required this.bitcoinAddress,
+    this.chainId = 19333,
+    this.addressPrefix = 'teqx',
   });
 }
 
@@ -304,10 +309,14 @@ class EqxMultiChainVault {
     );
   }
 
-  static Future<MultiChainAddresses> deriveAddresses(String mnemonic) async {
+  static Future<MultiChainAddresses> deriveAddresses(
+    String mnemonic, {
+    EquinoxNetworkConfig? networkConfig,
+  }) async {
     if (!isValidMnemonic(mnemonic)) {
       throw const FormatException('Invalid 12-word BIP-39 recovery phrase');
     }
+    final netConfig = networkConfig ?? NetworkController.instance.config;
     final seed = bip39.mnemonicToSeed(normalizeMnemonic(mnemonic));
 
     // EVM (Ethereum and EVM-compatible networks) -> m/44'/60'/0'/0/0
@@ -329,24 +338,94 @@ class EqxMultiChainVault {
     final solPub = await ED25519_HD_KEY.getPublicKey(solKey.key, false);
     final solAddr = _base58Encode(Uint8List.fromList(solPub));
 
-    // 3. Equinox (EQX) -> m/44'/9333'/0'/0'
+    // 3. Equinox (EQX) -> m/44'/9333'/0'/0' (network-isolated prefix + Base58Check)
     final eqxKey = await ED25519_HD_KEY.derivePath("m/44'/9333'/0'/0'", seed);
     final eqxPub = await ED25519_HD_KEY.getPublicKey(eqxKey.key, false);
     final eqxHash = sha256.convert(eqxPub).bytes.sublist(0, 20);
-    final eqxAddr = 'E${_base58Encode(Uint8List.fromList(eqxHash))}';
+    final eqxAddr = _encodeNetworkPrefixedAddress(
+      prefix: netConfig.addressPrefix,
+      versionByte: netConfig.addressVersionByte,
+      hash20: eqxHash,
+    );
 
     return MultiChainAddresses(
       evmAddress: evmAddr,
       solanaAddress: solAddr,
       eqxAddress: eqxAddr,
       bitcoinAddress: btcAddr,
+      chainId: netConfig.chainId,
+      addressPrefix: netConfig.addressPrefix,
     );
+  }
+
+  static String _encodeNetworkPrefixedAddress({
+    required String prefix,
+    required int versionByte,
+    required List<int> hash20,
+  }) {
+    final payload = Uint8List.fromList([versionByte, ...hash20]);
+    final first = sha256.convert(payload).bytes;
+    final second = sha256.convert(first).bytes;
+    final full = Uint8List.fromList([...payload, ...second.sublist(0, 4)]);
+    return '$prefix${_base58Encode(full)}';
+  }
+
+  static void validateEquinoxRecipient(
+    String recipientAddress, {
+    EquinoxNetworkConfig? networkConfig,
+  }) {
+    final netConfig = networkConfig ?? NetworkController.instance.config;
+    final error = netConfig.validateRecipientAddressError(recipientAddress);
+    if (error != null) {
+      throw FormatException(error);
+    }
+  }
+
+  static Future<Map<String, dynamic>> prepareSignedEquinoxTransfer({
+    required String toAddress,
+    required int amountAtomic,
+    required int nonce,
+    EquinoxNetworkConfig? networkConfig,
+  }) async {
+    final netConfig = networkConfig ?? NetworkController.instance.config;
+    validateEquinoxRecipient(toAddress, networkConfig: netConfig);
+    if (amountAtomic <= 0) {
+      throw ArgumentError.value(
+        amountAtomic,
+        'amountAtomic',
+        'Transfer amount must be positive.',
+      );
+    }
+    final seed = await requireUnlockedSeed();
+    final addrs = await deriveAddresses(seed, networkConfig: netConfig);
+    final seedBytes = bip39.mnemonicToSeed(normalizeMnemonic(seed));
+    final eqxKey =
+        await ED25519_HD_KEY.derivePath("m/44'/9333'/0'/0'", seedBytes);
+    final keyDigest = sha256.convert(eqxKey.key).bytes;
+    final canonical = utf8.encode(
+      'EQX_TX_V2|chain_id=${netConfig.chainId}|prefix=${netConfig.addressPrefix}|'
+      'from=${addrs.eqxAddress}|to=${toAddress.trim()}|amount=$amountAtomic|nonce=$nonce',
+    );
+    final authDigest = Hmac(sha256, keyDigest).convert(canonical).toString();
+    return <String, dynamic>{
+      'chain_id': netConfig.chainId,
+      'address_prefix': netConfig.addressPrefix,
+      'network': netConfig.network.name,
+      'from': addrs.eqxAddress,
+      'to': toAddress.trim(),
+      'amount_atomic': amountAtomic,
+      'nonce': nonce,
+      'signature_digest': authDigest,
+    };
   }
 
   static Future<List<ChainBalance>> fetchAllBalances(
     MultiChainAddresses addrs, {
-    String eqxRpcUrl = 'http://127.0.0.1:8545',
+    String? eqxRpcUrl,
+    EquinoxNetworkConfig? networkConfig,
   }) async {
+    final netConfig = networkConfig ?? NetworkController.instance.config;
+    final targetEqxRpcUrl = eqxRpcUrl ?? netConfig.rpcUrl;
     final results = await Future.wait<ChainBalance>([
       _fetchEvmBalance('Ethereum', 'ETH', addrs.evmAddress),
       _fetchEvmBalance('BNB Smart Chain', 'BNB', addrs.evmAddress),
@@ -370,7 +449,7 @@ class EqxMultiChainVault {
         6,
       ),
       _fetchSolanaBalance(addrs.solanaAddress),
-      _fetchEqxBalance(addrs.eqxAddress, eqxRpcUrl),
+      _fetchEqxBalance(addrs.eqxAddress, targetEqxRpcUrl, netConfig),
       _fetchBitcoinBalance(addrs.bitcoinAddress),
       Future.value(
         ChainBalance(
@@ -596,7 +675,10 @@ class EqxMultiChainVault {
   }
 
   static Future<ChainBalance> _fetchEqxBalance(
-      String address, String rpcUrl) async {
+    String address,
+    String rpcUrl,
+    EquinoxNetworkConfig netConfig,
+  ) async {
     try {
       final res = await http
           .post(
@@ -626,20 +708,20 @@ class EqxMultiChainVault {
           throw const FormatException('Invalid EQX balance result.');
         }
         return ChainBalance(
-          chainName: 'Equinox L1',
-          symbol: 'EQX',
+          chainName: netConfig.name,
+          symbol: netConfig.symbol,
           address: address,
           balance: bal,
-          status: 'Local Node',
+          status: 'Live RPC (${netConfig.chainId})',
         );
       }
     } catch (_) {}
     return ChainBalance(
-      chainName: 'Equinox L1',
-      symbol: 'EQX',
+      chainName: netConfig.name,
+      symbol: netConfig.symbol,
       address: address,
       balance: '—',
-      status: 'Node Standby',
+      status: 'Node Standby (${netConfig.chainId})',
     );
   }
 

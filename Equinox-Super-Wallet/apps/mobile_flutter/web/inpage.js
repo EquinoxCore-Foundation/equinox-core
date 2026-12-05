@@ -7,6 +7,7 @@
     'eth_requestAccounts',
     'eth_accounts',
     'eth_chainId',
+    'net_version',
     'wallet_switchEthereumChain',
     'personal_sign',
   ]);
@@ -30,7 +31,7 @@
     icon: 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"%3E%3Crect width="64" height="64" rx="18" fill="%23070A10"/%3E%3Ccircle cx="32" cy="32" r="22" fill="%2310B981"/%3E%3Ctext x="32" y="40" text-anchor="middle" font-family="sans-serif" font-size="26" font-weight="700" fill="%23070A10"%3EE%3C/text%3E%3C/svg%3E',
     rdns: 'io.equinox.wallet',
   });
-  let chainId = '0x1';
+  let chainId = '0x4b85'; // Default: Equinox Testnet (19333)
   let selectedAddress = null;
   let connectionAnnounced = false;
 
@@ -85,6 +86,7 @@
     isEquinox: true,
     isMetaMask: false,
     get chainId() { return chainId; },
+    get networkVersion() { return String(parseInt(chainId, 16)); },
     get selectedAddress() { return selectedAddress; },
     isConnected() { return true; },
     request,
@@ -147,6 +149,13 @@
     if (requestInfo.method === 'eth_chainId' &&
         typeof message.result === 'string') {
       chainId = message.result;
+      announceConnected();
+    } else if (requestInfo.method === 'net_version' &&
+        typeof message.result === 'string') {
+      const parsedNetId = Number.parseInt(message.result, 10);
+      if (Number.isFinite(parsedNetId) && parsedNetId > 0) {
+        chainId = `0x${parsedNetId.toString(16)}`;
+      }
       announceConnected();
     } else if ((requestInfo.method === 'eth_requestAccounts' ||
         requestInfo.method === 'eth_accounts') && Array.isArray(message.result)) {

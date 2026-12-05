@@ -1,29 +1,32 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'services/biometric_service.dart';
+import 'services/network_controller.dart';
 import 'package:http/http.dart' as http;
 import 'eqx_multichain_sheet.dart';
+import 'widgets/network_switcher_pill.dart';
 
 class EqxV2RpcClient {
   final String endpointUrl;
+  final EquinoxNetworkConfig? networkConfig;
 
-  const EqxV2RpcClient(this.endpointUrl);
+  const EqxV2RpcClient(this.endpointUrl, {this.networkConfig});
 
-  static String normalizeEndpoint(String raw) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty || trimmed.contains(' ')) {
-      return 'http://127.0.0.1:8545';
-    }
-    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-      return trimmed;
-    }
-    if (trimmed.contains(':')) {
-      return 'http://$trimmed';
-    }
-    return 'http://$trimmed:8545';
+  static String normalizeEndpoint(
+    String raw, {
+    EquinoxNetworkConfig? networkConfig,
+  }) {
+    final cfg = networkConfig ?? NetworkController.instance.config;
+    return EquinoxNetworkConfig.normalizeRpcUrl(
+      raw,
+      fallback: cfg.defaultRpcUrl,
+    );
   }
+
   Future<Map<String, dynamic>> call(String method, List<dynamic> params) async {
-    final uri = Uri.parse(normalizeEndpoint(endpointUrl));
+    final uri = Uri.parse(
+      normalizeEndpoint(endpointUrl, networkConfig: networkConfig),
+    );
     final response = await http
         .post(
           uri,
@@ -58,11 +61,11 @@ class EqxV2RpcClient {
 }
 
 class EqxV2QuickBar extends StatelessWidget {
-  final String activeRpcEndpoint;
+  final String? activeRpcEndpoint;
 
   const EqxV2QuickBar({
     super.key,
-    required this.activeRpcEndpoint,
+    this.activeRpcEndpoint,
   });
 
   void _openSheet(BuildContext context, int initialTab) {
@@ -74,7 +77,7 @@ class EqxV2QuickBar extends StatelessWidget {
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
       builder: (_) => EqxV2UtilitySheet(
-        initialEndpoint: activeRpcEndpoint,
+        initialEndpoint: activeRpcEndpoint ?? NetworkController.instance.rpcUrl,
         initialTab: initialTab,
       ),
     );
@@ -164,12 +167,12 @@ class EqxV2QuickBar extends StatelessWidget {
 }
 
 class EqxV2UtilitySheet extends StatefulWidget {
-  final String initialEndpoint;
+  final String? initialEndpoint;
   final int initialTab;
 
   const EqxV2UtilitySheet({
     super.key,
-    required this.initialEndpoint,
+    this.initialEndpoint,
     this.initialTab = 0,
   });
 
@@ -183,6 +186,7 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
   final TextEditingController _nameCtrl = TextEditingController(text: '@alice_dev.eqx');
   final TextEditingController _proofCtrl = TextEditingController();
   final TextEditingController _rawTxCtrl = TextEditingController();
+  final TextEditingController _faucetAddrCtrl = TextEditingController();
 
   bool _loading = false;
   String? _errorText;
@@ -190,14 +194,20 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
   Map<String, dynamic>? _proofResult;
   Map<String, dynamic>? _metricsResult;
   Map<String, dynamic>? _txResult;
+  Map<String, dynamic>? _faucetResult;
 
   @override
   void initState() {
     super.initState();
     _tabIndex = widget.initialTab;
+    final netConfig = NetworkController.instance.config;
     _rpcCtrl = TextEditingController(
-      text: EqxV2RpcClient.normalizeEndpoint(widget.initialEndpoint),
+      text: EqxV2RpcClient.normalizeEndpoint(
+        widget.initialEndpoint ?? netConfig.rpcUrl,
+        networkConfig: netConfig,
+      ),
     );
+    NetworkController.instance.addListener(_onNetworkChanged);
     if (_tabIndex == 2) {
       _loadMetrics();
     }
@@ -205,14 +215,88 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
 
   @override
   void dispose() {
+    NetworkController.instance.removeListener(_onNetworkChanged);
     _rpcCtrl.dispose();
     _nameCtrl.dispose();
     _proofCtrl.dispose();
     _rawTxCtrl.dispose();
+    _faucetAddrCtrl.dispose();
     super.dispose();
   }
 
-  EqxV2RpcClient get _client => EqxV2RpcClient(_rpcCtrl.text);
+  void _onNetworkChanged() {
+    if (!mounted) return;
+    final netConfig = NetworkController.instance.config;
+    setState(() {
+      _rpcCtrl.text = netConfig.rpcUrl;
+      _errorText = null;
+      _nameResult = null;
+      _proofResult = null;
+      _metricsResult = null;
+      _txResult = null;
+      _faucetResult = null;
+    });
+    if (_tabIndex == 2) {
+      _loadMetrics();
+    }
+  }
+
+  EqxV2RpcClient get _client => EqxV2RpcClient(
+        _rpcCtrl.text,
+        networkConfig: NetworkController.instance.config,
+      );
+
+  Future<void> _saveCustomRpc() async {
+    final controller = NetworkController.instance;
+    await controller.setCustomRpcUrl(controller.activeNetwork, _rpcCtrl.text);
+    if (!mounted) return;
+    setState(() {
+      _rpcCtrl.text = controller.rpcUrl;
+      _errorText = null;
+    });
+  }
+
+  Future<void> _resetCustomRpc() async {
+    final controller = NetworkController.instance;
+    await controller.setCustomRpcUrl(controller.activeNetwork, null);
+    if (!mounted) return;
+    setState(() {
+      _rpcCtrl.text = controller.rpcUrl;
+      _errorText = null;
+    });
+  }
+
+  Future<void> _requestTestnetFaucet() async {
+    final netConfig = NetworkController.instance.config;
+    if (!netConfig.faucetEnabled) {
+      setState(() {
+        _errorText =
+            'Faucet is strictly disabled on ${netConfig.name} (faucetEnabled == false).';
+      });
+      return;
+    }
+    final recipient = _faucetAddrCtrl.text.trim();
+    final addrError = netConfig.validateRecipientAddressError(recipient);
+    if (addrError != null) {
+      setState(() => _errorText = addrError);
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _errorText = null;
+      _faucetResult = null;
+    });
+    try {
+      final res = await _client.call('eqx_faucet', [recipient]);
+      if (!mounted) return;
+      setState(() => _faucetResult = res);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _errorText = e.toString().replaceFirst('Exception: ', ''));
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
 
   Future<void> _lookupNameOrAddress() async {
     final query = _nameCtrl.text.trim();
@@ -227,10 +311,15 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
       if (query.startsWith('@') || query.endsWith('.eqx')) {
         res = await _client.call('eqx_resolveName', [query]);
       } else {
+        final netConfig = NetworkController.instance.config;
+        final addrErr = netConfig.validateRecipientAddressError(query);
+        if (addrErr != null) {
+          throw FormatException(addrErr);
+        }
         final bal = await _client.call('eqx_getBalance', [query]);
         res = {
           'found': true,
-          'handle': 'Direct EQX Address',
+          'handle': 'Direct ${netConfig.symbol} Address',
           'owner_address': bal['address'],
           'balance_eqx': bal['balance_eqx'],
           'balance_atomic': bal['balance_atomic'],
@@ -311,6 +400,8 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
   @override
   Widget build(BuildContext context) {
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final netConfig = NetworkController.instance.config;
+    final port = netConfig.defaultPort;
     return Padding(
       padding: EdgeInsets.fromLTRB(16, 12, 16, 16 + bottomInset),
       child: SingleChildScrollView(
@@ -332,14 +423,19 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const Text(
-                  'Equinox v2 Live RPC Console',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
+                const Expanded(
+                  child: Text(
+                    'Equinox v2 Live RPC Console',
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
                 ),
+                const SizedBox(width: 8),
+                const NetworkSwitcherPill(compact: true),
                 IconButton(
                   onPressed: () => Navigator.of(context).pop(),
                   icon: const Icon(Icons.close, color: Colors.white54, size: 20),
@@ -347,17 +443,49 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
               ],
             ),
             const SizedBox(height: 6),
+            const TestnetModeBanner(),
+            if (netConfig.isTestnet) const SizedBox(height: 8),
+            Text(
+              '${netConfig.name} • Chain ID ${netConfig.chainId} (${netConfig.chainIdHex}) • Prefix "${netConfig.addressPrefix}"',
+              style: TextStyle(
+                color: NetworkColors.forNetwork(netConfig.network),
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 8),
             TextField(
               controller: _rpcCtrl,
               style: const TextStyle(color: Colors.white, fontSize: 12),
-              decoration: _inputDecoration('Node JSON-RPC Endpoint (http://IP:8545)'),
+              decoration: _inputDecoration(
+                'Node JSON-RPC Endpoint (${netConfig.defaultRpcUrl})',
+              ),
             ),
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
+              runSpacing: 6,
               children: [
-                _presetBtn('Localhost', 'http://127.0.0.1:8545'),
-                _presetBtn('Android Emulator', 'http://10.0.2.2:8545'),
+                _presetBtn('Localhost (:$port)', 'http://127.0.0.1:$port'),
+                _presetBtn('Android Emulator', 'http://10.0.2.2:$port'),
+                ActionChip(
+                  label: const Text(
+                    'Save RPC',
+                    style: TextStyle(color: Color(0xFF00E5A0), fontSize: 11),
+                  ),
+                  backgroundColor: const Color(0xFF161B22),
+                  side: const BorderSide(color: Color(0xFF00E5A0)),
+                  onPressed: _saveCustomRpc,
+                ),
+                ActionChip(
+                  label: const Text(
+                    'Reset',
+                    style: TextStyle(color: Colors.white60, fontSize: 11),
+                  ),
+                  backgroundColor: const Color(0xFF161B22),
+                  side: const BorderSide(color: Color(0xFF30363D)),
+                  onPressed: _resetCustomRpc,
+                ),
               ],
             ),
             const SizedBox(height: 12),
@@ -520,6 +648,7 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
   }
 
   Widget _buildMetricsTab() {
+    final netConfig = NetworkController.instance.config;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -543,6 +672,34 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
             'Anchored Proofs': '${_metricsResult!['anchored_proofs'] ?? 0}',
             'UTXO Count': '${_metricsResult!['utxo_count']}',
           }),
+        ],
+        if (netConfig.faucetEnabled) ...[
+          const SizedBox(height: 14),
+          TextField(
+            controller: _faucetAddrCtrl,
+            style: const TextStyle(color: Colors.white, fontSize: 12),
+            decoration: _inputDecoration(
+              'Testnet Faucet Recipient (${netConfig.addressPrefix}...)',
+            ),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            key: const ValueKey('rpc-testnet-faucet-btn'),
+            onPressed: _loading ? null : _requestTestnetFaucet,
+            icon: const Icon(Icons.water_drop_outlined, size: 16),
+            label: const Text('Claim Testnet tEQX Faucet'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: NetworkColors.testnetCyberCyan,
+              side: const BorderSide(color: NetworkColors.testnetCyberCyan),
+            ),
+          ),
+          if (_faucetResult != null) ...[
+            const SizedBox(height: 10),
+            _infoCard({
+              'Faucet Status': '${_faucetResult!['status'] ?? 'ok'}',
+              'TXID': '${_faucetResult!['txid'] ?? ''}',
+            }),
+          ],
         ],
         const SizedBox(height: 14),
         TextField(

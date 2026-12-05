@@ -48,7 +48,8 @@ var EQX_DECENTRALIZED_GATEWAY = {
 
     try {
       // Query local Equinox Core L1 or Multi-Chain RPC for absolute finality proof
-      var rpcRes = await fetch("http://127.0.0.1:18545", {
+      var eqxRpcUrl = (window.EQX_NETWORK && window.EQX_NETWORK.rpcUrl) || "http://127.0.0.1:19333";
+      var rpcRes = await fetch(eqxRpcUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

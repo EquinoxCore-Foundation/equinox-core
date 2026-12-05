@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'services/swap_aggregator_service.dart';
+import 'services/network_controller.dart';
 import 'eqx_multichain_vault.dart';
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -41,9 +42,21 @@ class PosTransactionRecord {
 /// In-memory transaction history for POS payments.
 class PosTransactionHistory {
   static final List<PosTransactionRecord> _history = [];
+  static bool _registered = false;
+
+  static void _ensureRegistered() {
+    if (_registered) return;
+    _registered = true;
+    NetworkController.instance.registerCacheClearHook(clear);
+  }
 
   static void addTransaction(PosTransactionRecord tx) {
+    _ensureRegistered();
     _history.insert(0, tx);
+  }
+
+  static void clear() {
+    _history.clear();
   }
 
   static List<PosTransactionRecord> get transactions =>

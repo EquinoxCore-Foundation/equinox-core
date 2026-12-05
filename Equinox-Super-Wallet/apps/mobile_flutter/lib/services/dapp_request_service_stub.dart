@@ -26,4 +26,8 @@ class DappRequestService {
   }) async {
     throw UnsupportedError('dApp request responses are only available on web.');
   }
+
+  static Future<String?> loadActiveChain() async => null;
+
+  static Future<void> syncActiveChain(String chainIdHex) async {}
 }

@@ -442,13 +442,20 @@
   <!-- CLEAN MARKET TAPE -->
   <div class="live-ticker-tape">
     <div class="ticker-items">
-      <span>&#x1F7E2; <b>EQUINOX MAINNET:</b> <span id="apiFeedState" style="color:var(--gold)">1:1 Depository Gateway Online &#x2713;</span></span>
+      <span><span id="topNetDot" style="color:#00e5ff;">&#x25CF;</span> <b id="topNetLabel">EQUINOX TESTNET:</b> <span id="apiFeedState" style="color:var(--gold)">1:1 Depository Gateway Online &#x2713;</span></span>
+      <span id="topTestnetBadge" style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(0,229,255,0.14);border:1px solid rgba(0,229,255,0.45);color:#00e5ff;font-size:10px;font-weight:800;">TESTNET MODE — No Real Value</span>
       <span><b>EQX/USDT:</b> <span id="tkEqx" class="t-up">$2.4500 (+8.42%)</span></span>
       <span><b>BTC/USDT:</b> <span id="tkBtc" class="t-up">$86,120.00</span></span>
       <span><b>ETH/USDT:</b> <span id="tkEth" class="t-up">$3,140.50</span></span>
       <span><b>BNB/USDT:</b> <span id="tkBnb" class="t-up">$645.20</span></span>
     </div>
-    <div>Chain ID: 9333</div>
+    <div style="display:flex;align-items:center;gap:8px;">
+      <select id="desktopNetworkSelect" onchange="switchDesktopEquinoxNetwork(this.value)" style="background:#0c1322;color:#fff;border:1px solid var(--border-gold);border-radius:14px;padding:3px 9px;font-size:11px;font-weight:700;cursor:pointer;">
+        <option value="mainnet">&#x1F7E1; Mainnet (9333)</option>
+        <option value="testnet">&#x1F535; Testnet (19333)</option>
+      </select>
+      <div id="topChainIdLabel">Chain ID: 19333</div>
+    </div>
   </div>
 
   <div id="toastBox" class="toast-bar"></div>
@@ -752,7 +759,7 @@
       <div class="module-header">
         <div>
           <div class="module-title" id="activeModTitle">Overview</div>
-          <div class="module-subtitle">Equinox Mainnet (Chain ID: 9333) &bull; Self-Custody &amp; Multi-Chain Trading</div>
+          <div class="module-subtitle" id="activeModSubtitle">Equinox Testnet (Chain ID: 19333) &bull; Self-Custody &amp; Multi-Chain Trading</div>
         </div>
         <div style="display:flex; gap:10px;">
           <button class="q-btn" onclick="openMod('04', document.getElementById('side-04'))">Spot Trading</button>
@@ -789,7 +796,7 @@
             <div class="sub-val" id="ovInrSub">&#x2248; &#x20B9;22,28,23,250.00 INR</div>
           </div>
           <div class="card">
-            <div class="card-title"><span id="wTitleNetwork">NETWORK STATUS</span><span>CHAIN 9333</span></div>
+            <div class="card-title"><span id="wTitleNetwork">NETWORK STATUS</span><span id="ovChainBadge">CHAIN 19333</span></div>
             <div class="kv-row"><span>Block Height</span><span id="ovHeight">#495</span></div>
             <div class="kv-row"><span>Reserve Solvency</span><span style="color:var(--success)">1:1 Verified</span></div>
             <div class="kv-row"><span>Gateway Status</span><span style="color:var(--gold)">Online</span></div>
@@ -1018,7 +1025,7 @@
           <div class="kv-row"><span>BNB Smart Chain Live RPC</span><span style="color:var(--success)">https://bsc-dataseed.binance.org</span></div>
           <div class="kv-row"><span>Ethereum Mainnet Live RPC</span><span style="color:var(--success)">https://eth.llamarpc.com</span></div>
           <div class="kv-row"><span>Bitcoin Mainnet Live API</span><span style="color:var(--success)">https://mempool.space/api/tx</span></div>
-          <div class="kv-row"><span>Equinox Mainnet RPC</span><span style="color:var(--success)">http://127.0.0.1:18545</span></div>
+          <div class="kv-row"><span>Equinox Node RPC</span><span id="reservesEqxRpc" style="color:var(--success)">http://127.0.0.1:19333</span></div>
         </div>
       </div>
 
@@ -1049,7 +1056,7 @@
             </div>
           </div>
           <div class="card">
-            <div class="card-title"><span>P2P NETWORK</span><span>PORT 9333</span></div>
+            <div class="card-title"><span>P2P NETWORK</span><span id="p2pPortBadge">PORT 19332</span></div>
             <div class="kv-row"><span>Status</span><span>Active (AutoNAT + PEX)</span></div>
           </div>
         </div>
@@ -1058,13 +1065,13 @@
       <!-- MODULE 12: EXPLORER -->
       <div id="page-12" class="mod-page">
         <div class="card">
-          <div class="card-title"><span>BLOCKCHAIN EXPLORER</span><span>CHAIN 9333</span></div>
+          <div class="card-title"><span>BLOCKCHAIN EXPLORER</span><span id="expChainBadge">CHAIN 19333</span></div>
           <div style="display:flex; gap:8px;">
             <input class="input-box" id="expQuery" placeholder="Search Block Height, TxHash, or Address..." style="margin-bottom:0;" />
             <button class="q-btn primary" onclick="searchExplorer()">Search</button>
           </div>
           <div id="expResultBox" style="margin-top:12px; font-family:Consolas, monospace; font-size:12px; color:var(--accent-teal); background:#060a12; padding:12px; border-radius:8px;">
-            Block #495 | Chain ID: 9333 | Max Supply: 21,000,000 EQX
+            Block #495 | Chain ID: 19333 | Max Supply: 21,000,000 EQX
           </div>
         </div>
       </div>
@@ -1072,7 +1079,7 @@
       <!-- MODULE 13: API & RPC -->
       <div id="page-13" class="mod-page">
         <div class="card">
-          <div class="card-title"><span>JSON-RPC CONSOLE</span><span>PORT 8545</span></div>
+          <div class="card-title"><span>JSON-RPC CONSOLE</span><span id="rpcPortBadge">PORT 19333</span></div>
           <div style="display:flex; gap:8px; margin-bottom:10px;">
             <select id="devRpcMethod" style="margin-bottom:0;">
               <option value="eqx_getChainInfo">eqx_getChainInfo</option>
@@ -1188,7 +1195,7 @@ var CHAIN_MATRIX = {
     { id: "ARBITRUM", name: "Arbitrum One", rpc: "https://arb1.arbitrum.io/rpc", chainHex: "0xa4b1", depAddr: "0x33109822D44fE1123908A776671C7656EC7ab88b", wdrAddr: "0x88D1e22F33A44b55C66d77E88f99001171C7656E", fee: 0.0001, prefix: "0x" }
   ],
   EQX: [
-    { id: "EQX_9333", name: "Equinox Mainnet (Chain 9333)", rpc: "http://127.0.0.1:18545", chainHex: "0x2475", depAddr: "Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx", wdrAddr: "EHBT5KA6437jqZhNR3GwpB8tQpBcwoonjq", fee: 0.01, prefix: "E" }
+    { id: "EQX_19333", name: "Equinox Testnet (Chain 19333)", rpc: "http://127.0.0.1:19333", chainHex: "0x4b85", depAddr: "teqx1testnetDepositPlaceholder", wdrAddr: "teqx1testnetRecipientPlaceholder", fee: 0.01, prefix: "teqx" }
   ]
 };
 
@@ -1902,11 +1909,13 @@ function toggleBgMiner() {
 }
 function searchExplorer() {
   var q = document.getElementById("expQuery").value.trim() || S.height;
-  document.getElementById("expResultBox").innerText = "Result for '" + q + "' | Chain ID: 9333 | Height: #" + S.height + " | Address: " + S.addr;
+  var cid = (window.EQX_NETWORK && window.EQX_NETWORK.chainId) || 19333;
+  document.getElementById("expResultBox").innerText = "Result for '" + q + "' | Chain ID: " + cid + " | Height: #" + S.height + " | Address: " + S.addr;
 }
 function runDevRpcCommand() {
   var m = document.getElementById("devRpcMethod").value;
-  document.getElementById("devRpcOutput").innerText = m === "eqx_sendRawTransaction" ? "Blocked on Read-Only channel." : JSON.stringify({ jsonrpc: "2.0", result: { chain_id: 9333, height: S.height } }, null, 2);
+  var cid = (window.EQX_NETWORK && window.EQX_NETWORK.chainId) || 19333;
+  document.getElementById("devRpcOutput").innerText = m === "eqx_sendRawTransaction" ? "Blocked on Read-Only channel." : JSON.stringify({ jsonrpc: "2.0", result: { chain_id: cid, height: S.height } }, null, 2);
 }
 
 onDepositAssetChange();
@@ -1946,7 +1955,7 @@ setInterval(syncSilentMarketOracle, 6000);
 
           <button class="q-btn" style="width:100%; display:flex; justify-content:space-between; align-items:center; padding:11px 14px;" onclick="EQX_WEB3_BRIDGE.addEquinoxNetworkToMetaMask()">
             <span style="font-size:12.5px; font-weight:900;">+ Add Equinox Network</span>
-            <span style="font-size:10px; color:var(--accent-teal); background:rgba(0,0,0,0.38); padding:3px 8px; border-radius:6px; white-space:nowrap;">CHAIN 9333</span>
+            <span id="web3ChainBadge" style="font-size:10px; color:var(--accent-teal); background:rgba(0,0,0,0.38); padding:3px 8px; border-radius:6px; white-space:nowrap;">CHAIN 19333</span>
           </button>
         </div>
 
@@ -1961,6 +1970,7 @@ setInterval(syncSilentMarketOracle, 6000);
     </div>
   </div>
 
+<script src="js/eqx-network-config.js"></script>
 <script src="js/qr.js"></script>
 <script src="js/wallet-crypto.bundle.js"></script>
 <script src="js/auth.js"></script>
@@ -1990,9 +2000,67 @@ CHAIN_MATRIX = {
     { id: "SOL_MAINNET", name: "Solana Mainnet", rpc: "https://api.mainnet-beta.solana.com", chainHex: "solana", usdtContract: null, decimals: 9, reqConf: 32, minDep: "0.05 SOL", fee: 0.0005, prefix: "", verifiedRecipient: "7EqxCustomerSolanaVault8823456789ABCDEFGHJKL" }
   ],
   EQX: [
-    { id: "EQX_9333", name: "Equinox Mainnet (Chain 9333)", rpc: "http://127.0.0.1:18545", chainHex: "0x2475", usdtContract: null, decimals: 8, reqConf: 10, minDep: "1.00 EQX", fee: 0.01, prefix: "E", verifiedRecipient: "EHBT5KA6437jqZhNR3GwpB8tQpBcwoonjq" }
+    { id: "EQX_ACTIVE", name: "Equinox Testnet (Chain 19333)", rpc: "http://127.0.0.1:19333", chainHex: "0x4b85", usdtContract: null, decimals: 8, reqConf: 10, minDep: "1.00 tEQX", fee: 0.01, prefix: "teqx", verifiedRecipient: "teqx1testnetRecipientPlaceholder" }
   ]
 };
+
+function applyDesktopEquinoxNetwork(cfg) {
+  if (!cfg) return;
+  var isMainnet = cfg.id === "mainnet";
+  var dot = document.getElementById("topNetDot");
+  if (dot) dot.style.color = isMainnet ? "#f5b731" : "#00e5ff";
+  var lbl = document.getElementById("topNetLabel");
+  if (lbl) lbl.textContent = cfg.name.toUpperCase() + ":";
+  var tBadge = document.getElementById("topTestnetBadge");
+  if (tBadge) tBadge.style.display = isMainnet ? "none" : "inline-block";
+  var sel = document.getElementById("desktopNetworkSelect");
+  if (sel) sel.value = cfg.id;
+  var cidEl = document.getElementById("topChainIdLabel");
+  if (cidEl) cidEl.textContent = "Chain ID: " + cfg.chainId;
+  var subEl = document.getElementById("activeModSubtitle");
+  if (subEl) subEl.innerHTML = cfg.name + " (Chain ID: " + cfg.chainId + ") &bull; Self-Custody &amp; Multi-Chain Trading";
+  var ovBadge = document.getElementById("ovChainBadge");
+  if (ovBadge) ovBadge.textContent = "CHAIN " + cfg.chainId;
+  var resRpc = document.getElementById("reservesEqxRpc");
+  if (resRpc) resRpc.textContent = cfg.rpcUrl;
+  var p2pBadge = document.getElementById("p2pPortBadge");
+  if (p2pBadge) p2pBadge.textContent = "PORT " + cfg.p2pPort;
+  var expBadge = document.getElementById("expChainBadge");
+  if (expBadge) expBadge.textContent = "CHAIN " + cfg.chainId;
+  var expRes = document.getElementById("expResultBox");
+  if (expRes) expRes.textContent = "Block #" + S.height + " | Chain ID: " + cfg.chainId + " | Max Supply: 21,000,000 EQX";
+  var rpcBadge = document.getElementById("rpcPortBadge");
+  if (rpcBadge) rpcBadge.textContent = "PORT " + cfg.chainId;
+  var web3Badge = document.getElementById("web3ChainBadge");
+  if (web3Badge) web3Badge.textContent = "CHAIN " + cfg.chainId;
+
+  if (CHAIN_MATRIX && CHAIN_MATRIX.EQX && CHAIN_MATRIX.EQX[0]) {
+    CHAIN_MATRIX.EQX[0].id = "EQX_" + cfg.chainId;
+    CHAIN_MATRIX.EQX[0].name = cfg.name + " (Chain " + cfg.chainId + ")";
+    CHAIN_MATRIX.EQX[0].rpc = cfg.rpcUrl;
+    CHAIN_MATRIX.EQX[0].chainHex = cfg.chainHex;
+    CHAIN_MATRIX.EQX[0].minDep = "1.00 " + cfg.symbol;
+    CHAIN_MATRIX.EQX[0].prefix = cfg.addressPrefix;
+  }
+}
+
+function switchDesktopEquinoxNetwork(netId) {
+  if (!window.EQX_NETWORK) return;
+  if (typeof EQX_WALLET_ENGINE !== "undefined" && typeof EQX_WALLET_ENGINE.clearNetworkCaches === "function") {
+    EQX_WALLET_ENGINE.clearNetworkCaches();
+  }
+  var cfg = window.EQX_NETWORK.switchNetwork(netId);
+  applyDesktopEquinoxNetwork(cfg);
+  if (typeof EQX_WALLET_ENGINE !== "undefined" && typeof EQX_WALLET_ENGINE.syncEquinoxNode === "function") {
+    EQX_WALLET_ENGINE.syncEquinoxNode();
+  }
+  showToast("Switched to " + cfg.name + " (Chain " + cfg.chainId + ")");
+}
+
+if (window.EQX_NETWORK) {
+  window.EQX_NETWORK.onChange(applyDesktopEquinoxNetwork);
+  applyDesktopEquinoxNetwork(window.EQX_NETWORK.getConfig());
+}
 
 getAssetUsdPrice = function(sym) {
   if (sym === "USDT") return 1.0;
@@ -2103,6 +2171,18 @@ validateWithdrawAddressLive = function() {
   var cfg = (CHAIN_MATRIX[asset] || CHAIN_MATRIX.USDT)[chainIdx] || CHAIN_MATRIX[asset][0];
   var addr = document.getElementById("wdrDestAddr").value.trim();
   var msgEl = document.getElementById("wdrAddrValidationMsg");
+
+  if (asset === "EQX" && window.EQX_NETWORK) {
+    var eqxCheck = window.EQX_NETWORK.validateRecipientAddress(addr);
+    if (!eqxCheck.valid) {
+      msgEl.style.color = "var(--error)";
+      msgEl.textContent = eqxCheck.reason;
+      return false;
+    }
+    msgEl.style.color = "var(--success)";
+    msgEl.textContent = eqxCheck.reason;
+    return true;
+  }
 
   if (!addr || addr.length < 24 || (cfg.prefix && addr.indexOf(cfg.prefix) !== 0)) {
     msgEl.style.color = "var(--error)";

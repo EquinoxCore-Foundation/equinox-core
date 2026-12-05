@@ -5,12 +5,16 @@ import 'eqx_easy_pay_sheet.dart';
 import 'eqx_gasless_usdc_sheet.dart';
 import 'eqx_multichain_vault.dart';
 import 'eqx_pos_pay_any_coin.dart';
+import 'eqx_v2_rpc_sheet.dart';
 import 'screens/auto_earn_screen.dart';
 import 'screens/crypto_sip_screen.dart';
 import 'screens/rewards_screen.dart';
 import 'screens/scam_shield_screen.dart';
+import 'services/equinox_rpc_service.dart';
+import 'services/network_controller.dart';
 import 'services/theme_controller.dart';
 import 'widgets/buy_crypto_sheet.dart';
+import 'widgets/network_switcher_pill.dart';
 import 'widgets/spend_gift_cards_sheet.dart';
 
 class EqxCleanWalletTab extends StatefulWidget {
@@ -23,6 +27,7 @@ class EqxCleanWalletTab extends StatefulWidget {
 class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   bool _loading = true;
   bool _hideBalance = false;
+  bool _claimingFaucet = false;
   MultiChainAddresses? _addrs;
   List<ChainBalance> _balances = [];
   Set<String> _visibleAssetIds = {};
@@ -30,27 +35,93 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   @override
   void initState() {
     super.initState();
+    NetworkController.instance.addListener(_onNetworkChanged);
+    _loadRealVault();
+  }
+
+  @override
+  void dispose() {
+    NetworkController.instance.removeListener(_onNetworkChanged);
+    super.dispose();
+  }
+
+  void _onNetworkChanged() {
+    if (!mounted) return;
+    // Immediately clear cached balances, UTXOs, and tx history on switch.
+    setState(() {
+      _addrs = null;
+      _balances = [];
+      _loading = true;
+    });
+    NetworkController.instance.clearSessionCaches();
+    PosTransactionHistory.clear();
     _loadRealVault();
   }
 
   Future<void> _loadRealVault() async {
+    final config = NetworkController.instance.config;
+    final requestEpoch = NetworkController.instance.cacheEpoch;
     setState(() => _loading = true);
     try {
       final seed = await EqxMultiChainVault.requireUnlockedSeed();
-      final addrs = await EqxMultiChainVault.deriveAddresses(seed);
-      final list = await EqxMultiChainVault.fetchAllBalances(addrs);
+      final addrs =
+          await EqxMultiChainVault.deriveAddresses(seed, networkConfig: config);
+      final list = await EqxMultiChainVault.fetchAllBalances(
+        addrs,
+        networkConfig: config,
+      );
       final savedVisibleAssetIds =
           await EqxMultiChainVault.loadVisibleAssetIds();
-      if (!mounted) return;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       setState(() {
         _addrs = addrs;
         _balances = list;
-        _visibleAssetIds = savedVisibleAssetIds ??
-            list.map((balance) => balance.assetId).toSet();
+        _visibleAssetIds = {
+          ...(savedVisibleAssetIds ??
+              list.map((balance) => balance.assetId).toSet()),
+          ...list
+              .where((balance) => balance.symbol == config.symbol)
+              .map((balance) => balance.assetId),
+        };
         _loading = false;
       });
     } catch (_) {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
+        setState(() => _loading = false);
+      }
+    }
+  }
+
+  Future<void> _claimTestnetFaucet() async {
+    final config = NetworkController.instance.config;
+    if (!config.faucetEnabled) return;
+    final address = _addrs?.eqxAddress ?? '';
+    if (address.isEmpty) return;
+
+    setState(() => _claimingFaucet = true);
+    try {
+      await EquinoxRpcService(networkConfig: config)
+          .requestTestnetFaucet(recipientAddress: address);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Testnet ${config.symbol} faucet request submitted!'),
+          backgroundColor: const Color(0xFF059669),
+        ),
+      );
+      await _loadRealVault();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Faucet request failed: $e'),
+          backgroundColor: const Color(0xFFEF4444),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _claimingFaucet = false);
     }
   }
 
@@ -116,11 +187,16 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final palette = ThemeController.paletteFor(ThemeController.currentSkin);
+    final netConfig = NetworkController.instance.config;
+    final netColor = NetworkColors.forNetwork(netConfig.network);
     final visibleBalances = _balances
         .where((balance) => _visibleAssetIds.contains(balance.assetId))
         .toList();
-    final eqxBal =
-        _balances.where((b) => b.symbol == 'EQX').firstOrNull?.balance ?? '—';
+    final eqxBal = _balances
+            .where((b) => b.symbol == netConfig.symbol || b.symbol == 'EQX')
+            .firstOrNull
+            ?.balance ??
+        '—';
     final eqxAddr = _addrs?.eqxAddress ?? '';
     final shortAddr = eqxAddr.length > 14
         ? '${eqxAddr.substring(0, 6)}...${eqxAddr.substring(eqxAddr.length - 4)}'
@@ -136,6 +212,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
           child: ListView(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
             children: [
+              const TestnetModeBanner(),
+              if (netConfig.isTestnet) const SizedBox(height: 10),
               ClipRRect(
                 borderRadius: BorderRadius.circular(16),
                 child: Container(
@@ -194,12 +272,12 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                                 Expanded(
                                   child: Row(
                                     children: [
-                                      const Flexible(
+                                      Flexible(
                                         child: Text(
-                                          'EQX Balance',
+                                          '${netConfig.symbol} Balance',
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
+                                          style: const TextStyle(
                                             color: Color(0xFFA8B2C2),
                                             fontSize: 13,
                                             fontWeight: FontWeight.w600,
@@ -223,6 +301,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                                     ],
                                   ),
                                 ),
+                                const NetworkSwitcherPill(compact: true),
+                                const SizedBox(width: 6),
                                 _ShieldSafePill(
                                   onTap: () => Navigator.of(context).push(
                                     MaterialPageRoute<void>(
@@ -232,47 +312,92 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                                 ),
                               ],
                             ),
-                            if (eqxAddr.isNotEmpty) ...[
-                              const SizedBox(height: 8),
-                              Align(
-                                alignment: Alignment.centerRight,
-                                child: InkWell(
-                                  onTap: () => _copy('EQX Address', eqxAddr),
-                                  borderRadius: BorderRadius.circular(20),
+                            const SizedBox(height: 8),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                InkWell(
+                                  onTap: () {
+                                    showModalBottomSheet<void>(
+                                      context: context,
+                                      isScrollControlled: true,
+                                      backgroundColor: const Color(0xFF0D1117),
+                                      shape: const RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.vertical(
+                                          top: Radius.circular(20),
+                                        ),
+                                      ),
+                                      builder: (_) => EqxV2UtilitySheet(
+                                        initialEndpoint: netConfig.rpcUrl,
+                                        initialTab: 2,
+                                      ),
+                                    );
+                                  },
+                                  borderRadius: BorderRadius.circular(14),
                                   child: Container(
                                     padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 5,
+                                      horizontal: 8,
+                                      vertical: 4,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: palette.background
-                                          .withValues(alpha: 0.6),
-                                      borderRadius: BorderRadius.circular(20),
-                                      border: Border.all(color: Colors.white10),
+                                      color: netColor.withValues(alpha: 0.1),
+                                      borderRadius: BorderRadius.circular(14),
+                                      border: Border.all(
+                                        color: netColor.withValues(alpha: 0.35),
+                                      ),
                                     ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(
-                                          shortAddr,
-                                          style: const TextStyle(
-                                            color: Color(0xFFC1CAD6),
-                                            fontSize: 11,
-                                            fontFamily: 'monospace',
-                                          ),
-                                        ),
-                                        const SizedBox(width: 5),
-                                        const Icon(
-                                          Icons.copy_rounded,
-                                          size: 12,
-                                          color: Color(0xFFC1CAD6),
-                                        ),
-                                      ],
+                                    child: Text(
+                                      'Chain ${netConfig.chainId} • RPC :${netConfig.rpcPort}',
+                                      style: TextStyle(
+                                        color: netColor,
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
-                            ],
+                                if (eqxAddr.isNotEmpty)
+                                  InkWell(
+                                    onTap: () => _copy(
+                                      '${netConfig.symbol} Address',
+                                      eqxAddr,
+                                    ),
+                                    borderRadius: BorderRadius.circular(20),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 5,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: palette.background
+                                            .withValues(alpha: 0.6),
+                                        borderRadius: BorderRadius.circular(20),
+                                        border:
+                                            Border.all(color: Colors.white10),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            shortAddr,
+                                            style: const TextStyle(
+                                              color: Color(0xFFC1CAD6),
+                                              fontSize: 11,
+                                              fontFamily: 'monospace',
+                                            ),
+                                          ),
+                                          const SizedBox(width: 5),
+                                          const Icon(
+                                            Icons.copy_rounded,
+                                            size: 12,
+                                            color: Color(0xFFC1CAD6),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
                             const SizedBox(height: 10),
                             SizedBox(
                               width: double.infinity,
@@ -283,8 +408,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                                   _loading
                                       ? '••••••'
                                       : _hideBalance
-                                          ? '•••••• EQX'
-                                          : '$eqxBal EQX',
+                                          ? '•••••• ${netConfig.symbol}'
+                                          : '$eqxBal ${netConfig.symbol}',
                                   style: TextStyle(
                                     color: palette.primary,
                                     fontSize: 36,
@@ -297,6 +422,45 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                                 ),
                               ),
                             ),
+                            if (netConfig.faucetEnabled) ...[
+                              const SizedBox(height: 10),
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: OutlinedButton.icon(
+                                  key: const ValueKey('wallet-testnet-faucet-btn'),
+                                  onPressed: _claimingFaucet
+                                      ? null
+                                      : _claimTestnetFaucet,
+                                  icon: const Icon(
+                                    Icons.water_drop_outlined,
+                                    size: 14,
+                                  ),
+                                  label: Text(
+                                    _claimingFaucet
+                                        ? 'Requesting tEQX...'
+                                        : 'Testnet Faucet (Claim tEQX)',
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor:
+                                        NetworkColors.testnetCyberCyan,
+                                    side: const BorderSide(
+                                      color: NetworkColors.testnetCyberCyan,
+                                    ),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 6,
+                                    ),
+                                    minimumSize: Size.zero,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ],
                         ),
                       ),

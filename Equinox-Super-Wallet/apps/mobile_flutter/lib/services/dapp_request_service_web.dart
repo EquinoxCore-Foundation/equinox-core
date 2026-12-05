@@ -33,6 +33,7 @@ class DappWalletRequest {
 
 class DappRequestService {
   static const _pendingKey = 'equinoxPendingDappRequests';
+  static const _activeChainKey = 'equinoxActiveEvmChainId';
 
   static Future<DappWalletRequest?> loadPendingRequest(
     String requestId,
@@ -108,6 +109,57 @@ class DappRequestService {
           ? responseError['message']
           : 'Unknown extension error.';
       throw StateError('Could not return dApp approval: $description');
+    }
+  }
+
+  static Future<String?> loadActiveChain() async {
+    final chrome = globalContext['chrome'];
+    if (chrome == null) return null;
+    final storage = (chrome as JSObject)['storage'];
+    if (storage == null) return null;
+    final local = (storage as JSObject)['local'];
+    if (local == null) return null;
+    final result = await _callPromise(
+      local as JSObject,
+      'get',
+      [_activeChainKey.toJS],
+    );
+    final data = jsonDecode(_stringifyJson(result).toDart);
+    if (data is Map && data[_activeChainKey] is String) {
+      return (data[_activeChainKey] as String).toLowerCase();
+    }
+    return null;
+  }
+
+  static Future<void> syncActiveChain(String chainIdHex) async {
+    final normalized = chainIdHex.trim().toLowerCase();
+    final chrome = globalContext['chrome'];
+    if (chrome == null) return;
+    final storage = (chrome as JSObject)['storage'];
+    if (storage != null) {
+      final local = (storage as JSObject)['local'];
+      if (local != null) {
+        await _callPromise(
+          local as JSObject,
+          'set',
+          [_parseJson(jsonEncode({_activeChainKey: normalized}).toJS)],
+        );
+      }
+    }
+    final runtime = _chromeRuntime;
+    if (runtime != null) {
+      await _callPromise(
+        runtime,
+        'sendMessage',
+        [
+          _parseJson(
+            jsonEncode({
+              'type': 'equinox:network-switched',
+              'chainId': normalized,
+            }).toJS,
+          ),
+        ],
+      );
     }
   }
 

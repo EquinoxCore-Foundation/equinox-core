@@ -5,6 +5,7 @@
     'eth_requestAccounts',
     'eth_accounts',
     'eth_chainId',
+    'net_version',
     'wallet_switchEthereumChain',
     'personal_sign',
   ]);

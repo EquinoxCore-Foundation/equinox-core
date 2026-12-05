@@ -2,12 +2,14 @@
 window.EquinoxMerchantPOS = {
     generateInvoiceURI: function(address, amountEQX, memo) {
         const cleanMemo = encodeURIComponent(memo || "Equinox_POS");
-        return `equinox:${address}?amount=${amountEQX}&memo=${cleanMemo}&chain=9333`;
+        const chainId = (window.EQX_NETWORK && window.EQX_NETWORK.chainId) || 19333;
+        return `equinox:${address}?amount=${amountEQX}&memo=${cleanMemo}&chain=${chainId}`;
     },
     createOfflineUnsignedPayload: function(fromAddr, toAddr, amountEQX, nonce) {
+        const chainId = (window.EQX_NETWORK && window.EQX_NETWORK.chainId) || 19333;
         return JSON.stringify({
             protocol: "EQX_AIRGAP_V1",
-            chain_id: 9333,
+            chain_id: chainId,
             from: fromAddr,
             to: toAddr,
             amount_atomic: Math.round(parseFloat(amountEQX) * 100000000),

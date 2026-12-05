@@ -33,8 +33,23 @@
 
     const OFFICIAL_TON_ADDRESS = getOfficialTonAddress();
 
+    function activeEqxConfig() {
+        if (window.EQX_NETWORK && typeof window.EQX_NETWORK.getConfig === "function") {
+            return window.EQX_NETWORK.getConfig();
+        }
+        return {
+            id: "testnet",
+            name: "Equinox Testnet",
+            symbol: "tEQX",
+            chainId: 19333,
+            rpcUrl: "http://127.0.0.1:19333",
+            addressPrefix: "teqx",
+            faucetEnabled: true
+        };
+    }
+
     const OFFICIAL_NETWORKS = {
-        EQX:        { symbol: "EQX",  name: "Equinox Mainnet (Chain 9333)", address: "Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx", whitelistAddr: "EHBT5KA6437jqZhNR3GwpB8tQpBcwoonjq", color: "#F59E0B", logo: "EQX",  priceUsd: 2.45, fee: 0.01,    rpcName: "Equinox L1 RPC (127.0.0.1:18545)" },
+        EQX:        { symbol: "EQX",  name: "Equinox Mainnet (Chain 9333)", address: "Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx", whitelistAddr: "EHBT5KA6437jqZhNR3GwpB8tQpBcwoonjq", color: "#F59E0B", logo: "EQX",  priceUsd: 2.45, fee: 0.01,    rpcName: "Equinox L1 RPC (127.0.0.1:9333)" },
         BTC:        { symbol: "BTC",  name: "Bitcoin (Native SegWit)",      address: "bc1qeev8dlpz0amc67w2wj8zqhgeaxp08wvrwlvxr6", whitelistAddr: "bc1qeev8dlpz0amc67w2wj8zqhgeaxp08wvrwlvxr6", color: "#F7931A", logo: "BTC",  priceUsd: 91500.00, fee: 0.00005, rpcName: "Bitcoin Mempool Indexer" },
         BNB:        { symbol: "BNB",  name: "BNB Smart Chain (BEP20)",      address: "0xc2Cb7e63e8fB0bE3Db84EB1f74eEe4905d70bf69", whitelistAddr: "0xc2Cb7e63e8fB0bE3Db84EB1f74eEe4905d70bf69", color: "#F0B90B", logo: "BNB",  priceUsd: 620.00,   fee: 0.0005,  rpcName: "BSC Mainnet Web3 Indexer" },
         ETH:        { symbol: "ETH",  name: "Ethereum Mainnet (ERC20)",     address: "0xc2Cb7e63e8fB0bE3Db84EB1f74eEe4905d70bf69", whitelistAddr: "0xc2Cb7e63e8fB0bE3Db84EB1f74eEe4905d70bf69", color: "#627EEA", logo: "ETH",  priceUsd: 3150.00,  fee: 0.0008,  rpcName: "Ethereum Mainnet Indexer" },
@@ -644,7 +659,8 @@
                 let txHash = "0x" + Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
 
                 try {
-                    const res = await fetch("http://127.0.0.1:18545", {
+                    const netCfg = activeEqxConfig();
+                    const res = await fetch(netCfg.rpcUrl, {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({
@@ -725,7 +741,8 @@
     // 3. Background Blockchain Polling + Swap & Bridge + Top Balance Cards
     async function pollLiveBlockchainDeposits() {
         try {
-            const statusRes = await fetch("http://127.0.0.1:18545", {
+            const netCfg = activeEqxConfig();
+            const statusRes = await fetch(netCfg.rpcUrl, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eqx_getNodeStatus", params: [] })
@@ -735,7 +752,7 @@
                 vault.lastIndexedBlock = statusData.result.best_height;
             }
 
-            const utxoRes = await fetch("http://127.0.0.1:18545", {
+            const utxoRes = await fetch(netCfg.rpcUrl, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
@@ -756,8 +773,8 @@
                         if (amt > 0 && amt < 500000) {
                             vault.deposits.unshift({
                                 time: new Date().toLocaleTimeString(),
-                                amount: `+${amt.toFixed(4)} EQX`,
-                                network: "Equinox Mainnet (9333)",
+                                amount: `+${amt.toFixed(4)} ${netCfg.symbol}`,
+                                network: `${netCfg.name} (${netCfg.chainId})`,
                                 txid: u.txid.slice(0, 10) + "..." + u.txid.slice(-6),
                                 confirmations: "Auto-Credited ✓"
                             });

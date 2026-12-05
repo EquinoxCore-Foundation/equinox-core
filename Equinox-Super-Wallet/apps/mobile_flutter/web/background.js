@@ -3,14 +3,18 @@
 const pendingRequestsKey = 'equinoxPendingDappRequests';
 const approvedOriginsKey = 'equinoxApprovedDappOrigins';
 const activeChainKey = 'equinoxActiveEvmChainId';
+const defaultEquinoxChainId = '0x4b85'; // Equinox Testnet (19333)
 const supportedMethods = new Set([
   'eth_requestAccounts',
   'eth_accounts',
   'eth_chainId',
+  'net_version',
   'wallet_switchEthereumChain',
   'personal_sign',
 ]);
 const supportedChains = Object.freeze({
+  '0x2475': 'Equinox Mainnet',
+  '0x4b85': 'Equinox Testnet',
   '0x1': 'Ethereum',
   '0x38': 'BNB Smart Chain',
   '0x89': 'Polygon',
@@ -19,6 +23,24 @@ const supportedChains = Object.freeze({
   '0xa4b1': 'Arbitrum One',
   '0xa86a': 'Avalanche C-Chain',
 });
+
+async function broadcastChainChanged(chainId) {
+  try {
+    const tabs = await chrome.tabs.query({});
+    await Promise.all(
+      tabs
+        .filter((tab) => typeof tab.id === 'number')
+        .map((tab) =>
+          chrome.tabs.sendMessage(tab.id, {
+            type: 'equinox:chain-changed',
+            chainId,
+          }).catch(() => {}),
+        ),
+    );
+  } catch (error) {
+    console.warn('[Equinox] Could not broadcast chainChanged:', error);
+  }
+}
 
 function rpcError(code, message) {
   return { code, message };
@@ -90,7 +112,8 @@ async function handlePageRequest(message, sender) {
   }
   if ((message.method === 'eth_requestAccounts' ||
       message.method === 'eth_accounts' ||
-      message.method === 'eth_chainId') && message.params.length !== 0) {
+      message.method === 'eth_chainId' ||
+      message.method === 'net_version') && message.params.length !== 0) {
     throw rpcError(-32602, 'This wallet method does not accept parameters.');
   }
   if (message.method === 'personal_sign' &&
@@ -101,10 +124,17 @@ async function handlePageRequest(message, sender) {
   const origin = pageOriginFromSender(sender, message.pageOrigin);
   const state = await getLocal([approvedOriginsKey, activeChainKey]);
   const approvedOrigins = state[approvedOriginsKey] || {};
-  const activeChainId = state[activeChainKey] || '0x1';
+  const activeChainId = state[activeChainKey] || defaultEquinoxChainId;
 
   if (message.method === 'eth_chainId') {
     return { ok: true, completed: true, result: activeChainId };
+  }
+  if (message.method === 'net_version') {
+    return {
+      ok: true,
+      completed: true,
+      result: String(parseInt(activeChainId, 16)),
+    };
   }
   if (message.method === 'eth_accounts') {
     return {
@@ -209,6 +239,7 @@ async function handleApprovalResponse(message, sender) {
       throw rpcError(-32603, 'The selected network does not match the request.');
     }
     await setLocal({ [activeChainKey]: requestedChainId });
+    await broadcastChainChanged(requestedChainId);
     response = { result: null, chainId: requestedChainId };
   } else {
     throw rpcError(4200, 'This wallet request is not supported.');
@@ -256,6 +287,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           error: error && typeof error.code === 'number'
             ? error
             : rpcError(-32603, 'The wallet could not complete the approval.'),
+        });
+      });
+    return true;
+  }
+
+  if (message?.type === 'equinox:network-switched') {
+    if (sender.id !== chrome.runtime.id) {
+      sendResponse({ ok: false, error: rpcError(4100, 'Unauthorized network switch.') });
+      return false;
+    }
+    const chainId = typeof message.chainId === 'string'
+      ? message.chainId.toLowerCase()
+      : '';
+    if (!Object.prototype.hasOwnProperty.call(supportedChains, chainId)) {
+      sendResponse({ ok: false, error: rpcError(4902, 'Unsupported chain ID.') });
+      return false;
+    }
+    setLocal({ [activeChainKey]: chainId })
+      .then(() => broadcastChainChanged(chainId))
+      .then(() => sendResponse({ ok: true, chainId }))
+      .catch((error) => {
+        sendResponse({
+          ok: false,
+          error: rpcError(-32603, error?.message || 'Could not update active network.'),
         });
       });
     return true;

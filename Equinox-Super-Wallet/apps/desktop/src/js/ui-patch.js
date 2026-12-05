@@ -3,11 +3,21 @@
 
 var EQX_WALLET_ENGINE = {
   connState: "disconnected",
-  rpcPeers: ["http://127.0.0.1:18545", "http://127.0.0.1:9332"],
+  get rpcPeers() {
+    var rpc = (window.EQX_NETWORK && window.EQX_NETWORK.rpcUrl) || "http://127.0.0.1:19333";
+    return [rpc];
+  },
   currentPeerIdx: 0,
   inFlight: {},
   cachedUtxos: [],
   pendingPlan: null,
+
+  clearNetworkCaches: function() {
+    this.cachedUtxos = [];
+    this.inFlight = {};
+    this.pendingPlan = null;
+    this.setConnState("disconnected");
+  },
 
   setConnState: function(next) {
     if (this.connState === next) return;

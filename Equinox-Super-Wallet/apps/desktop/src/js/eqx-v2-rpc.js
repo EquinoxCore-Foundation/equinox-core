@@ -1,10 +1,23 @@
 (function () {
   "use strict";
 
-  var DEFAULT_RPC = "http://127.0.0.1:18545";
+  function activeCfg() {
+    if (window.EQX_NETWORK && typeof window.EQX_NETWORK.getConfig === "function") {
+      return window.EQX_NETWORK.getConfig();
+    }
+    return {
+      id: "testnet",
+      name: "Equinox Testnet",
+      symbol: "tEQX",
+      chainId: 19333,
+      rpcUrl: "http://127.0.0.1:19333",
+      addressPrefix: "teqx",
+      faucetEnabled: true
+    };
+  }
 
   async function rpcCall(method, params, endpoint) {
-    var url = (endpoint || DEFAULT_RPC).trim();
+    var url = (endpoint || activeCfg().rpcUrl).trim();
     var res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -71,19 +84,25 @@
       "box-shadow:0 18px 48px rgba(0,0,0,0.65)"
     ].join(";");
 
+    var initCfg = activeCfg();
     panel.innerHTML = [
-      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">',
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;">',
       '  <strong style="font-size:14px;color:#00e5a0;">Equinox v2 Live RPC</strong>',
+      '  <select id="eqx-v2-net-select" style="padding:4px 8px;border-radius:8px;border:1px solid #30363d;background:#161b22;color:#fff;font-size:11px;font-weight:700;">',
+      '    <option value="mainnet">Mainnet (9333)</option>',
+      '    <option value="testnet">Testnet (19333)</option>',
+      '  </select>',
       '  <button id="eqx-v2-close" type="button" style="background:none;border:none;color:#8b949e;font-size:18px;cursor:pointer;">&times;</button>',
       '</div>',
-      '<input id="eqx-v2-url" value="' + DEFAULT_RPC + '" style="width:100%;box-sizing:border-box;padding:8px;border-radius:8px;border:1px solid #30363d;background:#161b22;color:#fff;font-size:12px;margin-bottom:10px;"/>',
+      '<div id="eqx-v2-testnet-banner" style="display:' + (initCfg.id === "testnet" ? "block" : "none") + ';margin-bottom:8px;padding:6px 8px;border-radius:8px;background:rgba(0,229,255,0.12);border:1px solid rgba(0,229,255,0.35);color:#00e5ff;font-size:11px;font-weight:700;text-align:center;">TESTNET MODE — No Real Value</div>',
+      '<input id="eqx-v2-url" value="' + initCfg.rpcUrl + '" style="width:100%;box-sizing:border-box;padding:8px;border-radius:8px;border:1px solid #30363d;background:#161b22;color:#fff;font-size:12px;margin-bottom:10px;"/>',
       '<div style="display:flex;gap:6px;margin-bottom:12px;">',
       '  <button data-tab="name" class="eqx-v2-tab" style="flex:1;padding:7px;border:none;border-radius:8px;background:#00e5a0;color:#000;font-weight:700;font-size:11px;cursor:pointer;">@name.eqx</button>',
       '  <button data-tab="proof" class="eqx-v2-tab" style="flex:1;padding:7px;border:none;border-radius:8px;background:#161b22;color:#c9d1d9;font-weight:700;font-size:11px;cursor:pointer;">Proof Verify</button>',
       '  <button data-tab="metrics" class="eqx-v2-tab" style="flex:1;padding:7px;border:none;border-radius:8px;background:#161b22;color:#c9d1d9;font-weight:700;font-size:11px;cursor:pointer;">Node & TX</button>',
       '</div>',
       '<div id="eqx-v2-body-name">',
-      '  <input id="eqx-v2-name-in" placeholder="@alice_dev.eqx or E... address" style="width:100%;box-sizing:border-box;padding:8px;border-radius:8px;border:1px solid #30363d;background:#161b22;color:#fff;font-size:12px;margin-bottom:8px;"/>',
+      '  <input id="eqx-v2-name-in" placeholder="@alice_dev.eqx or ' + initCfg.addressPrefix + '... address" style="width:100%;box-sizing:border-box;padding:8px;border-radius:8px;border:1px solid #30363d;background:#161b22;color:#fff;font-size:12px;margin-bottom:8px;"/>',
       '  <button id="eqx-v2-name-btn" type="button" style="width:100%;padding:9px;border:none;border-radius:8px;background:#00e5a0;color:#000;font-weight:700;font-size:12px;cursor:pointer;">Resolve & Check Balance</button>',
       '</div>',
       '<div id="eqx-v2-body-proof" style="display:none;">',
@@ -96,7 +115,7 @@
       '  <textarea id="eqx-v2-tx-in" rows="2" placeholder="Paste signed v2 raw TX hex" style="width:100%;box-sizing:border-box;padding:8px;border-radius:8px;border:1px solid #30363d;background:#161b22;color:#fff;font-size:11px;margin-bottom:8px;"></textarea>',
       '  <button id="eqx-v2-tx-btn" type="button" style="width:100%;padding:8px;border:1px solid #00e5a0;border-radius:8px;background:transparent;color:#00e5a0;font-weight:700;font-size:12px;cursor:pointer;">Broadcast Raw TX</button>',
       '</div>',
-      '<pre id="eqx-v2-out" style="margin-top:12px;padding:10px;border-radius:8px;background:#161b22;border:1px solid #30363d;color:#7ee787;font-size:11px;white-space:pre-wrap;word-break:break-all;min-height:48px;">Ready — Start equinox_node on port 18545.</pre>'
+      '<pre id="eqx-v2-out" style="margin-top:12px;padding:10px;border-radius:8px;background:#161b22;border:1px solid #30363d;color:#7ee787;font-size:11px;white-space:pre-wrap;word-break:break-all;min-height:48px;">Ready — Start equinox-core on port ' + initCfg.chainId + '.</pre>'
     ].join("\n");
 
     document.body.appendChild(fab);
@@ -104,6 +123,26 @@
 
     var outEl = document.getElementById("eqx-v2-out");
     var urlEl = document.getElementById("eqx-v2-url");
+    var netSel = document.getElementById("eqx-v2-net-select");
+    var testnetBanner = document.getElementById("eqx-v2-testnet-banner");
+    if (netSel) {
+      netSel.value = initCfg.id;
+      netSel.onchange = function () {
+        if (window.EQX_NETWORK) {
+          window.EQX_NETWORK.switchNetwork(netSel.value);
+        }
+      };
+    }
+    if (window.EQX_NETWORK && typeof window.EQX_NETWORK.onChange === "function") {
+      window.EQX_NETWORK.onChange(function (cfg) {
+        if (netSel) netSel.value = cfg.id;
+        if (urlEl) urlEl.value = cfg.rpcUrl;
+        if (testnetBanner) testnetBanner.style.display = cfg.id === "testnet" ? "block" : "none";
+        var nameIn = document.getElementById("eqx-v2-name-in");
+        if (nameIn) nameIn.placeholder = "@alice_dev.eqx or " + cfg.addressPrefix + "... address";
+        showOut("Switched to " + cfg.name + " (Chain " + cfg.chainId + ") — " + cfg.rpcUrl, false);
+      });
+    }
 
     function showOut(obj, isErr) {
       outEl.style.color = isErr ? "#ff7b72" : "#7ee787";

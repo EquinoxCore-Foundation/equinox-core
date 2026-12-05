@@ -12,12 +12,17 @@ import 'eqx_live_market.dart';
 import 'eqx_swap_screen.dart';
 import 'eqx_pos_pay_any_coin.dart';
 import 'eqx_multichain_vault.dart';
+import 'eqx_v2_rpc_sheet.dart';
 import 'services/dapp_request_service.dart';
 import 'services/biometric_service.dart';
 import 'services/eqx_web_helper.dart';
+import 'services/network_controller.dart';
 import 'services/theme_controller.dart';
+import 'widgets/network_switcher_pill.dart';
 
 const _dappChainNames = <String, String>{
+  '0x2475': 'Equinox Mainnet',
+  '0x4b85': 'Equinox Testnet',
   '0x1': 'Ethereum',
   '0x38': 'BNB Smart Chain',
   '0x89': 'Polygon',
@@ -59,6 +64,7 @@ ButtonStyle _primaryGradientButtonStyle(ThemePalette palette) {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await ThemeController.initialize();
+  await NetworkController.instance.initialize();
   runApp(const EquinoxSuperWalletApp());
 }
 
@@ -184,7 +190,10 @@ class _EqxRootGateState extends State<_EqxRootGate> {
       request = pendingRequest;
 
       final seed = await EqxMultiChainVault.requireUnlockedSeed();
-      final addresses = await EqxMultiChainVault.deriveAddresses(seed);
+      final addresses = await EqxMultiChainVault.deriveAddresses(
+        seed,
+        networkConfig: NetworkController.instance.config,
+      );
       final personalSign = pendingRequest.method == 'personal_sign'
           ? _parsePersonalSignRequest(pendingRequest)
           : null;
@@ -233,6 +242,9 @@ class _EqxRootGateState extends State<_EqxRootGate> {
           break;
         case 'wallet_switchEthereumChain':
           chainId = requestedChainId!;
+          if (EquinoxNetworkConfig.tryParseChainId(chainId) != null) {
+            await NetworkController.instance.switchByChainId(chainId);
+          }
           result = null;
           break;
         default:
@@ -609,6 +621,21 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
     );
   }
 
+  void _openNetworkRpcConsole() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF0D1117),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (_) => EqxV2UtilitySheet(
+        initialEndpoint: NetworkController.instance.rpcUrl,
+        initialTab: 2,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder<String>(
@@ -623,9 +650,9 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
             surfaceTintColor: Colors.transparent,
             elevation: 0,
             toolbarHeight: 62,
-            titleSpacing: 16,
+            titleSpacing: 12,
             title: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
               decoration: BoxDecoration(
                 color: palette.surface,
                 borderRadius: BorderRadius.circular(24),
@@ -655,26 +682,32 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
+                  const SizedBox(width: 6),
+                  Flexible(
                     child: Text(
                       widget.vaultName,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         color: Colors.white,
-                        fontSize: 13,
+                        fontSize: 12,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
                   ),
-                  const SizedBox(width: 4),
+                  const SizedBox(width: 2),
                   const Icon(Icons.keyboard_arrow_down_rounded,
-                      color: Colors.white54, size: 16),
+                      color: Colors.white54, size: 15),
                 ],
               ),
             ),
             actions: [
+              const Padding(
+                padding: EdgeInsets.only(right: 6),
+                child: Center(
+                  child: NetworkSwitcherPill(compact: true),
+                ),
+              ),
               // Sleek Merchant POS corner pill
               Padding(
                 padding: const EdgeInsets.only(right: 6),
@@ -683,7 +716,7 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                   borderRadius: BorderRadius.circular(20),
                   child: Container(
                     padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                        const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
                     decoration: BoxDecoration(
                       color: palette.surface,
                       borderRadius: BorderRadius.circular(20),
@@ -693,9 +726,9 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                     child: Row(
                       children: [
                         Icon(Icons.storefront_rounded,
-                            color: palette.primary, size: 15),
-                        SizedBox(width: 5),
-                        Text('POS',
+                            color: palette.primary, size: 14),
+                        const SizedBox(width: 4),
+                        const Text('POS',
                             style: TextStyle(
                                 color: Colors.white,
                                 fontSize: 11,
@@ -714,8 +747,8 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                     onTap: openFullTab,
                     borderRadius: BorderRadius.circular(18),
                     child: Container(
-                      width: 36,
-                      height: 36,
+                      width: 34,
+                      height: 34,
                       decoration: BoxDecoration(
                         color: palette.surface,
                         shape: BoxShape.circle,
@@ -723,7 +756,7 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                             color: Colors.white.withValues(alpha: 0.07)),
                       ),
                       child: const Icon(Icons.open_in_full_rounded,
-                          color: Colors.white70, size: 16),
+                          color: Colors.white70, size: 15),
                     ),
                   ),
                 ),
@@ -736,8 +769,8 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                   side: BorderSide(color: palette.border),
                 ),
                 icon: Container(
-                  width: 36,
-                  height: 36,
+                  width: 34,
+                  height: 34,
                   decoration: BoxDecoration(
                     color: palette.surface,
                     shape: BoxShape.circle,
@@ -745,7 +778,7 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                         Border.all(color: Colors.white.withValues(alpha: 0.07)),
                   ),
                   child: const Icon(Icons.person_outline_rounded,
-                      color: Colors.white70, size: 18),
+                      color: Colors.white70, size: 17),
                 ),
                 onSelected: (val) {
                   if (val == 'signout') {
@@ -758,6 +791,8 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                     }
                   } else if (val == 'appearance') {
                     _openAppearance();
+                  } else if (val == 'network_rpc') {
+                    _openNetworkRpcConsole();
                   } else if (val == 'settings') {
                     _openSettings();
                   }
@@ -781,6 +816,22 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                     ),
                   ),
                   const PopupMenuDivider(),
+                  PopupMenuItem<String>(
+                    value: 'network_rpc',
+                    child: Row(
+                      children: [
+                        Icon(Icons.hub_outlined,
+                            color: NetworkColors.forNetwork(
+                              NetworkController.instance.activeNetwork,
+                            ),
+                            size: 18),
+                        const SizedBox(width: 10),
+                        const Text('Network & RPC Settings',
+                            style:
+                                TextStyle(color: Colors.white, fontSize: 13)),
+                      ],
+                    ),
+                  ),
                   PopupMenuItem<String>(
                     value: 'appearance',
                     child: Row(

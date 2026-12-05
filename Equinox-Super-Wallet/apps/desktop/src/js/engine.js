@@ -36,7 +36,7 @@ var PaymentEngine = {
     ),
     "EQX_AEGIS": EQX_ADAPTERS.makeAdapter(
       "EQX_AEGIS",
-      "http://127.0.0.1:18545"
+      (window.EQX_NETWORK && window.EQX_NETWORK.rpcUrl) || "http://127.0.0.1:19333"
     )
   },
 

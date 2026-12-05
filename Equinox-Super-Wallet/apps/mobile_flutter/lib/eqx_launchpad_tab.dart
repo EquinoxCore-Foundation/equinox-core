@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'eqx_multichain_vault.dart';
+import 'services/network_controller.dart';
 
 class _LaunchToken {
   final String assetId;
@@ -26,8 +27,6 @@ class EqxLaunchpadTab extends StatefulWidget {
 }
 
 class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
-  static const String _nodeRpcUrl = 'http://127.0.0.1:8545';
-
   int _tab = 0; // 0: Launches, 1: Create Token
   bool _fixedSupply = true;
   bool _autoDexMigrate = true;
@@ -44,22 +43,35 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
   @override
   void initState() {
     super.initState();
+    NetworkController.instance.addListener(_onNetworkChanged);
     _syncFromNode();
   }
 
   @override
   void dispose() {
+    NetworkController.instance.removeListener(_onNetworkChanged);
     _nameCtrl.dispose();
     _tickerCtrl.dispose();
     _supplyCtrl.dispose();
     super.dispose();
   }
 
+  void _onNetworkChanged() {
+    if (!mounted) return;
+    setState(() {
+      _nodeOnline = false;
+      _tokens = [];
+    });
+    _syncFromNode();
+  }
+
   Future<void> _syncFromNode() async {
+    final config = NetworkController.instance.config;
+    final requestEpoch = NetworkController.instance.cacheEpoch;
     try {
       final res = await http
           .post(
-            Uri.parse(_nodeRpcUrl),
+            Uri.parse(config.rpcUrl),
             headers: const {'Content-Type': 'application/json'},
             body: jsonEncode({
               'jsonrpc': '2.0',
@@ -115,7 +127,9 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
         );
       }).toList();
 
-      if (!mounted) return;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       setState(() {
         _nodeOnline = true;
         _tokens = parsed;
@@ -141,15 +155,16 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
     }
 
     setState(() => _deploying = true);
+    final config = NetworkController.instance.config;
     try {
-      String creator = 'eqx1localcreator';
       final seed = await EqxMultiChainVault.requireUnlockedSeed();
-      final addrs = await EqxMultiChainVault.deriveAddresses(seed);
-      creator = addrs.eqxAddress;
+      final addrs =
+          await EqxMultiChainVault.deriveAddresses(seed, networkConfig: config);
+      final creator = addrs.eqxAddress;
 
       final res = await http
           .post(
-            Uri.parse(_nodeRpcUrl),
+            Uri.parse(config.rpcUrl),
             headers: const {'Content-Type': 'application/json'},
             body: jsonEncode({
               'jsonrpc': '2.0',
@@ -162,6 +177,8 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
                 'decimals': 6,
                 'total_supply': supply,
                 'nonce': DateTime.now().millisecondsSinceEpoch,
+                'chain_id': config.chainId,
+                'address_prefix': config.addressPrefix,
               },
             }),
           )
@@ -272,7 +289,9 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
                       borderRadius: BorderRadius.circular(20),
                     ),
                     child: Text(
-                      _nodeOnline ? 'Node Live :8545' : 'Node Offline',
+                      _nodeOnline
+                          ? 'Node Live :${NetworkController.instance.rpcPort}'
+                          : 'Node Offline (${NetworkController.instance.chainId})',
                       overflow: TextOverflow.ellipsis,
                       maxLines: 1,
                       style: TextStyle(

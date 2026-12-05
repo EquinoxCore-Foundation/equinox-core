@@ -1,11 +1,22 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'network_controller.dart';
+
 typedef JsonMap = Map<String, dynamic>;
 
 class EquinoxRpcService {
-  static const String rpcUrl = 'http://127.0.0.1:8545';
-  static const int expectedChainId = 9333;
+  EquinoxRpcService({EquinoxNetworkConfig? networkConfig})
+      : _overrideConfig = networkConfig;
+
+  final EquinoxNetworkConfig? _overrideConfig;
+
+  EquinoxNetworkConfig get networkConfig =>
+      _overrideConfig ?? NetworkController.instance.config;
+
+  String get rpcUrl => networkConfig.rpcUrl;
+  int get expectedChainId => networkConfig.chainId;
+  String get addressPrefix => networkConfig.addressPrefix;
 
   Future<JsonMap> _call(String method, Object params) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
@@ -61,6 +72,11 @@ class EquinoxRpcService {
     required String totalSupply,
     int nonce = 1,
   }) async {
+    final cfg = networkConfig;
+    final prefixErr = cfg.validateRecipientAddressError(creator);
+    if (prefixErr != null) {
+      return <String, dynamic>{'ok': false, 'error': prefixErr};
+    }
     final res = await _call('eqx_deployToken', <String, dynamic>{
       'creator': creator,
       'name': name,
@@ -68,11 +84,38 @@ class EquinoxRpcService {
       'decimals': decimals,
       'total_supply': totalSupply,
       'nonce': nonce,
+      'chain_id': cfg.chainId,
+      'address_prefix': cfg.addressPrefix,
     });
     final data = res['result'] ?? res;
     if (data is Map) {
       return Map<String, dynamic>.from(data);
     }
     return <String, dynamic>{'ok': false, 'error': 'Unexpected RPC response'};
+  }
+
+  Future<JsonMap> requestTestnetFaucet({required String recipientAddress}) async {
+    final cfg = networkConfig;
+    if (!cfg.faucetEnabled) {
+      throw StateError(
+        'Faucet is strictly disabled on ${cfg.name} (faucetEnabled == false).',
+      );
+    }
+    final prefixErr = cfg.validateRecipientAddressError(recipientAddress);
+    if (prefixErr != null) {
+      throw FormatException(prefixErr);
+    }
+    final res = await _call('eqx_faucet', <dynamic>[recipientAddress]);
+    if (res['error'] != null) {
+      final err = res['error'];
+      throw StateError(
+        err is Map ? '${err['message'] ?? err}' : err.toString(),
+      );
+    }
+    final data = res['result'] ?? res;
+    if (data is Map) {
+      return Map<String, dynamic>.from(data);
+    }
+    return <String, dynamic>{'ok': false, 'error': 'Unexpected faucet response'};
   }
 }

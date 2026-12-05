@@ -1,4 +1,4 @@
-﻿name: Build Node, Windows EXE, Android APK & Extension
+name: Build Node, Windows EXE, Android APK & Extension
 
 on:
   push:
@@ -96,7 +96,7 @@ jobs:
       - name: Package Extension ZIP
         run: |
           cd Equinox-Super-Wallet/apps/mobile_flutter/build/web
-          zip -r ../../../../Equinox-Super-Wallet-Extension.zip .
+          zip -r ../../Equinox-Super-Wallet-Extension.zip .
 
       - name: Upload Extension ZIP
         uses: actions/upload-artifact@v4

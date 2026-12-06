@@ -70,19 +70,62 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('or use self-custody recovery'), findsOneWidget);
-    expect(find.text('Import 12-Word Seed'), findsOneWidget);
-    expect(find.text('Create 12-Word Seed'), findsOneWidget);
+    expect(find.text('Create New Wallet'), findsOneWidget);
+    expect(find.text('Import Existing Wallet'), findsOneWidget);
+    expect(find.text('Tap to Reveal 12-Word Phrase'), findsNothing);
 
+    await tester.ensureVisible(find.text('Continue with Google'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Continue with Google'));
     await tester.pumpAndSettle();
     expect(authenticatedVaults, contains('Google Test Vault'));
+    expect(tester.takeException(), isNull);
+  });
 
-    await tester.ensureVisible(find.text('Continue with Apple'));
+  testWidgets(
+      'create wallet hides 12-word seed until credentials and explicit reveal',
+      (tester) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(480, 900));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EqxAuthScreen(
+          onAuthenticated: (_, __) {},
+        ),
+      ),
+    );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Continue with Apple'));
+
+    await tester.tap(find.text('Create New Wallet'));
     await tester.pumpAndSettle();
-    expect(authenticatedVaults, contains('Apple Test Vault'));
+
+    expect(find.text('Set Up Your Vault'), findsOneWidget);
+    expect(find.text('Step 1 of 2'), findsOneWidget);
+    expect(find.text('Tap to Reveal 12-Word Phrase'), findsNothing);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('wallet-password')),
+      'SuperSecret123',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('wallet-password-confirm')),
+      'SuperSecret123',
+    );
+    await tester.ensureVisible(find.text('Continue & Generate Seed'));
+    await tester.tap(find.text('Continue & Generate Seed'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Secret Recovery Phrase'), findsOneWidget);
+    expect(find.text('Step 2 of 2'), findsOneWidget);
+    expect(find.text('Recovery Phrase Hidden'), findsOneWidget);
+    expect(find.text('Tap to Reveal 12-Word Phrase'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('Tap to Reveal 12-Word Phrase'));
+    await tester.tap(find.text('Tap to Reveal 12-Word Phrase'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Quick Verify:'), findsOneWidget);
+    expect(find.text('Hide'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -131,7 +174,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('Import 12-Word Seed'));
+    await tester.tap(find.text('Import Existing Wallet'));
     await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const ValueKey('wallet-recovery-phrase')),
@@ -255,7 +298,7 @@ void main() {
         .setMockMethodCallHandler(storageChannel, (call) async {
       final arguments = call.arguments as Map<Object?, Object?>;
       if (call.method == 'read') {
-        return storedValues[arguments['key'] as String];
+        return storedValues[arguments['key']];
       }
       if (call.method == 'write') {
         storedValues[arguments['key'] as String] = arguments['value'] as String;
@@ -302,7 +345,7 @@ void main() {
         .setMockMethodCallHandler(storageChannel, (call) async {
       final arguments = call.arguments as Map<Object?, Object?>;
       if (call.method == 'read') {
-        return storedValues[arguments['key'] as String];
+        return storedValues[arguments['key']];
       }
       if (call.method == 'write') {
         storedValues[arguments['key'] as String] = arguments['value'] as String;

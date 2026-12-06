@@ -41,33 +41,33 @@ class ThemeController {
     switch (value) {
       case PremiumSkin.obsidianEmerald:
         return const ThemePalette(
-          background: Color(0xFF070A10),
-          surface: Color(0xFF131A2A),
-          raisedSurface: Color(0xFF0D121F),
+          background: Color(0xFF09090B),
+          surface: Color(0xFF111318),
+          raisedSurface: Color(0xFF181B22),
           primary: Color(0xFF10B981),
-          accent: Color(0xFF7C3AED),
-          onPrimary: Color(0xFF070A10),
-          border: Colors.white10,
+          accent: Color(0xFF8B5CF6),
+          onPrimary: Color(0xFF052E16),
+          border: Color(0xFF27272A),
         );
       case PremiumSkin.royalGoldVip:
         return const ThemePalette(
-          background: Color(0xFF000000),
-          surface: Color(0xFF12100B),
-          raisedSurface: Color(0xFF0A0906),
+          background: Color(0xFF09090B),
+          surface: Color(0xFF14120D),
+          raisedSurface: Color(0xFF1C1912),
           primary: Color(0xFFD4AF37),
           accent: Color(0xFFF59E0B),
-          onPrimary: Color(0xFF000000),
-          border: Color(0x3DD4AF37),
+          onPrimary: Color(0xFF09090B),
+          border: Color(0x40D4AF37),
         );
       case PremiumSkin.pureOledStealth:
         return const ThemePalette(
           background: Color(0xFF000000),
-          surface: Color(0xFF0A0A0A),
-          raisedSurface: Color(0xFF050505),
+          surface: Color(0xFF0B0B0D),
+          raisedSurface: Color(0xFF141418),
           primary: Color(0xFF06B6D4),
-          accent: Colors.white,
+          accent: Color(0xFFE4E4E7),
           onPrimary: Color(0xFF000000),
-          border: Colors.white12,
+          border: Color(0xFF27272A),
         );
     }
   }

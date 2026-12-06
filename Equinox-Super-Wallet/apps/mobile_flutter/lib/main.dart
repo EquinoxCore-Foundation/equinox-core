@@ -34,30 +34,26 @@ const _dappChainNames = <String, String>{
 
 ButtonStyle _primaryGradientButtonStyle(ThemePalette palette) {
   return ButtonStyle(
-    backgroundColor: const WidgetStatePropertyAll(Colors.transparent),
+    backgroundColor: WidgetStateProperty.resolveWith((states) {
+      if (states.contains(WidgetState.disabled)) {
+        return palette.primary.withValues(alpha: 0.35);
+      }
+      if (states.contains(WidgetState.hovered)) {
+        return palette.primary.withValues(alpha: 0.90);
+      }
+      return palette.primary;
+    }),
     foregroundColor: WidgetStatePropertyAll(palette.onPrimary),
-    overlayColor: WidgetStatePropertyAll(Colors.white.withValues(alpha: 0.12)),
+    overlayColor: WidgetStatePropertyAll(Colors.white.withValues(alpha: 0.08)),
+    elevation: const WidgetStatePropertyAll(0),
+    padding: const WidgetStatePropertyAll(
+      EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+    ),
     shape: const WidgetStatePropertyAll(
       RoundedRectangleBorder(
-        borderRadius: BorderRadius.all(Radius.circular(14)),
+        borderRadius: BorderRadius.all(Radius.circular(10)),
       ),
     ),
-    backgroundBuilder: (context, states, child) {
-      final disabled = states.contains(WidgetState.disabled);
-      return DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: disabled
-                ? [
-                    palette.primary.withValues(alpha: 0.45),
-                    palette.accent.withValues(alpha: 0.45),
-                  ]
-                : [palette.primary, palette.accent],
-          ),
-        ),
-        child: child,
-      );
-    },
   );
 }
 
@@ -104,6 +100,36 @@ class EquinoxSuperWalletApp extends StatelessWidget {
           elevatedButtonTheme: ElevatedButtonThemeData(
             style: _primaryGradientButtonStyle(palette),
           ),
+          outlinedButtonTheme: OutlinedButtonThemeData(
+            style: OutlinedButton.styleFrom(
+              foregroundColor: Colors.white,
+              backgroundColor: palette.surface,
+              side: BorderSide(color: palette.border),
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+              shape: const RoundedRectangleBorder(
+                borderRadius: BorderRadius.all(Radius.circular(10)),
+              ),
+            ),
+          ),
+          inputDecorationTheme: InputDecorationTheme(
+            filled: true,
+            fillColor: palette.surface,
+            hintStyle: const TextStyle(color: Color(0xFF71717A), fontSize: 13),
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+            border: OutlineInputBorder(
+              borderRadius: const BorderRadius.all(Radius.circular(10)),
+              borderSide: BorderSide(color: palette.border),
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: const BorderRadius.all(Radius.circular(10)),
+              borderSide: BorderSide(color: palette.border),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: const BorderRadius.all(Radius.circular(10)),
+              borderSide: BorderSide(color: palette.primary, width: 1.4),
+            ),
+          ),
           colorScheme: ColorScheme.dark(
             surface: palette.surface,
             primary: palette.primary,
@@ -141,16 +167,31 @@ class _EqxRootGate extends StatefulWidget {
 
 class _EqxRootGateState extends State<_EqxRootGate> {
   bool _unlocked = false;
+  bool _showWelcome = false;
+  int _initialShellTab = 0;
   bool _dappPromptHandled = false;
   String _vaultName = 'Main Vault';
   String _vaultAddress = '';
 
   void _onAuthenticated(String name, String address) {
-    if (!EqxMultiChainVault.isUnlocked) return;
+    if (!EqxMultiChainVault.isUnlocked) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Vault is locked. Unlock with your password or create/import a seed vault.',
+          ),
+          backgroundColor: Color(0xFFF43F5E),
+        ),
+      );
+      return;
+    }
+    final isDappRequest = Uri.base.queryParameters['dappRequest'] == 'true';
     setState(() {
       _vaultName = name;
       _vaultAddress = address;
       _unlocked = true;
+      _showWelcome = !isDappRequest;
+      _initialShellTab = 0;
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_handleDappRequest());
@@ -161,6 +202,7 @@ class _EqxRootGateState extends State<_EqxRootGate> {
     EqxMultiChainVault.lockVault();
     setState(() {
       _unlocked = false;
+      _showWelcome = false;
     });
   }
 
@@ -168,6 +210,7 @@ class _EqxRootGateState extends State<_EqxRootGate> {
     EqxMultiChainVault.lockVault();
     setState(() {
       _unlocked = false;
+      _showWelcome = false;
     });
   }
 
@@ -305,9 +348,22 @@ class _EqxRootGateState extends State<_EqxRootGate> {
         onAuthenticated: _onAuthenticated,
       );
     }
+    if (_showWelcome) {
+      return _EqxPostAuthWelcomeScreen(
+        vaultName: _vaultName,
+        vaultAddress: _vaultAddress,
+        onContinue: (tabIndex) {
+          setState(() {
+            _initialShellTab = tabIndex;
+            _showWelcome = false;
+          });
+        },
+      );
+    }
     return EquinoxCleanShell(
       vaultName: _vaultName,
       vaultAddress: _vaultAddress,
+      initialIndex: _initialShellTab,
       onSignOut: _signOut,
       onSwitchVault: _switchVault,
     );
@@ -500,6 +556,7 @@ class _DappApprovalDialog extends StatelessWidget {
 class EquinoxCleanShell extends StatefulWidget {
   final String vaultName;
   final String vaultAddress;
+  final int initialIndex;
   final VoidCallback onSignOut;
   final VoidCallback? onSwitchVault;
   final ValueChanged<bool>? onBiometricLockChanged;
@@ -508,6 +565,7 @@ class EquinoxCleanShell extends StatefulWidget {
     super.key,
     required this.vaultName,
     required this.vaultAddress,
+    this.initialIndex = 0,
     required this.onSignOut,
     this.onSwitchVault,
     this.onBiometricLockChanged,
@@ -518,7 +576,18 @@ class EquinoxCleanShell extends StatefulWidget {
 }
 
 class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
-  int _index = 0;
+  static const double _sidebarWidth = 236;
+
+  late int _index;
+
+  @override
+  void initState() {
+    super.initState();
+    _index = widget.initialIndex.clamp(0, _pages.length - 1);
+  }
+  bool _sidebarOpen = false;
+  bool _sidebarPinned = false;
+  Timer? _hoverCloseTimer;
 
   static const List<Widget> _pages = [
     EqxCleanWalletTab(),
@@ -527,7 +596,52 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
     EqxLaunchpadTab(),
   ];
 
+  static const List<String> _pageTitles = [
+    'Dashboard',
+    'Swap',
+    'Markets Terminal',
+    'Launchpad',
+  ];
+
+  @override
+  void dispose() {
+    _hoverCloseTimer?.cancel();
+    super.dispose();
+  }
+
+  void _openSidebar() {
+    _hoverCloseTimer?.cancel();
+    if (!_sidebarOpen) {
+      setState(() => _sidebarOpen = true);
+    }
+  }
+
+  void _scheduleCloseSidebar() {
+    if (_sidebarPinned) return;
+    _hoverCloseTimer?.cancel();
+    _hoverCloseTimer = Timer(const Duration(milliseconds: 180), () {
+      if (mounted && !_sidebarPinned && _sidebarOpen) {
+        setState(() => _sidebarOpen = false);
+      }
+    });
+  }
+
+  void _closeSidebarNow() {
+    _hoverCloseTimer?.cancel();
+    if (!_sidebarPinned && _sidebarOpen) {
+      setState(() => _sidebarOpen = false);
+    }
+  }
+
+  void _selectPage(int index) {
+    setState(() {
+      _index = index;
+      if (!_sidebarPinned) _sidebarOpen = false;
+    });
+  }
+
   void _openMerchantPos() {
+    _closeSidebarNow();
     final palette = ThemeController.paletteFor(ThemeController.currentSkin);
     showModalBottomSheet<void>(
       context: context,
@@ -570,17 +684,16 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                 ),
                 child: TabBar(
                   indicator: BoxDecoration(
-                    gradient: LinearGradient(
-                        colors: [palette.primary, palette.accent]),
-                    borderRadius: BorderRadius.all(Radius.circular(10)),
+                    color: palette.primary,
+                    borderRadius: const BorderRadius.all(Radius.circular(10)),
                   ),
                   indicatorSize: TabBarIndicatorSize.tab,
                   labelColor: palette.onPrimary,
-                  unselectedLabelColor: Color(0xFF9CA3AF),
-                  labelStyle:
-                      TextStyle(fontWeight: FontWeight.w700, fontSize: 12),
+                  unselectedLabelColor: const Color(0xFF9CA3AF),
+                  labelStyle: const TextStyle(
+                      fontWeight: FontWeight.w700, fontSize: 12),
                   dividerColor: Colors.transparent,
-                  tabs: [
+                  tabs: const [
                     Tab(text: 'Receive Crypto'),
                     Tab(text: 'Accept Any Coin'),
                   ],
@@ -602,6 +715,7 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
   }
 
   void _openAppearance() {
+    _closeSidebarNow();
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -611,6 +725,7 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
   }
 
   void _openSettings() {
+    _closeSidebarNow();
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -622,6 +737,7 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
   }
 
   void _openNetworkRpcConsole() {
+    _closeSidebarNow();
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -643,47 +759,898 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
       builder: (context, _, __) {
         final theme = Theme.of(context);
         final palette = ThemeController.paletteFor(ThemeController.currentSkin);
-        return Scaffold(
-          backgroundColor: theme.scaffoldBackgroundColor,
-          appBar: AppBar(
-            backgroundColor: theme.scaffoldBackgroundColor,
-            surfaceTintColor: Colors.transparent,
-            elevation: 0,
-            toolbarHeight: 62,
-            titleSpacing: 12,
-            title: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        final isDesktop = MediaQuery.of(context).size.width >= 900;
+
+        if (isDesktop) {
+          return _buildDesktopSlideShell(palette);
+        }
+        return _buildMobileShell(theme, palette);
+      },
+    );
+  }
+
+  // Full-Width Desktop Shell with Auto-Slide Navigation Sidebar
+  Widget _buildDesktopSlideShell(ThemePalette palette) {
+    final mainContent = Column(
+      children: [
+        // Slim Top Header Bar
+        Container(
+          height: 54,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          decoration: BoxDecoration(
+            color: palette.background,
+            border: Border(bottom: BorderSide(color: palette.border)),
+          ),
+          child: Row(
+            children: [
+              // Slide Sidebar Toggle Button
+              Tooltip(
+                message: _sidebarOpen ? 'Close Menu' : 'Slide Menu',
+                child: InkWell(
+                  onTap: () {
+                    setState(() {
+                      if (_sidebarPinned) {
+                        _sidebarPinned = false;
+                        _sidebarOpen = false;
+                      } else {
+                        _sidebarOpen = !_sidebarOpen;
+                      }
+                    });
+                  },
+                  borderRadius: BorderRadius.circular(9),
+                  child: Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: palette.surface,
+                      borderRadius: BorderRadius.circular(9),
+                      border: Border.all(
+                        color: _sidebarOpen
+                            ? palette.primary.withValues(alpha: 0.55)
+                            : palette.border,
+                      ),
+                    ),
+                    child: Icon(
+                      _sidebarOpen ? Icons.menu_open_rounded : Icons.menu_rounded,
+                      color: _sidebarOpen ? palette.primary : Colors.white70,
+                      size: 18,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              // Quick Brand Badge
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: palette.primary.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(7),
+                  border: Border.all(
+                    color: palette.primary.withValues(alpha: 0.4),
+                  ),
+                ),
+                child: Text(
+                  'EQX',
+                  style: TextStyle(
+                    color: palette.primary,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: 0.6,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Text(
+                _pageTitles[_index],
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -0.2,
+                ),
+              ),
+              const Spacer(),
+              const NetworkSwitcherPill(compact: true),
+              const SizedBox(width: 8),
+              InkWell(
+                onTap: _openMerchantPos,
+                borderRadius: BorderRadius.circular(9),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: palette.surface,
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(color: palette.border),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.storefront_rounded,
+                          color: palette.primary, size: 14),
+                      const SizedBox(width: 5),
+                      const Text(
+                        'POS',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              _buildAccountMenuButton(palette, showName: true),
+            ],
+          ),
+        ),
+        Expanded(
+          child: IndexedStack(index: _index, children: _pages),
+        ),
+      ],
+    );
+
+    // If pinned, render inline; by default (unpinned) it's a 0px-footprint slide-over drawer!
+    if (_sidebarPinned) {
+      return Scaffold(
+        backgroundColor: palette.background,
+        body: Row(
+          children: [
+            SizedBox(
+              width: _sidebarWidth,
+              child: _buildSidebarPanel(palette),
+            ),
+            Expanded(child: mainContent),
+          ],
+        ),
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: palette.background,
+      body: Stack(
+        children: [
+          Positioned.fill(child: mainContent),
+
+          // Left-Edge Invisible Hover + Swipe-Right Trigger Strip
+          Positioned(
+            left: 0,
+            top: 54,
+            bottom: 0,
+            width: 16,
+            child: MouseRegion(
+              onEnter: (_) => _openSidebar(),
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onHorizontalDragUpdate: (details) {
+                  if (details.delta.dx > 4) _openSidebar();
+                },
+                onTap: _openSidebar,
+              ),
+            ),
+          ),
+
+          // Subtle Left-Edge Slide Indicator Handle (Visible when closed)
+          if (!_sidebarOpen)
+            Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              child: Center(
+                child: MouseRegion(
+                  onEnter: (_) => _openSidebar(),
+                  child: GestureDetector(
+                    onTap: _openSidebar,
+                    onHorizontalDragUpdate: (details) {
+                      if (details.delta.dx > 3) _openSidebar();
+                    },
+                    child: Container(
+                      width: 14,
+                      height: 54,
+                      decoration: BoxDecoration(
+                        color: palette.surface.withValues(alpha: 0.88),
+                        borderRadius: const BorderRadius.horizontal(
+                          right: Radius.circular(8),
+                        ),
+                        border: Border(
+                          top: BorderSide(color: palette.border),
+                          right: BorderSide(color: palette.border),
+                          bottom: BorderSide(color: palette.border),
+                        ),
+                      ),
+                      child: Icon(
+                        Icons.chevron_right_rounded,
+                        color: palette.primary.withValues(alpha: 0.8),
+                        size: 13,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+
+          // Soft Dimmed Scrim when Slide Sidebar is open
+          if (_sidebarOpen)
+            Positioned.fill(
+              child: GestureDetector(
+                onTap: _closeSidebarNow,
+                onHorizontalDragUpdate: (details) {
+                  if (details.delta.dx < -4) _closeSidebarNow();
+                },
+                child: Container(
+                  color: Colors.black.withValues(alpha: 0.45),
+                ),
+              ),
+            ),
+
+          // Animated Slide-Over Navigation Drawer
+          AnimatedPositioned(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            left: _sidebarOpen ? 0 : -(_sidebarWidth + 12),
+            top: 0,
+            bottom: 0,
+            width: _sidebarWidth,
+            child: IgnorePointer(
+              ignoring: !_sidebarOpen,
+              child: MouseRegion(
+                onEnter: (_) => _hoverCloseTimer?.cancel(),
+                onExit: (_) => _scheduleCloseSidebar(),
+                child: GestureDetector(
+                  onHorizontalDragUpdate: (details) {
+                    if (details.delta.dx < -5) _closeSidebarNow();
+                  },
+                  child: Material(
+                    color: Colors.transparent,
+                    elevation: _sidebarOpen ? 18 : 0,
+                    child: _buildSidebarPanel(palette),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+
+  Widget _buildSidebarPanel(ThemePalette palette) {
+    return Container(
+      decoration: BoxDecoration(
+        color: palette.surface,
+        border: Border(right: BorderSide(color: palette.border)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 10, 14),
+            child: Row(
+              children: [
+                Container(
+                  width: 32,
+                  height: 32,
+                  decoration: BoxDecoration(
+                    color: palette.primary.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(
+                      color: palette.primary.withValues(alpha: 0.5),
+                    ),
+                  ),
+                  alignment: Alignment.center,
+                  child: Text(
+                    'EQX',
+                    style: TextStyle(
+                      color: palette.primary,
+                      fontWeight: FontWeight.w900,
+                      fontSize: 10.5,
+                      letterSpacing: 0.5,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 9),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Equinox',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      Text(
+                        'SUPER-WALLET',
+                        style: TextStyle(
+                          color: Color(0xFF71717A),
+                          fontSize: 8.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 1.0,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: _sidebarPinned ? 'Switch to Auto-Slide' : 'Pin Sidebar',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () {
+                    setState(() {
+                      _sidebarPinned = !_sidebarPinned;
+                      if (_sidebarPinned) _sidebarOpen = true;
+                    });
+                  },
+                  icon: Icon(
+                    _sidebarPinned
+                        ? Icons.push_pin_rounded
+                        : Icons.push_pin_outlined,
+                    color: _sidebarPinned
+                        ? palette.primary
+                        : const Color(0xFF71717A),
+                    size: 16,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Divider(height: 1, color: palette.border),
+          Expanded(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(12, 14, 12, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.only(left: 10, bottom: 7),
+                    child: Text(
+                      'OVERVIEW',
+                      style: TextStyle(
+                        color: Color(0xFF71717A),
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 1.0,
+                      ),
+                    ),
+                  ),
+                  _sidebarNavItem(
+                    palette: palette,
+                    icon: Icons.grid_view_rounded,
+                    label: 'Dashboard',
+                    active: _index == 0,
+                    onTap: () => _selectPage(0),
+                  ),
+                  _sidebarNavItem(
+                    palette: palette,
+                    icon: Icons.candlestick_chart_rounded,
+                    label: 'Markets',
+                    active: _index == 2,
+                    onTap: () => _selectPage(2),
+                  ),
+                  _sidebarNavItem(
+                    palette: palette,
+                    icon: Icons.swap_horiz_rounded,
+                    label: 'Swap',
+                    active: _index == 1,
+                    onTap: () => _selectPage(1),
+                  ),
+                  _sidebarNavItem(
+                    palette: palette,
+                    icon: Icons.rocket_launch_rounded,
+                    label: 'Launchpad',
+                    active: _index == 3,
+                    onTap: () => _selectPage(3),
+                  ),
+                  _sidebarNavItem(
+                    palette: palette,
+                    icon: Icons.storefront_rounded,
+                    label: 'Merchant POS',
+                    active: false,
+                    onTap: _openMerchantPos,
+                  ),
+                  const SizedBox(height: 16),
+                  const Padding(
+                    padding: EdgeInsets.only(left: 10, bottom: 7),
+                    child: Text(
+                      'ACCOUNT',
+                      style: TextStyle(
+                        color: Color(0xFF71717A),
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 1.0,
+                      ),
+                    ),
+                  ),
+                  _sidebarNavItem(
+                    palette: palette,
+                    icon: Icons.hub_outlined,
+                    label: 'Network & RPC',
+                    active: false,
+                    onTap: _openNetworkRpcConsole,
+                  ),
+                  _sidebarNavItem(
+                    palette: palette,
+                    icon: Icons.palette_outlined,
+                    label: 'Appearance',
+                    active: false,
+                    onTap: _openAppearance,
+                  ),
+                  _sidebarNavItem(
+                    palette: palette,
+                    icon: Icons.security_rounded,
+                    label: 'Security & Seed',
+                    active: false,
+                    onTap: _openSettings,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _buildSidebarSkinToggle(palette),
+                const SizedBox(height: 10),
+                InkWell(
+                  onTap: widget.onSignOut,
+                  borderRadius: BorderRadius.circular(10),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF43F5E).withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: const Color(0xFFF43F5E).withValues(alpha: 0.25),
+                      ),
+                    ),
+                    child: const Row(
+                      children: [
+                        Icon(Icons.logout_rounded,
+                            color: Color(0xFFF43F5E), size: 17),
+                        SizedBox(width: 9),
+                        Text(
+                          'Lock Vault',
+                          style: TextStyle(
+                            color: Color(0xFFF43F5E),
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sidebarNavItem({
+    required ThemePalette palette,
+    required IconData icon,
+    required String label,
+    required bool active,
+    required VoidCallback onTap,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(10),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
+            decoration: BoxDecoration(
+              color: active
+                  ? palette.primary.withValues(alpha: 0.14)
+                  : Colors.transparent,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: active
+                    ? palette.primary.withValues(alpha: 0.45)
+                    : Colors.transparent,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  icon,
+                  color: active ? palette.primary : const Color(0xFFA1A1AA),
+                  size: 18,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: active ? Colors.white : const Color(0xFFA1A1AA),
+                      fontSize: 13,
+                      fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSidebarSkinToggle(ThemePalette palette) {
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: palette.background,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: palette.border),
+      ),
+      child: Row(
+        children: [
+          _skinChip(palette, PremiumSkin.obsidianEmerald, 'Obsidian'),
+          _skinChip(palette, PremiumSkin.royalGoldVip, 'Gold'),
+          _skinChip(palette, PremiumSkin.pureOledStealth, 'OLED'),
+        ],
+      ),
+    );
+  }
+
+  Widget _skinChip(ThemePalette palette, PremiumSkin skin, String label) {
+    final active = ThemeController.currentSkin == skin;
+    return Expanded(
+      child: InkWell(
+        onTap: () => ThemeController.setSkin(skin),
+        borderRadius: BorderRadius.circular(7),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          decoration: BoxDecoration(
+            color: active ? palette.raisedSurface : Colors.transparent,
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(
+              color: active
+                  ? palette.primary.withValues(alpha: 0.5)
+                  : Colors.transparent,
+            ),
+          ),
+          alignment: Alignment.center,
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: active ? Colors.white : const Color(0xFF71717A),
+              fontSize: 10,
+              fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // Mobile & Extension Popup Shell (< 900px)
+  Widget _buildMobileShell(ThemeData theme, ThemePalette palette) {
+    return Scaffold(
+      backgroundColor: theme.scaffoldBackgroundColor,
+      appBar: AppBar(
+        backgroundColor: theme.scaffoldBackgroundColor,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        toolbarHeight: 60,
+        titleSpacing: 12,
+        title: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          decoration: BoxDecoration(
+            color: palette.surface,
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(color: palette.border),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 24,
+                height: 24,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: palette.primary.withValues(alpha: 0.16),
+                  border:
+                      Border.all(color: palette.primary.withValues(alpha: 0.5)),
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  'E',
+                  style: TextStyle(
+                    color: palette.primary,
+                    fontWeight: FontWeight.w900,
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  widget.vaultName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 2),
+              const Icon(Icons.keyboard_arrow_down_rounded,
+                  color: Colors.white54, size: 15),
+            ],
+          ),
+        ),
+        actions: [
+          const Padding(
+            padding: EdgeInsets.only(right: 6),
+            child: Center(
+              child: NetworkSwitcherPill(compact: true),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(right: 6),
+            child: InkWell(
+              onTap: _openMerchantPos,
+              borderRadius: BorderRadius.circular(20),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+                decoration: BoxDecoration(
+                  color: palette.surface,
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: palette.border),
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.storefront_rounded,
+                        color: palette.primary, size: 14),
+                    const SizedBox(width: 4),
+                    const Text('POS',
+                        style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(right: 6),
+            child: Tooltip(
+              message: 'Expand View',
+              child: InkWell(
+                onTap: openFullTab,
+                borderRadius: BorderRadius.circular(18),
+                child: Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: palette.surface,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: palette.border),
+                  ),
+                  child: const Icon(Icons.open_in_full_rounded,
+                      color: Colors.white70, size: 15),
+                ),
+              ),
+            ),
+          ),
+          _buildAccountMenuButton(palette, showName: false),
+          const SizedBox(width: 8),
+        ],
+      ),
+      body: IndexedStack(index: _index, children: _pages),
+      bottomNavigationBar: Container(
+        decoration: BoxDecoration(
+          color: palette.surface,
+          border: Border(top: BorderSide(color: palette.border)),
+        ),
+        child: BottomNavigationBar(
+          currentIndex: _index,
+          onTap: (i) => setState(() => _index = i),
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          selectedItemColor: theme.colorScheme.primary,
+          unselectedItemColor: const Color(0xFF71717A),
+          selectedFontSize: 11,
+          unselectedFontSize: 11,
+          type: BottomNavigationBarType.fixed,
+          items: const [
+            BottomNavigationBarItem(
+              icon: Padding(
+                  padding: EdgeInsets.only(bottom: 3),
+                  child: Icon(Icons.account_balance_wallet_outlined, size: 22)),
+              activeIcon: Padding(
+                  padding: EdgeInsets.only(bottom: 3),
+                  child: Icon(Icons.account_balance_wallet_rounded, size: 22)),
+              label: 'Wallet',
+            ),
+            BottomNavigationBarItem(
+              icon: Padding(
+                  padding: EdgeInsets.only(bottom: 3),
+                  child: Icon(Icons.swap_horiz_outlined, size: 22)),
+              activeIcon: Padding(
+                  padding: EdgeInsets.only(bottom: 3),
+                  child: Icon(Icons.swap_horiz_rounded, size: 22)),
+              label: 'Swap',
+            ),
+            BottomNavigationBarItem(
+              icon: Padding(
+                  padding: EdgeInsets.only(bottom: 3),
+                  child: Icon(Icons.candlestick_chart_outlined, size: 22)),
+              activeIcon: Padding(
+                  padding: EdgeInsets.only(bottom: 3),
+                  child: Icon(Icons.candlestick_chart_rounded, size: 22)),
+              label: 'Markets',
+            ),
+            BottomNavigationBarItem(
+              icon: Padding(
+                  padding: EdgeInsets.only(bottom: 3),
+                  child: Icon(Icons.rocket_launch_outlined, size: 22)),
+              activeIcon: Padding(
+                  padding: EdgeInsets.only(bottom: 3),
+                  child: Icon(Icons.rocket_launch_rounded, size: 22)),
+              label: 'Launchpad',
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAccountMenuButton(ThemePalette palette,
+      {required bool showName}) {
+    return PopupMenuButton<String>(
+      tooltip: 'Account',
+      color: palette.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: palette.border),
+      ),
+      onSelected: (val) {
+        if (val == 'signout') {
+          widget.onSignOut();
+        } else if (val == 'switch') {
+          if (widget.onSwitchVault != null) {
+            widget.onSwitchVault!();
+          } else {
+            widget.onSignOut();
+          }
+        } else if (val == 'appearance') {
+          _openAppearance();
+        } else if (val == 'network_rpc') {
+          _openNetworkRpcConsole();
+        } else if (val == 'settings') {
+          _openSettings();
+        }
+      },
+      itemBuilder: (_) => [
+        PopupMenuItem<String>(
+          enabled: false,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(widget.vaultName,
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13)),
+              const SizedBox(height: 2),
+              Text('Self-Custody Vault',
+                  style: TextStyle(color: palette.primary, fontSize: 11)),
+            ],
+          ),
+        ),
+        const PopupMenuDivider(),
+        PopupMenuItem<String>(
+          value: 'network_rpc',
+          child: Row(
+            children: [
+              Icon(Icons.hub_outlined,
+                  color: NetworkColors.forNetwork(
+                    NetworkController.instance.activeNetwork,
+                  ),
+                  size: 18),
+              const SizedBox(width: 10),
+              const Text('Network & RPC Settings',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
+            ],
+          ),
+        ),
+        PopupMenuItem<String>(
+          value: 'appearance',
+          child: Row(
+            children: [
+              Icon(Icons.palette_outlined, color: palette.primary, size: 18),
+              const SizedBox(width: 10),
+              const Text('Appearance / Theme',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
+            ],
+          ),
+        ),
+        PopupMenuItem<String>(
+          value: 'settings',
+          child: Row(
+            children: [
+              Icon(Icons.security_rounded, color: palette.primary, size: 18),
+              const SizedBox(width: 10),
+              const Text('Settings & Recovery Phrase',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
+            ],
+          ),
+        ),
+        const PopupMenuItem<String>(
+          value: 'switch',
+          child: Row(
+            children: [
+              Icon(Icons.switch_account_rounded,
+                  color: Colors.white70, size: 18),
+              SizedBox(width: 10),
+              Text('Switch / Create Vault',
+                  style: TextStyle(color: Colors.white, fontSize: 13)),
+            ],
+          ),
+        ),
+        const PopupMenuItem<String>(
+          value: 'signout',
+          child: Row(
+            children: [
+              Icon(Icons.logout_rounded, color: Color(0xFFF43F5E), size: 18),
+              SizedBox(width: 10),
+              Text('Lock & Sign Out',
+                  style: TextStyle(color: Color(0xFFF43F5E), fontSize: 13)),
+            ],
+          ),
+        ),
+      ],
+      child: showName
+          ? Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
               decoration: BoxDecoration(
                 color: palette.surface,
-                borderRadius: BorderRadius.circular(24),
-                border: Border.all(color: Colors.white.withValues(alpha: 0.07)),
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(color: palette.border),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Container(
-                    width: 24,
-                    height: 24,
+                    width: 22,
+                    height: 22,
                     decoration: BoxDecoration(
+                      color: palette.primary.withValues(alpha: 0.18),
                       shape: BoxShape.circle,
-                      gradient: LinearGradient(
-                        colors: [palette.primary, palette.accent],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      ),
                     ),
                     alignment: Alignment.center,
-                    child: Text(
-                      'E',
-                      style: TextStyle(
-                        color: palette.onPrimary,
-                        fontWeight: FontWeight.w900,
-                        fontSize: 12,
-                      ),
-                    ),
+                    child: Icon(Icons.person_outline_rounded,
+                        color: palette.primary, size: 14),
                   ),
-                  const SizedBox(width: 6),
-                  Flexible(
+                  const SizedBox(width: 7),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 130),
                     child: Text(
                       widget.vaultName,
                       maxLines: 1,
@@ -695,261 +1662,23 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                       ),
                     ),
                   ),
-                  const SizedBox(width: 2),
+                  const SizedBox(width: 3),
                   const Icon(Icons.keyboard_arrow_down_rounded,
-                      color: Colors.white54, size: 15),
+                      color: Colors.white54, size: 16),
                 ],
               ),
-            ),
-            actions: [
-              const Padding(
-                padding: EdgeInsets.only(right: 6),
-                child: Center(
-                  child: NetworkSwitcherPill(compact: true),
-                ),
-              ),
-              // Sleek Merchant POS corner pill
-              Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: InkWell(
-                  onTap: _openMerchantPos,
-                  borderRadius: BorderRadius.circular(20),
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
-                    decoration: BoxDecoration(
-                      color: palette.surface,
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.07)),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(Icons.storefront_rounded,
-                            color: palette.primary, size: 14),
-                        const SizedBox(width: 4),
-                        const Text('POS',
-                            style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700)),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              // Compact Expand View icon button
-              Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: Tooltip(
-                  message: 'Expand View',
-                  child: InkWell(
-                    onTap: openFullTab,
-                    borderRadius: BorderRadius.circular(18),
-                    child: Container(
-                      width: 34,
-                      height: 34,
-                      decoration: BoxDecoration(
-                        color: palette.surface,
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.07)),
-                      ),
-                      child: const Icon(Icons.open_in_full_rounded,
-                          color: Colors.white70, size: 15),
-                    ),
-                  ),
-                ),
-              ),
-              PopupMenuButton<String>(
-                tooltip: 'Account',
+            )
+          : Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
                 color: palette.surface,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
-                  side: BorderSide(color: palette.border),
-                ),
-                icon: Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    color: palette.surface,
-                    shape: BoxShape.circle,
-                    border:
-                        Border.all(color: Colors.white.withValues(alpha: 0.07)),
-                  ),
-                  child: const Icon(Icons.person_outline_rounded,
-                      color: Colors.white70, size: 17),
-                ),
-                onSelected: (val) {
-                  if (val == 'signout') {
-                    widget.onSignOut();
-                  } else if (val == 'switch') {
-                    if (widget.onSwitchVault != null) {
-                      widget.onSwitchVault!();
-                    } else {
-                      widget.onSignOut();
-                    }
-                  } else if (val == 'appearance') {
-                    _openAppearance();
-                  } else if (val == 'network_rpc') {
-                    _openNetworkRpcConsole();
-                  } else if (val == 'settings') {
-                    _openSettings();
-                  }
-                },
-                itemBuilder: (_) => [
-                  PopupMenuItem<String>(
-                    enabled: false,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(widget.vaultName,
-                            style: const TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w600,
-                                fontSize: 13)),
-                        const SizedBox(height: 2),
-                        Text('Self-Custody Vault',
-                            style: TextStyle(
-                                color: palette.primary, fontSize: 11)),
-                      ],
-                    ),
-                  ),
-                  const PopupMenuDivider(),
-                  PopupMenuItem<String>(
-                    value: 'network_rpc',
-                    child: Row(
-                      children: [
-                        Icon(Icons.hub_outlined,
-                            color: NetworkColors.forNetwork(
-                              NetworkController.instance.activeNetwork,
-                            ),
-                            size: 18),
-                        const SizedBox(width: 10),
-                        const Text('Network & RPC Settings',
-                            style:
-                                TextStyle(color: Colors.white, fontSize: 13)),
-                      ],
-                    ),
-                  ),
-                  PopupMenuItem<String>(
-                    value: 'appearance',
-                    child: Row(
-                      children: [
-                        Icon(Icons.palette_outlined,
-                            color: palette.primary, size: 18),
-                        const SizedBox(width: 10),
-                        const Text('Appearance / Theme',
-                            style:
-                                TextStyle(color: Colors.white, fontSize: 13)),
-                      ],
-                    ),
-                  ),
-                  PopupMenuItem<String>(
-                    value: 'settings',
-                    child: Row(
-                      children: [
-                        Icon(Icons.security_rounded,
-                            color: palette.primary, size: 18),
-                        const SizedBox(width: 10),
-                        const Text('Settings',
-                            style:
-                                TextStyle(color: Colors.white, fontSize: 13)),
-                      ],
-                    ),
-                  ),
-                  const PopupMenuItem<String>(
-                    value: 'switch',
-                    child: Row(
-                      children: [
-                        Icon(Icons.switch_account_rounded,
-                            color: Colors.white70, size: 18),
-                        SizedBox(width: 10),
-                        Text('Switch / Create Vault',
-                            style:
-                                TextStyle(color: Colors.white, fontSize: 13)),
-                      ],
-                    ),
-                  ),
-                  const PopupMenuItem<String>(
-                    value: 'signout',
-                    child: Row(
-                      children: [
-                        Icon(Icons.logout_rounded,
-                            color: Color(0xFFFF5C5C), size: 18),
-                        SizedBox(width: 10),
-                        Text('Lock & Sign Out',
-                            style: TextStyle(
-                                color: Color(0xFFFF5C5C), fontSize: 13)),
-                      ],
-                    ),
-                  ),
-                ],
+                shape: BoxShape.circle,
+                border: Border.all(color: palette.border),
               ),
-              const SizedBox(width: 8),
-            ],
-          ),
-          body: IndexedStack(index: _index, children: _pages),
-          bottomNavigationBar: Container(
-            decoration: BoxDecoration(
-              color: palette.raisedSurface,
-              border: Border(
-                  top: BorderSide(color: Colors.white.withValues(alpha: 0.06))),
+              child: const Icon(Icons.person_outline_rounded,
+                  color: Colors.white70, size: 17),
             ),
-            child: BottomNavigationBar(
-              currentIndex: _index,
-              onTap: (i) => setState(() => _index = i),
-              backgroundColor: Colors.transparent,
-              elevation: 0,
-              selectedItemColor: theme.colorScheme.primary,
-              unselectedItemColor: const Color(0xFF6B7280),
-              selectedFontSize: 11,
-              unselectedFontSize: 11,
-              type: BottomNavigationBarType.fixed,
-              items: const [
-                BottomNavigationBarItem(
-                  icon: Padding(
-                      padding: EdgeInsets.only(bottom: 3),
-                      child: Icon(Icons.account_balance_wallet_outlined,
-                          size: 22)),
-                  activeIcon: Padding(
-                      padding: EdgeInsets.only(bottom: 3),
-                      child:
-                          Icon(Icons.account_balance_wallet_rounded, size: 22)),
-                  label: 'Wallet',
-                ),
-                BottomNavigationBarItem(
-                  icon: Padding(
-                      padding: EdgeInsets.only(bottom: 3),
-                      child: Icon(Icons.swap_horiz_outlined, size: 22)),
-                  activeIcon: Padding(
-                      padding: EdgeInsets.only(bottom: 3),
-                      child: Icon(Icons.swap_horiz_rounded, size: 22)),
-                  label: 'Swap',
-                ),
-                BottomNavigationBarItem(
-                  icon: Padding(
-                      padding: EdgeInsets.only(bottom: 3),
-                      child: Icon(Icons.candlestick_chart_outlined, size: 22)),
-                  activeIcon: Padding(
-                      padding: EdgeInsets.only(bottom: 3),
-                      child: Icon(Icons.candlestick_chart_rounded, size: 22)),
-                  label: 'Markets',
-                ),
-                BottomNavigationBarItem(
-                  icon: Padding(
-                      padding: EdgeInsets.only(bottom: 3),
-                      child: Icon(Icons.rocket_launch_outlined, size: 22)),
-                  activeIcon: Padding(
-                      padding: EdgeInsets.only(bottom: 3),
-                      child: Icon(Icons.rocket_launch_rounded, size: 22)),
-                  label: 'Launchpad',
-                ),
-              ],
-            ),
-          ),
-        );
-      },
     );
   }
 }
@@ -1003,31 +1732,119 @@ class _SettingsSheetState extends State<_SettingsSheet> {
     }
   }
 
+  Future<String?> _promptVaultPassword(ThemePalette palette) async {
+    final controller = TextEditingController();
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: palette.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: palette.border),
+        ),
+        title: const Text('Verify Vault Password',
+            style: TextStyle(color: Colors.white, fontSize: 16)),
+        content: TextField(
+          controller: controller,
+          obscureText: true,
+          autofocus: true,
+          style: const TextStyle(color: Colors.white),
+          decoration: const InputDecoration(
+            hintText: 'Enter your vault password',
+            prefixIcon: Icon(Icons.lock_outline, color: Colors.white54),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(controller.text),
+            child: const Text('Reveal Phrase'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    return result;
+  }
+
   Future<void> _viewRecoveryPhrase() async {
-    if (!_enabled) {
-      _showError(
-          'Enable Biometric Security before viewing the recovery phrase.');
-      return;
-    }
+    final palette = ThemeController.paletteFor(ThemeController.currentSkin);
     try {
-      final authenticated = await BiometricService.authenticate(
-        reason: 'Authenticate to view or export your recovery phrase.',
-      );
-      if (!authenticated) return;
-      final phrase = await EqxMultiChainVault.loadUnlockedSeed();
+      String? phrase;
+      if (_enabled) {
+        final authenticated = await BiometricService.authenticate(
+          reason: 'Authenticate to view or export your recovery phrase.',
+        );
+        if (!authenticated) return;
+        phrase = await EqxMultiChainVault.loadUnlockedSeed();
+      } else {
+        final password = await _promptVaultPassword(palette);
+        if (password == null || password.isEmpty || !mounted) return;
+        phrase = await EqxMultiChainVault.unlockVault(password);
+      }
+
       if (phrase == null || !EqxMultiChainVault.isValidMnemonic(phrase)) {
         throw StateError('No valid recovery phrase is stored on this device.');
       }
+      final words =
+          phrase.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
       if (!mounted) return;
       await showDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          title: const Text('12-Word Recovery Phrase'),
-          content: SelectableText(phrase),
+          backgroundColor: palette.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: BorderSide(color: palette.border),
+          ),
+          title: const Text('12-Word Recovery Phrase',
+              style: TextStyle(color: Colors.white, fontSize: 17)),
+          content: SizedBox(
+            width: 360,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Never share these words with anyone. Store them offline.',
+                  style: TextStyle(color: Color(0xFFF59E0B), fontSize: 11.5),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: List.generate(words.length, (i) {
+                    return Container(
+                      width: 108,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: palette.background,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: palette.border),
+                      ),
+                      child: Text(
+                        '${i + 1}. ${words[i]}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontFamily: 'monospace',
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    );
+                  }),
+                ),
+              ],
+            ),
+          ),
           actions: [
             TextButton(
               onPressed: () async {
-                await Clipboard.setData(ClipboardData(text: phrase));
+                await Clipboard.setData(ClipboardData(text: phrase!));
                 if (!mounted || !dialogContext.mounted) return;
                 Navigator.of(dialogContext).pop();
                 ScaffoldMessenger.of(context).showSnackBar(
@@ -1036,13 +1853,15 @@ class _SettingsSheetState extends State<_SettingsSheet> {
               },
               child: const Text('Copy / Export'),
             ),
-            TextButton(
+            FilledButton(
               onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('Close'),
+              child: const Text('Done'),
             ),
           ],
         ),
       );
+    } on WalletUnlockException {
+      _showError('Incorrect vault password.');
     } catch (error) {
       _showError('Could not open recovery phrase: $error');
     }
@@ -1053,7 +1872,7 @@ class _SettingsSheetState extends State<_SettingsSheet> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
-        backgroundColor: const Color(0xFFEF4444),
+        backgroundColor: const Color(0xFFF43F5E),
       ),
     );
   }
@@ -1065,65 +1884,70 @@ class _SettingsSheetState extends State<_SettingsSheet> {
       padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
       decoration: BoxDecoration(
         color: palette.background,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(26)),
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
         border: Border.all(color: palette.border),
       ),
       child: SafeArea(
         top: false,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Center(
-              child: Container(
-                width: 42,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: Colors.white24,
-                  borderRadius: BorderRadius.circular(4),
+        child: Material(
+          type: MaterialType.transparency,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 42,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.white24,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(height: 18),
-            const Text(
-              'Settings',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 18,
-                fontWeight: FontWeight.w700,
+              const SizedBox(height: 18),
+              const Text(
+                'Security & Settings',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
-            ),
-            const SizedBox(height: 12),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: _enabled,
-              onChanged: _loading ? null : _setEnabled,
-              title: const Text(
-                'Biometric Security',
-                style: TextStyle(color: Colors.white),
+              const SizedBox(height: 12),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                value: _enabled,
+                onChanged: _loading ? null : _setEnabled,
+                title: const Text(
+                  'Biometric Security',
+                  style: TextStyle(color: Colors.white),
+                ),
+                subtitle: const Text(
+                  'Fingerprint or Face ID, with device PIN/password fallback.',
+                  style: TextStyle(color: Colors.white60, fontSize: 12),
+                ),
+                secondary: Icon(Icons.fingerprint, color: palette.primary),
               ),
-              subtitle: const Text(
-                'Fingerprint or Face ID, with device PIN/password fallback.',
-                style: TextStyle(color: Colors.white60, fontSize: 12),
+              if (_loading) const LinearProgressIndicator(),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                enabled: !_loading,
+                leading: Icon(Icons.key_rounded, color: palette.primary),
+                title: const Text(
+                  'View / Export Recovery Phrase',
+                  style: TextStyle(color: Colors.white),
+                ),
+                subtitle: Text(
+                  _enabled
+                      ? 'Requires Biometric Security verification.'
+                      : 'Protected by your Vault Password.',
+                  style: const TextStyle(color: Colors.white60, fontSize: 12),
+                ),
+                onTap: _loading ? null : _viewRecoveryPhrase,
               ),
-              secondary: Icon(Icons.fingerprint, color: palette.primary),
-            ),
-            if (_loading) const LinearProgressIndicator(),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              enabled: !_loading,
-              leading: Icon(Icons.key_rounded, color: palette.primary),
-              title: const Text(
-                'View / Export Recovery Phrase',
-                style: TextStyle(color: Colors.white),
-              ),
-              subtitle: const Text(
-                'Requires Biometric Security and device authentication.',
-                style: TextStyle(color: Colors.white60, fontSize: 12),
-              ),
-              onTap: _loading ? null : _viewRecoveryPhrase,
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -1162,7 +1986,7 @@ class _AppearanceSheetState extends State<_AppearanceSheet> {
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
           decoration: BoxDecoration(
             color: palette.background,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(26)),
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
             border: Border.all(color: palette.border),
           ),
           child: SafeArea(
@@ -1192,7 +2016,7 @@ class _AppearanceSheetState extends State<_AppearanceSheet> {
                 ),
                 const SizedBox(height: 5),
                 const Text(
-                  'Choose your wallet’s signature finish.',
+                  'Choose your wallet\'s signature finish.',
                   style: TextStyle(color: Colors.white60, fontSize: 12),
                 ),
                 const SizedBox(height: 16),
@@ -1230,15 +2054,15 @@ class _ThemeChoice extends StatelessWidget {
     final palette = ThemeController.paletteFor(skin);
     return Material(
       color: Colors.transparent,
-      borderRadius: BorderRadius.circular(16),
+      borderRadius: BorderRadius.circular(14),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(14),
         child: Ink(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
           decoration: BoxDecoration(
             color: palette.surface,
-            borderRadius: BorderRadius.circular(16),
+            borderRadius: BorderRadius.circular(14),
             border: Border.all(
               color: selected ? palette.primary : palette.border,
               width: selected ? 1.5 : 1,
@@ -1295,6 +2119,316 @@ class _ThemePreview extends StatelessWidget {
             ),
           ),
       ],
+    );
+  }
+}
+
+class _EqxPostAuthWelcomeScreen extends StatelessWidget {
+  const _EqxPostAuthWelcomeScreen({
+    required this.vaultName,
+    required this.vaultAddress,
+    required this.onContinue,
+  });
+
+  final String vaultName;
+  final String vaultAddress;
+  final ValueChanged<int> onContinue;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<PremiumSkin>(
+      valueListenable: ThemeController.skin,
+      builder: (context, skin, _) {
+        final palette = ThemeController.paletteFor(skin);
+        final netConfig = NetworkController.instance.config;
+        final netColor = NetworkColors.forNetwork(netConfig.network);
+        final shortAddr = vaultAddress.length > 16
+            ? '${vaultAddress.substring(0, 8)}...${vaultAddress.substring(vaultAddress.length - 6)}'
+            : vaultAddress;
+
+        return Scaffold(
+          backgroundColor: palette.background,
+          body: Stack(
+            children: [
+              // Subtle ambient glow
+              Positioned(
+                top: -120,
+                left: 0,
+                right: 0,
+                child: Center(
+                  child: Container(
+                    width: 420,
+                    height: 260,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: RadialGradient(
+                        colors: [
+                          palette.primary.withValues(alpha: 0.16),
+                          Colors.transparent,
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              SafeArea(
+                child: Center(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(24),
+                    child: TweenAnimationBuilder<double>(
+                      tween: Tween<double>(begin: 0.0, end: 1.0),
+                      duration: const Duration(milliseconds: 360),
+                      curve: Curves.easeOutCubic,
+                      builder: (context, value, child) {
+                        return Opacity(
+                          opacity: value,
+                          child: Transform.translate(
+                            offset: Offset(0, (1 - value) * 16),
+                            child: child,
+                          ),
+                        );
+                      },
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 440),
+                        child: Container(
+                          padding: const EdgeInsets.all(28),
+                          decoration: BoxDecoration(
+                            color: palette.surface,
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(color: palette.border),
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Center(
+                                child: Stack(
+                                  clipBehavior: Clip.none,
+                                  children: [
+                                    Container(
+                                      width: 68,
+                                      height: 68,
+                                      decoration: BoxDecoration(
+                                        color: palette.raisedSurface,
+                                        borderRadius: BorderRadius.circular(18),
+                                        border: Border.all(
+                                          color: palette.primary
+                                              .withValues(alpha: 0.55),
+                                          width: 1.4,
+                                        ),
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: palette.primary
+                                                .withValues(alpha: 0.18),
+                                            blurRadius: 24,
+                                          ),
+                                        ],
+                                      ),
+                                      alignment: Alignment.center,
+                                      child: Text(
+                                        'EQX',
+                                        style: TextStyle(
+                                          color: palette.primary,
+                                          fontWeight: FontWeight.w900,
+                                          fontSize: 21,
+                                          letterSpacing: 1.2,
+                                        ),
+                                      ),
+                                    ),
+                                    Positioned(
+                                      right: -5,
+                                      bottom: -5,
+                                      child: Container(
+                                        width: 24,
+                                        height: 24,
+                                        decoration: BoxDecoration(
+                                          color: palette.primary,
+                                          shape: BoxShape.circle,
+                                          border: Border.all(
+                                            color: palette.surface,
+                                            width: 2.5,
+                                          ),
+                                        ),
+                                        child: Icon(
+                                          Icons.check_rounded,
+                                          color: palette.onPrimary,
+                                          size: 13,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(height: 18),
+                              Center(
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 10, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: netColor.withValues(alpha: 0.12),
+                                    borderRadius: BorderRadius.circular(999),
+                                    border: Border.all(
+                                      color: netColor.withValues(alpha: 0.38),
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Container(
+                                        width: 6,
+                                        height: 6,
+                                        decoration: BoxDecoration(
+                                          color: netColor,
+                                          shape: BoxShape.circle,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        netConfig.isTestnet
+                                            ? 'VAULT UNLOCKED • TESTNET'
+                                            : 'VAULT UNLOCKED • MAINNET',
+                                        style: TextStyle(
+                                          color: netColor,
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w700,
+                                          letterSpacing: 0.7,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 16),
+                              const Text(
+                                'Welcome to Equinox',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 24,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: -0.4,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                vaultName,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: palette.primary,
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              if (shortAddr.isNotEmpty) ...[
+                                const SizedBox(height: 8),
+                                Center(
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 10, vertical: 4),
+                                    decoration: BoxDecoration(
+                                      color: palette.background,
+                                      borderRadius: BorderRadius.circular(8),
+                                      border: Border.all(color: palette.border),
+                                    ),
+                                    child: Text(
+                                      shortAddr,
+                                      style: const TextStyle(
+                                        color: Color(0xFFA1A1AA),
+                                        fontSize: 11.5,
+                                        fontFamily: 'monospace',
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                              const SizedBox(height: 18),
+                              Wrap(
+                                alignment: WrapAlignment.center,
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: [
+                                  _statusChip(palette, Icons.lock_open_rounded,
+                                      'Vault Ready'),
+                                  _statusChip(palette, Icons.show_chart_rounded,
+                                      'Live Markets'),
+                                  _statusChip(palette, Icons.hub_outlined,
+                                      'Multi-Chain'),
+                                ],
+                              ),
+                              const SizedBox(height: 24),
+                              FilledButton.icon(
+                                onPressed: () => onContinue(0),
+                                icon: const Icon(Icons.arrow_forward_rounded,
+                                    size: 18),
+                                label: const Text(
+                                  'Enter Dashboard',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              OutlinedButton.icon(
+                                onPressed: () => onContinue(2),
+                                icon: const Icon(
+                                    Icons.candlestick_chart_rounded,
+                                    size: 18),
+                                label: const Text(
+                                  'Open Markets Terminal',
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 14),
+                              const Text(
+                                'Tip: Hover or slide from the left edge anytime to open the navigation drawer.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: Color(0xFF71717A),
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _statusChip(ThemePalette palette, IconData icon, String label) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: palette.background,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: palette.border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, color: palette.primary, size: 13),
+          const SizedBox(width: 5),
+          Text(
+            label,
+            style: const TextStyle(
+              color: Color(0xFFD4D4D8),
+              fontSize: 11,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:http/http.dart' as http;
+import 'services/market_feed_service.dart';
 import 'services/network_controller.dart';
 import 'widgets/pro_candlestick_chart.dart';
 
@@ -87,6 +87,14 @@ class EqxLiveMarketTab extends StatefulWidget {
 }
 
 class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
+  static const _bgCanvas = Color(0xFF09090B);
+  static const _bgPanel = Color(0xFF0F1117);
+  static const _bgRaised = Color(0xFF161922);
+  static const _borderCol = Color(0xFF232630);
+  static const _bull = Color(0xFF10B981);
+  static const _bear = Color(0xFFF43F5E);
+  static const _gold = Color(0xFFF59E0B);
+
   static const List<String> _symbols = [
     'BTCUSDT',
     'ETHUSDT',
@@ -99,7 +107,7 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
   ];
   String _selectedSymbol = 'BTCUSDT';
   int _leftTab = 1; // 0: Tokens, 1: Perps, 2: Track
-  int _bottomTab = 0; // 0: Order Book, 1: Trades, 2: Positions, 3: My Trades
+  int _bottomTab = 0; // 0: Order Book, 1: Live Trades, 2: Positions, 3: My Trades
 
   List<LiveTicker> _tickers = [];
   List<MarketTrade> _recentTrades = [];
@@ -110,11 +118,15 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
   final List<PerpPosition> _perpPositions = [];
   final List<TrackedWallet> _trackedWallets = [
     const TrackedWallet(
-        label: 'Base Whale #1',
-        address: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F'),
+      label: 'Base Whale #1',
+      address: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
+    ),
   ];
 
   bool _loading = true;
+  bool _showWatchlist = true;
+  bool _showBook = true;
+  bool _showOrderPanel = true;
   bool _isPerpsMode = true;
   bool _isLongOrBuy = true;
   int _leverage = 20;
@@ -123,6 +135,7 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
   Timer? _timer;
 
   final TextEditingController _amountCtrl = TextEditingController(text: '250');
+  final TextEditingController _searchCtrl = TextEditingController();
 
   @override
   void initState() {
@@ -141,6 +154,7 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
     _timer?.cancel();
     _timer = null;
     _amountCtrl.dispose();
+    _searchCtrl.dispose();
     super.dispose();
   }
 
@@ -163,12 +177,11 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
 
   Future<void> _fetchTickers() async {
     try {
-      final syms = jsonEncode(_symbols);
-      final uri =
-          Uri.parse('https://api.binance.com/api/v3/ticker/24hr?symbols=$syms');
-      final res = await http.get(uri).timeout(const Duration(seconds: 5));
-      if (res.statusCode == 200) {
-        final List<dynamic> data = jsonDecode(res.body) as List<dynamic>;
+      final data = await MarketFeedService.getBinanceJson(
+        '/api/v3/ticker/24hr',
+        {'symbols': jsonEncode(_symbols)},
+      );
+      if (data is List<dynamic> && data.isNotEmpty) {
         final parsed = data.map((item) {
           final m = item as Map<String, dynamic>;
           final pair = m['symbol'].toString();
@@ -191,17 +204,55 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
         }
         return;
       }
+
+      // Fallback to Coinbase Exchange stats
+      final fallback = await Future.wait(
+        _symbols.map((pair) async {
+          final sym = pair.replaceAll('USDT', '');
+          final stats =
+              await MarketFeedService.getCoinbaseJson('/products/$sym-USD/stats');
+          if (stats is Map<String, dynamic>) {
+            final last = double.tryParse(stats['last'].toString()) ?? 0;
+            final open = double.tryParse(stats['open'].toString()) ?? last;
+            final high = double.tryParse(stats['high'].toString()) ?? last;
+            final low = double.tryParse(stats['low'].toString()) ?? last;
+            final vol = double.tryParse(stats['volume'].toString()) ?? 0;
+            if (last > 0) {
+              final pct = open > 0 ? ((last - open) / open) * 100 : 0.0;
+              return LiveTicker(
+                symbol: sym,
+                pair: pair,
+                price: last,
+                changePct: pct,
+                high24h: high,
+                low24h: low,
+                quoteVol: vol * last,
+              );
+            }
+          }
+          return null;
+        }),
+      );
+      final parsed = fallback.whereType<LiveTicker>().toList();
+      if (mounted && parsed.isNotEmpty) {
+        setState(() {
+          _tickers = parsed;
+          _feedStatus = 'Live Feed';
+          _loading = false;
+        });
+        return;
+      }
     } catch (_) {}
     if (mounted) setState(() => _loading = false);
   }
 
   Future<void> _fetchRecentTrades() async {
     try {
-      final uri = Uri.parse(
-          'https://api.binance.com/api/v3/trades?symbol=$_selectedSymbol&limit=20');
-      final res = await http.get(uri).timeout(const Duration(seconds: 5));
-      if (res.statusCode == 200) {
-        final List<dynamic> rows = jsonDecode(res.body) as List<dynamic>;
+      final rows = await MarketFeedService.getBinanceJson(
+        '/api/v3/trades',
+        {'symbol': _selectedSymbol, 'limit': '20'},
+      );
+      if (rows is List<dynamic> && rows.isNotEmpty) {
         final list = rows.reversed.map((row) {
           final m = row as Map<String, dynamic>;
           final p = double.tryParse(m['price'].toString()) ?? 0;
@@ -219,17 +270,48 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
           );
         }).toList();
         if (mounted) setState(() => _recentTrades = list);
+        return;
+      }
+
+      final cbRows = await MarketFeedService.getCoinbaseJson(
+        '/products/$_baseCoin-USD/trades',
+        {'limit': '20'},
+      );
+      if (cbRows is List<dynamic> && cbRows.isNotEmpty) {
+        final list = cbRows.map((row) {
+          final m = row as Map<String, dynamic>;
+          final p = double.tryParse(m['price'].toString()) ?? 0;
+          final q = double.tryParse(m['size'].toString()) ?? 0;
+          final dt =
+              DateTime.tryParse(m['time'].toString())?.toLocal() ?? DateTime.now();
+          final ts =
+              '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}:${dt.second.toString().padLeft(2, '0')}';
+          return MarketTrade(
+            time: ts,
+            isBuy: m['side'].toString().toLowerCase() == 'buy',
+            price: p,
+            qty: q,
+            valueUsd: p * q,
+          );
+        }).toList();
+        if (mounted) setState(() => _recentTrades = list);
       }
     } catch (_) {}
   }
 
   Future<void> _fetchOrderBook() async {
     try {
-      final uri = Uri.parse(
-          'https://api.binance.com/api/v3/depth?symbol=$_selectedSymbol&limit=10');
-      final res = await http.get(uri).timeout(const Duration(seconds: 5));
-      if (res.statusCode == 200) {
-        final data = jsonDecode(res.body) as Map<String, dynamic>;
+      var data = await MarketFeedService.getBinanceJson(
+        '/api/v3/depth',
+        {'symbol': _selectedSymbol, 'limit': '10'},
+      );
+      data ??= await MarketFeedService.getCoinbaseJson(
+        '/products/$_baseCoin-USD/book',
+        {'level': '2'},
+      );
+      if (data is Map<String, dynamic> &&
+          data['asks'] is List<dynamic> &&
+          data['bids'] is List<dynamic>) {
         final rawAsks =
             (data['asks'] as List<dynamic>).take(8).toList().reversed;
         final rawBids = (data['bids'] as List<dynamic>).take(8);
@@ -259,6 +341,13 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
     if (entry <= 0 || lev <= 0) return 0;
     final factor = 0.9 / lev;
     return isLong ? entry * (1 - factor) : entry * (1 + factor);
+  }
+
+  void _applyMarginPercent(double fraction) {
+    final val = (_paperUsdt * fraction).clamp(0.0, _paperUsdt);
+    setState(() {
+      _amountCtrl.text = val.toStringAsFixed(2);
+    });
   }
 
   void _executeOrder() {
@@ -304,7 +393,7 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
         _bottomTab = 2;
       });
       _toast(
-          'Paper simulation: ${_isLongOrBuy ? "Long" : "Short"} ${_leverage}x $_baseCoin at \$${t.price.toStringAsFixed(2)}. No order was sent.');
+          'Paper simulation: ${_isLongOrBuy ? "Long" : "Short"} ${_leverage}x $_baseCoin at \$${_fmtPrice(t.price)}. No order was sent.');
     } else {
       final qty = (margin * 0.999) / t.price;
       setState(() {
@@ -320,7 +409,7 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
         _bottomTab = 3;
       });
       _toast(
-          'Paper simulation: ${_isLongOrBuy ? "Buy" : "Sell"} ${qty.toStringAsFixed(4)} $_baseCoin at \$${t.price.toStringAsFixed(2)}. No order was sent.');
+          'Paper simulation: ${_isLongOrBuy ? "Buy" : "Sell"} ${qty.toStringAsFixed(4)} $_baseCoin at \$${_fmtPrice(t.price)}. No order was sent.');
     }
   }
 
@@ -348,7 +437,11 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF111827),
+        backgroundColor: _bgPanel,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: const BorderSide(color: _borderCol),
+        ),
         title: const Text('Track Wallet Address',
             style: TextStyle(color: Colors.white, fontSize: 16)),
         content: Column(
@@ -358,26 +451,23 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
               controller: labelCtrl,
               style: const TextStyle(color: Colors.white, fontSize: 13),
               decoration: const InputDecoration(
-                  hintText: 'Label (e.g. Smart Money #1)',
-                  hintStyle: TextStyle(color: Colors.white38)),
+                hintText: 'Label (e.g. Smart Money #1)',
+              ),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
             TextField(
               controller: addrCtrl,
               style: const TextStyle(color: Colors.white, fontSize: 13),
               decoration: const InputDecoration(
-                  hintText: '0x..., SOL or EQX Address',
-                  hintStyle: TextStyle(color: Colors.white38)),
+                hintText: '0x..., SOL or EQX Address',
+              ),
             ),
           ],
         ),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF00E5A0),
-                foregroundColor: Colors.black),
+          FilledButton(
             onPressed: () {
               final a = addrCtrl.text.trim();
               if (a.isNotEmpty) {
@@ -405,9 +495,16 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
   void _toast(String msg, {bool err = false}) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-          content: Text(msg),
-          backgroundColor: err ? Colors.redAccent : const Color(0xFF059669)),
+        content: Text(msg),
+        backgroundColor: err ? _bear : const Color(0xFF059669),
+      ),
     );
+  }
+
+  String _fmtPrice(double p) {
+    if (p >= 100) return p.toStringAsFixed(2);
+    if (p >= 1) return p.toStringAsFixed(3);
+    return p.toStringAsFixed(5);
   }
 
   String _fmtCompact(double v) {
@@ -419,44 +516,67 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
 
   @override
   Widget build(BuildContext context) {
-    final isDesktop = MediaQuery.of(context).size.width >= 1020;
-    return Container(
-      color: const Color(0xFF090C12),
-      child: Column(
-        children: [
-          _buildTopStatusStrip(),
-          Expanded(
-            child: isDesktop ? _buildDesktopLayout() : _buildMobileLayout(),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        return Container(
+          color: _bgCanvas,
+          child: Column(
+            children: [
+              _buildTopStatusStrip(),
+              Expanded(
+                child: width >= 1140
+                    ? _buildPro4ColumnLayout()
+                    : width >= 860
+                        ? _buildDesktop3ColumnLayout()
+                        : _buildMobileLayout(),
+              ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 
   Widget _buildTopStatusStrip() {
     final t = _activeTicker;
+    final up = (t?.changePct ?? 0) >= 0;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
       decoration: const BoxDecoration(
-        color: Color(0xFF0D111A),
-        border: Border(bottom: BorderSide(color: Color(0xFF1C2333))),
+        color: _bgPanel,
+        border: Border(bottom: BorderSide(color: _borderCol)),
       ),
       child: Row(
         children: [
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
             decoration: BoxDecoration(
-              color: const Color(0xFF00E5A0).withValues(alpha: 0.14),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(
-                  color: const Color(0xFF00E5A0).withValues(alpha: 0.4)),
+              color: _bull.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: _bull.withValues(alpha: 0.35)),
             ),
-            child: Text(
-              'PAPER DEMO • $_feedStatus',
-              style: const TextStyle(
-                  color: Color(0xFF00E5A0),
-                  fontSize: 10,
-                  fontWeight: FontWeight.bold),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: const BoxDecoration(
+                    color: _bull,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  'PAPER DEMO • $_feedStatus',
+                  style: const TextStyle(
+                    color: _bull,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
             ),
           ),
           const SizedBox(width: 12),
@@ -466,36 +586,83 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
                 scrollDirection: Axis.horizontal,
                 child: Row(
                   children: [
-                    Text('$_baseCoin-PERP',
-                        style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 13)),
+                    Text(
+                      _isPerpsMode ? '$_baseCoin-PERP' : '$_baseCoin/USDT',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 13,
+                      ),
+                    ),
                     const SizedBox(width: 14),
                     _statMini(
-                        'Mark',
-                        '\$${t.price.toStringAsFixed(t.price < 10 ? 4 : 2)}',
-                        Colors.white),
+                      'Mark',
+                      '\$${t.price.toStringAsFixed(t.price < 10 ? 4 : 2)}',
+                      up ? _bull : _bear,
+                    ),
                     _statMini(
-                        '24h',
-                        '${t.changePct >= 0 ? '+' : ''}${t.changePct.toStringAsFixed(2)}%',
-                        t.changePct >= 0
-                            ? const Color(0xFF00E5A0)
-                            : const Color(0xFFEF4444)),
+                      '24h',
+                      '${up ? '+' : ''}${t.changePct.toStringAsFixed(2)}%',
+                      up ? _bull : _bear,
+                    ),
                     _statMini(
-                        '24h Vol', _fmtCompact(t.quoteVol), Colors.white70),
+                      '24h High',
+                      '\$${t.high24h.toStringAsFixed(t.high24h < 10 ? 4 : 2)}',
+                      const Color(0xFFD4D4D8),
+                    ),
+                    _statMini(
+                      '24h Low',
+                      '\$${t.low24h.toStringAsFixed(t.low24h < 10 ? 4 : 2)}',
+                      const Color(0xFFD4D4D8),
+                    ),
+                    _statMini(
+                      '24h Vol',
+                      _fmtCompact(t.quoteVol),
+                      const Color(0xFFA1A1AA),
+                    ),
                   ],
                 ),
               ),
             )
           else
             const Spacer(),
-          const Text(
-            'No live trading',
-            style: TextStyle(
-              color: Color(0xFFF59E0B),
-              fontSize: 10,
-              fontWeight: FontWeight.w600,
+          const SizedBox(width: 6),
+          if (MediaQuery.of(context).size.width >= 900) ...[
+            _panelToggleChip('Pairs', _showWatchlist,
+                () => setState(() => _showWatchlist = !_showWatchlist)),
+            const SizedBox(width: 4),
+            _panelToggleChip('Book', _showBook,
+                () => setState(() => _showBook = !_showBook)),
+            const SizedBox(width: 4),
+            _panelToggleChip('Trade', _showOrderPanel,
+                () => setState(() => _showOrderPanel = !_showOrderPanel)),
+            const SizedBox(width: 4),
+            _panelToggleChip(
+              'Full Chart',
+              !_showWatchlist && !_showBook && !_showOrderPanel,
+              () => setState(() {
+                final focus = _showWatchlist || _showBook || _showOrderPanel;
+                _showWatchlist = !focus;
+                _showBook = !focus;
+                _showOrderPanel = !focus;
+              }),
+            ),
+            const SizedBox(width: 8),
+          ],
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+            decoration: BoxDecoration(
+              color: _gold.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: _gold.withValues(alpha: 0.35)),
+            ),
+            child: const Text(
+              'No live trading',
+              style: TextStyle(
+                color: _gold,
+                fontSize: 9.5,
+                fontWeight: FontWeight.w700,
+              ),
             ),
           ),
         ],
@@ -505,35 +672,101 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
 
   Widget _statMini(String label, String val, Color color) {
     return Padding(
-      padding: const EdgeInsets.only(right: 14),
+      padding: const EdgeInsets.only(right: 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label,
-              style: const TextStyle(color: Colors.white38, fontSize: 9)),
-          Text(val,
-              style: TextStyle(
-                  color: color, fontSize: 12, fontWeight: FontWeight.bold)),
+          Text(
+            label,
+            style: const TextStyle(color: Color(0xFF71717A), fontSize: 9),
+          ),
+          Text(
+            val,
+            style: TextStyle(
+              color: color,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              fontFamily: 'monospace',
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
         ],
       ),
     );
   }
 
-  Widget _buildDesktopLayout() {
+  // 4-Zone Institutional Pro Terminal with Collapsible Panels
+  Widget _buildPro4ColumnLayout() {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        SizedBox(width: 240, child: _buildLeftPanel()),
+        if (_showWatchlist) SizedBox(width: 222, child: _buildLeftPanel()),
         Expanded(
           child: Column(
             children: [
-              Expanded(flex: 6, child: _buildChartPanel()),
-              Expanded(flex: 4, child: _buildBottomPanel()),
+              Expanded(flex: 66, child: _buildChartPanel()),
+              const Divider(height: 1, color: _borderCol),
+              Expanded(
+                flex: 34,
+                child: _buildBottomPanel(hasDedicatedBook: _showBook),
+              ),
             ],
           ),
         ),
-        SizedBox(width: 315, child: _buildRightExecutionPanel()),
+        if (_showBook)
+          SizedBox(width: 222, child: _buildVerticalOrderBookColumn()),
+        if (_showOrderPanel)
+          SizedBox(width: 284, child: _buildRightExecutionPanel()),
       ],
+    );
+  }
+
+  // 3-Zone Desktop Layout with Collapsible Panels
+  Widget _buildDesktop3ColumnLayout() {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_showWatchlist) SizedBox(width: 215, child: _buildLeftPanel()),
+        Expanded(
+          child: Column(
+            children: [
+              Expanded(flex: 62, child: _buildChartPanel()),
+              const Divider(height: 1, color: _borderCol),
+              Expanded(
+                flex: 38,
+                child: _buildBottomPanel(hasDedicatedBook: false),
+              ),
+            ],
+          ),
+        ),
+        if (_showOrderPanel)
+          SizedBox(width: 280, child: _buildRightExecutionPanel()),
+      ],
+    );
+  }
+
+  Widget _panelToggleChip(String label, bool active, VoidCallback onTap) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(6),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+        decoration: BoxDecoration(
+          color: active ? _bgRaised : Colors.transparent,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(
+            color: active ? _bull.withValues(alpha: 0.45) : _borderCol,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: active ? _bull : const Color(0xFF71717A),
+            fontSize: 9.5,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ),
     );
   }
 
@@ -541,9 +774,12 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
     return ListView(
       padding: const EdgeInsets.only(bottom: 40),
       children: [
-        SizedBox(height: 290, child: _buildChartPanel()),
+        SizedBox(height: 310, child: _buildChartPanel()),
+        const Divider(height: 1, color: _borderCol),
         _buildRightExecutionPanel(scrollable: false),
-        SizedBox(height: 280, child: _buildBottomPanel()),
+        const Divider(height: 1, color: _borderCol),
+        SizedBox(height: 290, child: _buildBottomPanel(hasDedicatedBook: false)),
+        const Divider(height: 1, color: _borderCol),
         SizedBox(height: 260, child: _buildLeftPanel()),
       ],
     );
@@ -552,45 +788,89 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
   Widget _buildLeftPanel() {
     return Container(
       decoration: const BoxDecoration(
-        color: Color(0xFF0B0F17),
-        border: Border(right: BorderSide(color: Color(0xFF1C2333))),
+        color: _bgPanel,
+        border: Border(right: BorderSide(color: _borderCol)),
       ),
       child: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(10, 8, 6, 6),
+            padding: const EdgeInsets.fromLTRB(10, 8, 8, 6),
             child: Row(
               children: [
-                _miniTab(
-                    'Tokens',
-                    _leftTab == 0,
-                    () => setState(() {
-                          _leftTab = 0;
-                          _isPerpsMode = false;
-                        })),
-                _miniTab(
-                    'Perps',
-                    _leftTab == 1,
-                    () => setState(() {
-                          _leftTab = 1;
-                          _isPerpsMode = true;
-                        })),
-                _miniTab(
-                    'Track', _leftTab == 2, () => setState(() => _leftTab = 2)),
-                const Spacer(),
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        _miniTab(
+                            'Tokens',
+                            _leftTab == 0,
+                            () => setState(() {
+                                  _leftTab = 0;
+                                  _isPerpsMode = false;
+                                })),
+                        _miniTab(
+                            'Perps',
+                            _leftTab == 1,
+                            () => setState(() {
+                                  _leftTab = 1;
+                                  _isPerpsMode = true;
+                                })),
+                        _miniTab('Track', _leftTab == 2,
+                            () => setState(() => _leftTab = 2)),
+                      ],
+                    ),
+                  ),
+                ),
                 if (_leftTab == 2)
                   InkWell(
                     onTap: _showAddWalletDialog,
+                    borderRadius: BorderRadius.circular(6),
                     child: const Padding(
                       padding: EdgeInsets.all(4),
-                      child:
-                          Icon(Icons.add, color: Color(0xFF00E5A0), size: 18),
+                      child: Icon(Icons.add, color: _bull, size: 17),
                     ),
                   ),
               ],
             ),
           ),
-          const Divider(height: 1, color: Color(0xFF1C2333)),
+          if (_leftTab != 2)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+              child: SizedBox(
+                height: 32,
+                child: TextField(
+                  controller: _searchCtrl,
+                  onChanged: (_) => setState(() {}),
+                  style: const TextStyle(color: Colors.white, fontSize: 11.5),
+                  decoration: InputDecoration(
+                    hintText: 'Search pair…',
+                    hintStyle:
+                        const TextStyle(color: Color(0xFF71717A), fontSize: 11),
+                    prefixIcon: const Icon(Icons.search,
+                        color: Color(0xFF71717A), size: 15),
+                    filled: true,
+                    fillColor: _bgCanvas,
+                    isDense: true,
+                    contentPadding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                      borderSide: const BorderSide(color: _borderCol),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                      borderSide: const BorderSide(color: _borderCol),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                      borderSide: const BorderSide(color: _bull),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          const Divider(height: 1, color: _borderCol),
           Expanded(
             child: _leftTab == 2
                 ? _buildWalletTrackerList()
@@ -606,7 +886,7 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
       return Center(
         child: TextButton.icon(
           onPressed: _showAddWalletDialog,
-          icon: const Icon(Icons.add, color: Color(0xFF00E5A0)),
+          icon: const Icon(Icons.add, color: _bull),
           label: const Text('Add Wallet to Track',
               style: TextStyle(color: Colors.white70, fontSize: 12)),
         ),
@@ -620,21 +900,22 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
             ? '${w.address.substring(0, 6)}...${w.address.substring(w.address.length - 5)}'
             : w.address;
         return Material(
-          color: Colors.transparent,
+          type: MaterialType.transparency,
           child: ListTile(
             dense: true,
             title: Text(w.label,
                 style: const TextStyle(
                     color: Colors.white,
                     fontSize: 12,
-                    fontWeight: FontWeight.bold)),
+                    fontWeight: FontWeight.w600)),
             subtitle: Text(short,
                 style: const TextStyle(
-                    color: Colors.white54,
+                    color: Color(0xFF71717A),
                     fontSize: 10,
                     fontFamily: 'monospace')),
             trailing: IconButton(
-              icon: const Icon(Icons.close, size: 15, color: Colors.white38),
+              icon:
+                  const Icon(Icons.close, size: 15, color: Color(0xFF71717A)),
               onPressed: () => setState(() => _trackedWallets.removeAt(i)),
             ),
             onTap: () {
@@ -650,12 +931,20 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
   Widget _buildMarketWatchlist() {
     if (_loading) {
       return const Center(
-          child: CircularProgressIndicator(color: Color(0xFF00E5A0)));
+          child: CircularProgressIndicator(color: _bull, strokeWidth: 2));
     }
+    final q = _searchCtrl.text.trim().toLowerCase();
+    final filtered = _tickers
+        .where((t) =>
+            q.isEmpty ||
+            t.symbol.toLowerCase().contains(q) ||
+            t.pair.toLowerCase().contains(q))
+        .toList();
+
     return ListView.builder(
-      itemCount: _tickers.length,
+      itemCount: filtered.length,
       itemBuilder: (context, i) {
-        final t = _tickers[i];
+        final t = filtered[i];
         final sel = t.pair == _selectedSymbol;
         final up = t.changePct >= 0;
         return InkWell(
@@ -664,59 +953,116 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
             _refreshAll();
           },
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
-            color: sel ? const Color(0xFF162033) : Colors.transparent,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: sel ? _bgRaised : Colors.transparent,
+              border: Border(
+                left: BorderSide(
+                  color: sel ? _bull : Colors.transparent,
+                  width: 2.5,
+                ),
+                bottom: const BorderSide(color: Color(0xFF181B22)),
+              ),
+            ),
             child: Row(
               children: [
-                CircleAvatar(
-                  radius: 13,
-                  backgroundColor: const Color(0xFF1C2538),
-                  child: Text(t.symbol.substring(0, min(3, t.symbol.length)),
-                      style: const TextStyle(
-                          color: Colors.amber,
-                          fontSize: 8,
-                          fontWeight: FontWeight.bold)),
+                Container(
+                  width: 26,
+                  height: 26,
+                  decoration: BoxDecoration(
+                    color: _bgCanvas,
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(
+                      color: sel ? _bull.withValues(alpha: 0.4) : _borderCol,
+                    ),
+                  ),
+                  alignment: Alignment.center,
+                  child: Text(
+                    t.symbol.substring(0, min(3, t.symbol.length)),
+                    style: const TextStyle(
+                      color: _gold,
+                      fontSize: 8.5,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Row(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(t.symbol,
-                          style: const TextStyle(
+                      Row(
+                        children: [
+                          Text(
+                            t.symbol,
+                            style: const TextStyle(
                               color: Colors.white,
                               fontSize: 12,
-                              fontWeight: FontWeight.bold)),
-                      if (_leftTab == 1) ...[
-                        const SizedBox(width: 4),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 4, vertical: 1),
-                          decoration: BoxDecoration(
-                              color: const Color(0xFF1F2937),
-                              borderRadius: BorderRadius.circular(4)),
-                          child: const Text('40x',
-                              style: TextStyle(
-                                  color: Colors.white54, fontSize: 8)),
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          if (_leftTab == 1) ...[
+                            const SizedBox(width: 4),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 4, vertical: 1),
+                              decoration: BoxDecoration(
+                                color: _bgCanvas,
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(color: _borderCol),
+                              ),
+                              child: const Text(
+                                '40x',
+                                style: TextStyle(
+                                  color: Color(0xFFA1A1AA),
+                                  fontSize: 8,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      Text(
+                        _fmtCompact(t.quoteVol),
+                        style: const TextStyle(
+                          color: Color(0xFF71717A),
+                          fontSize: 9.5,
                         ),
-                      ],
+                      ),
                     ],
                   ),
                 ),
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
-                    Text('\$${t.price.toStringAsFixed(t.price < 10 ? 3 : 2)}',
-                        style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600)),
                     Text(
-                      '${up ? '+' : ''}${t.changePct.toStringAsFixed(2)}%',
-                      style: TextStyle(
-                          color: up
-                              ? const Color(0xFF00E5A0)
-                              : const Color(0xFFEF4444),
-                          fontSize: 10),
+                      '\$${t.price.toStringAsFixed(t.price < 10 ? 3 : 2)}',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        fontFamily: 'monospace',
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 5, vertical: 1),
+                      decoration: BoxDecoration(
+                        color: (up ? _bull : _bear).withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        '${up ? '+' : ''}${t.changePct.toStringAsFixed(2)}%',
+                        style: TextStyle(
+                          color: up ? _bull : _bear,
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w700,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -735,36 +1081,164 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
     );
   }
 
-  Widget _buildBottomPanel() {
+  // Dedicated Pro Vertical Order Book Column (Asks Top -> Spread Mid -> Bids Bottom)
+  Widget _buildVerticalOrderBookColumn() {
+    final maxQty =
+        [..._asks, ..._bids].map((e) => e.qty).fold<double>(0.0001, max);
+    final t = _activeTicker;
+    final up = (t?.changePct ?? 0) >= 0;
+    final bestAsk = _asks.isNotEmpty ? _asks.last.price : 0.0;
+    final bestBid = _bids.isNotEmpty ? _bids.first.price : 0.0;
+    final spreadPct = (bestAsk > 0 && bestBid > 0)
+        ? ((bestAsk - bestBid) / bestAsk) * 100
+        : 0.0;
+
     return Container(
-      color: const Color(0xFF0B0F17),
+      decoration: const BoxDecoration(
+        color: _bgPanel,
+        border: Border(left: BorderSide(color: _borderCol)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: const BoxDecoration(
+              border: Border(bottom: BorderSide(color: _borderCol)),
+            ),
+            child: const Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'Order Book',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                Text(
+                  'USDT',
+                  style: TextStyle(
+                    color: Color(0xFF71717A),
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const Padding(
+            padding: EdgeInsets.fromLTRB(10, 6, 10, 4),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('Price',
+                    style: TextStyle(color: Color(0xFF71717A), fontSize: 9.5)),
+                Text('Size',
+                    style: TextStyle(color: Color(0xFF71717A), fontSize: 9.5)),
+              ],
+            ),
+          ),
+          Expanded(
+            child: _asks.isEmpty
+                ? const Center(
+                    child: Text('Loading asks…',
+                        style:
+                            TextStyle(color: Color(0xFF52525B), fontSize: 11)))
+                : ListView(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    children: _asks
+                        .map((a) => _bookRow(a, maxQty, false, rightAlignBar: true))
+                        .toList(),
+                  ),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: const BoxDecoration(
+              color: _bgCanvas,
+              border: Border.symmetric(
+                horizontal: BorderSide(color: _borderCol),
+              ),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  t != null
+                      ? '\$${t.price.toStringAsFixed(t.price < 10 ? 4 : 2)}'
+                      : '—',
+                  style: TextStyle(
+                    color: up ? _bull : _bear,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    fontFamily: 'monospace',
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+                Text(
+                  'Spread ${spreadPct.toStringAsFixed(3)}%',
+                  style: const TextStyle(
+                    color: Color(0xFF71717A),
+                    fontSize: 9.5,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: _bids.isEmpty
+                ? const Center(
+                    child: Text('Loading bids…',
+                        style:
+                            TextStyle(color: Color(0xFF52525B), fontSize: 11)))
+                : ListView(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    children: _bids
+                        .map((b) => _bookRow(b, maxQty, true, rightAlignBar: true))
+                        .toList(),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBottomPanel({required bool hasDedicatedBook}) {
+    final effectiveTab =
+        (hasDedicatedBook && _bottomTab == 0) ? 1 : _bottomTab;
+
+    return Container(
+      color: _bgPanel,
       child: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
             child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               child: Row(
                 children: [
-                  _miniTab('Order Book', _bottomTab == 0,
-                      () => setState(() => _bottomTab = 0)),
-                  _miniTab('Live Trades', _bottomTab == 1,
+                  if (!hasDedicatedBook)
+                    _miniTab('Order Book', effectiveTab == 0,
+                        () => setState(() => _bottomTab = 0)),
+                  _miniTab('Live Trades', effectiveTab == 1,
                       () => setState(() => _bottomTab = 1)),
                   _miniTab('Paper Positions (${_perpPositions.length})',
-                      _bottomTab == 2, () => setState(() => _bottomTab = 2)),
-                  _miniTab('Paper Trades (${_myTrades.length})', _bottomTab == 3,
-                      () => setState(() => _bottomTab = 3)),
+                      effectiveTab == 2, () => setState(() => _bottomTab = 2)),
+                  _miniTab('Paper Trades (${_myTrades.length})',
+                      effectiveTab == 3, () => setState(() => _bottomTab = 3)),
                 ],
               ),
             ),
           ),
-          const Divider(height: 1, color: Color(0xFF1C2333)),
+          const Divider(height: 1, color: _borderCol),
           Expanded(
-            child: _bottomTab == 0
+            child: effectiveTab == 0
                 ? _buildOrderBookView()
-                : _bottomTab == 1
+                : effectiveTab == 1
                     ? _buildTradesTable(_recentTrades)
-                    : _bottomTab == 2
+                    : effectiveTab == 2
                         ? _buildPerpPositionsView()
                         : _buildTradesTable(_myTrades),
           ),
@@ -777,7 +1251,7 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
     if (_asks.isEmpty && _bids.isEmpty) {
       return const Center(
           child: Text('Loading live Order Book...',
-              style: TextStyle(color: Colors.white38, fontSize: 12)));
+              style: TextStyle(color: Color(0xFF71717A), fontSize: 12)));
     }
     final maxQty =
         [..._asks, ..._bids].map((e) => e.qty).fold<double>(0.0001, max);
@@ -789,24 +1263,20 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
             children: [
               const Text('BIDS (Buy Orders)',
                   style: TextStyle(
-                      color: Color(0xFF00E5A0),
-                      fontSize: 10,
-                      fontWeight: FontWeight.bold)),
+                      color: _bull, fontSize: 10, fontWeight: FontWeight.bold)),
               const SizedBox(height: 4),
               ..._bids.map((b) => _bookRow(b, maxQty, true)),
             ],
           ),
         ),
-        const VerticalDivider(width: 1, color: Color(0xFF1C2333)),
+        const VerticalDivider(width: 1, color: _borderCol),
         Expanded(
           child: ListView(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
             children: [
               const Text('ASKS (Sell Orders)',
                   style: TextStyle(
-                      color: Color(0xFFEF4444),
-                      fontSize: 10,
-                      fontWeight: FontWeight.bold)),
+                      color: _bear, fontSize: 10, fontWeight: FontWeight.bold)),
               const SizedBox(height: 4),
               ..._asks.map((a) => _bookRow(a, maxQty, false)),
             ],
@@ -816,30 +1286,53 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
     );
   }
 
-  Widget _bookRow(OrderBookLevel lvl, double maxQty, bool isBid) {
+  Widget _bookRow(
+    OrderBookLevel lvl,
+    double maxQty,
+    bool isBid, {
+    bool rightAlignBar = false,
+  }) {
     final ratio = (lvl.qty / maxQty).clamp(0.05, 1.0);
-    final col = isBid ? const Color(0xFF00E5A0) : const Color(0xFFEF4444);
+    final col = isBid ? _bull : _bear;
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 1.5),
       child: Stack(
+        alignment: rightAlignBar ? Alignment.centerRight : Alignment.centerLeft,
         children: [
           FractionallySizedBox(
             widthFactor: ratio,
-            child: Container(height: 18, color: col.withValues(alpha: 0.14)),
+            child: Container(
+              height: 18,
+              decoration: BoxDecoration(
+                color: col.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(3),
+              ),
+            ),
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(lvl.price.toStringAsFixed(lvl.price < 10 ? 4 : 2),
-                    style: TextStyle(
-                        color: col, fontSize: 11, fontFamily: 'monospace')),
-                Text(lvl.qty.toStringAsFixed(4),
-                    style: const TextStyle(
-                        color: Colors.white70,
-                        fontSize: 11,
-                        fontFamily: 'monospace')),
+                Text(
+                  lvl.price.toStringAsFixed(lvl.price < 10 ? 4 : 2),
+                  style: TextStyle(
+                    color: col,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    fontFamily: 'monospace',
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+                Text(
+                  lvl.qty.toStringAsFixed(4),
+                  style: const TextStyle(
+                    color: Color(0xFFD4D4D8),
+                    fontSize: 10.5,
+                    fontFamily: 'monospace',
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
               ],
             ),
           ),
@@ -852,41 +1345,49 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
     if (list.isEmpty) {
       return const Center(
           child: Text('No trades yet',
-              style: TextStyle(color: Colors.white38, fontSize: 12)));
+              style: TextStyle(color: Color(0xFF71717A), fontSize: 12)));
     }
     return ListView.builder(
       itemCount: list.length,
       itemBuilder: (context, i) {
         final tr = list[i];
-        final col =
-            tr.isBuy ? const Color(0xFF00E5A0) : const Color(0xFFEF4444);
+        final col = tr.isBuy ? _bull : _bear;
         return Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
           child: Row(
             children: [
               SizedBox(
-                  width: 66,
+                  width: 64,
                   child: Text(tr.time,
                       style: const TextStyle(
-                          color: Colors.white38, fontSize: 11))),
+                          color: Color(0xFF71717A),
+                          fontSize: 10.5,
+                          fontFamily: 'monospace'))),
               SizedBox(
-                  width: 46,
+                  width: 42,
                   child: Text(tr.isBuy ? 'Buy' : 'Sell',
                       style: TextStyle(
                           color: col,
-                          fontSize: 11,
-                          fontWeight: FontWeight.bold))),
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700))),
               Expanded(
-                  child: Text('\$${tr.price.toStringAsFixed(2)}',
-                      style:
-                          const TextStyle(color: Colors.white, fontSize: 11))),
+                  child: Text('\$${_fmtPrice(tr.price)}',
+                      style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 10.5,
+                          fontFamily: 'monospace'))),
               Expanded(
                   child: Text(tr.qty.toStringAsFixed(4),
                       style: const TextStyle(
-                          color: Colors.white70, fontSize: 11))),
+                          color: Color(0xFFA1A1AA),
+                          fontSize: 10.5,
+                          fontFamily: 'monospace'))),
               Text('\$${tr.valueUsd.toStringAsFixed(2)}',
                   style: TextStyle(
-                      color: col, fontSize: 11, fontWeight: FontWeight.w600)),
+                      color: col,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      fontFamily: 'monospace')),
             ],
           ),
         );
@@ -899,7 +1400,7 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
       return const Center(
           child: Text(
               'No open paper positions. Simulated positions do not reach an exchange.',
-              style: TextStyle(color: Colors.white38, fontSize: 12)));
+              style: TextStyle(color: Color(0xFF71717A), fontSize: 12)));
     }
     return ListView.builder(
       itemCount: _perpPositions.length,
@@ -911,13 +1412,12 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
         final diff = p.isLong ? (mark - p.entryPrice) : (p.entryPrice - mark);
         final pnl = (diff / p.entryPrice) * p.sizeUsd;
         final roe = (pnl / p.marginUsd) * 100;
-        final pnlCol =
-            pnl >= 0 ? const Color(0xFF00E5A0) : const Color(0xFFEF4444);
+        final pnlCol = pnl >= 0 ? _bull : _bear;
 
         return Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           decoration: const BoxDecoration(
-              border: Border(bottom: BorderSide(color: Color(0xFF1C2333)))),
+              border: Border(bottom: BorderSide(color: _borderCol))),
           child: Row(
             children: [
               Expanded(
@@ -935,18 +1435,18 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
                         Text(
                           '${p.isLong ? "LONG" : "SHORT"} ${p.leverage}x',
                           style: TextStyle(
-                              color: p.isLong
-                                  ? const Color(0xFF00E5A0)
-                                  : const Color(0xFFEF4444),
+                              color: p.isLong ? _bull : _bear,
                               fontSize: 11,
                               fontWeight: FontWeight.bold),
                         ),
                       ],
                     ),
                     Text(
-                      'Size: \$${p.sizeUsd.toStringAsFixed(0)} • Entry: \$${p.entryPrice.toStringAsFixed(2)} • Liq: \$${p.liqPrice.toStringAsFixed(2)}',
-                      style:
-                          const TextStyle(color: Colors.white54, fontSize: 10),
+                      'Size: \$${p.sizeUsd.toStringAsFixed(0)} • Entry: \$${_fmtPrice(p.entryPrice)} • Liq: \$${_fmtPrice(p.liqPrice)}',
+                      style: const TextStyle(
+                          color: Color(0xFFA1A1AA),
+                          fontSize: 10,
+                          fontFamily: 'monospace'),
                     ),
                   ],
                 ),
@@ -959,7 +1459,8 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
                       style: TextStyle(
                           color: pnlCol,
                           fontWeight: FontWeight.bold,
-                          fontSize: 11)),
+                          fontSize: 11,
+                          fontFamily: 'monospace')),
                   const SizedBox(height: 4),
                   InkWell(
                     onTap: () => _closePerpPosition(p),
@@ -987,79 +1488,134 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Padding(
-          padding: EdgeInsets.only(bottom: 8),
-          child: Text(
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+          decoration: BoxDecoration(
+            color: _gold.withValues(alpha: 0.08),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: _gold.withValues(alpha: 0.25)),
+          ),
+          child: const Text(
             'Paper trading simulation only. No live orders, deposits, or settlements are available.',
-            style: TextStyle(color: Color(0xFFF59E0B), fontSize: 11),
+            style: TextStyle(color: _gold, fontSize: 10, height: 1.35),
           ),
         ),
-        Row(
-          children: [
-            _orderSideBtn(
+        const SizedBox(height: 10),
+        Container(
+          padding: const EdgeInsets.all(3),
+          decoration: BoxDecoration(
+            color: _bgCanvas,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: _borderCol),
+          ),
+          child: Row(
+            children: [
+              _orderSideBtn(
                 _isPerpsMode ? 'Long' : 'Buy',
                 _isLongOrBuy,
-                const Color(0xFF00E5A0),
-                () => setState(() => _isLongOrBuy = true)),
-            const SizedBox(width: 6),
-            _orderSideBtn(
+                _bull,
+                () => setState(() => _isLongOrBuy = true),
+              ),
+              const SizedBox(width: 4),
+              _orderSideBtn(
                 _isPerpsMode ? 'Short' : 'Sell',
                 !_isLongOrBuy,
-                const Color(0xFFEF4444),
-                () => setState(() => _isLongOrBuy = false)),
-          ],
+                _bear,
+                () => setState(() => _isLongOrBuy = false),
+              ),
+            ],
+          ),
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 12),
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             const Text('Demo balance',
-                style: TextStyle(color: Colors.white54, fontSize: 11)),
-            Text('\$${_paperUsdt.toStringAsFixed(2)}',
-                style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold)),
+                style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 11)),
+            Text(
+              '\$${_paperUsdt.toStringAsFixed(2)}',
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                fontFamily: 'monospace',
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
           ],
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 7),
         TextField(
           controller: _amountCtrl,
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
           onChanged: (_) => setState(() {}),
           style: const TextStyle(
-              color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold),
+            color: Colors.white,
+            fontSize: 14,
+            fontWeight: FontWeight.w700,
+            fontFamily: 'monospace',
+          ),
           decoration: InputDecoration(
             isDense: true,
+            labelText: 'Margin Amount',
+            labelStyle: const TextStyle(color: Color(0xFF71717A), fontSize: 11),
             suffixText: 'USDT',
             suffixStyle: const TextStyle(
-                color: Colors.white54,
-                fontSize: 11,
-                fontWeight: FontWeight.bold),
+              color: Color(0xFFA1A1AA),
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+            ),
             filled: true,
-            fillColor: const Color(0xFF141B29),
+            fillColor: _bgCanvas,
             border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
-                borderSide: const BorderSide(color: Color(0xFF1F2937))),
+              borderRadius: BorderRadius.circular(10),
+              borderSide: const BorderSide(color: _borderCol),
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: const BorderSide(color: _borderCol),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+              borderSide: BorderSide(color: _isLongOrBuy ? _bull : _bear),
+            ),
           ),
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            _pctBtn('25%', 0.25),
+            const SizedBox(width: 5),
+            _pctBtn('50%', 0.50),
+            const SizedBox(width: 5),
+            _pctBtn('75%', 0.75),
+            const SizedBox(width: 5),
+            _pctBtn('MAX', 1.0),
+          ],
+        ),
+        const SizedBox(height: 12),
         if (_isPerpsMode) ...[
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               const Text('Leverage',
-                  style: TextStyle(color: Colors.white60, fontSize: 11)),
+                  style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 11)),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                 decoration: BoxDecoration(
-                    color: const Color(0xFF1E293B),
-                    borderRadius: BorderRadius.circular(6)),
-                child: Text('${_leverage}x',
-                    style: const TextStyle(
-                        color: Color(0xFF00E5A0),
-                        fontSize: 11,
-                        fontWeight: FontWeight.bold)),
+                  color: _bgCanvas,
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: _bull.withValues(alpha: 0.4)),
+                ),
+                child: Text(
+                  '${_leverage}x',
+                  style: const TextStyle(
+                    color: _bull,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w800,
+                    fontFamily: 'monospace',
+                  ),
+                ),
               ),
             ],
           ),
@@ -1068,43 +1624,88 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
             min: 1,
             max: 40,
             divisions: 39,
-            activeColor: const Color(0xFF00E5A0),
+            activeColor: _isLongOrBuy ? _bull : _bear,
+            inactiveColor: _borderCol,
             onChanged: (v) => setState(() => _leverage = v.round()),
           ),
-          _infoRow(
-              'Liquidation Price Est.',
-              liqEst > 0 ? '\$${liqEst.toStringAsFixed(2)}' : 'N/A',
-              const Color(0xFFF59E0B)),
-          const SizedBox(height: 4),
-          _infoRow(
-              'Simulated position value',
-              '\$${orderVal.toStringAsFixed(2)}',
-              Colors.white),
-          const SizedBox(height: 4),
+          Wrap(
+            spacing: 5,
+            runSpacing: 5,
+            children: [1, 5, 10, 20, 40].map((lev) {
+              final active = _leverage == lev;
+              return InkWell(
+                onTap: () => setState(() => _leverage = lev),
+                borderRadius: BorderRadius.circular(6),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: active ? _bgRaised : _bgCanvas,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: active ? _bull : _borderCol,
+                    ),
+                  ),
+                  child: Text(
+                    '${lev}x',
+                    style: TextStyle(
+                      color: active ? _bull : const Color(0xFFA1A1AA),
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: _bgCanvas,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: _borderCol),
+            ),
+            child: Column(
+              children: [
+                _infoRow(
+                  'Liquidation Price Est.',
+                  liqEst > 0 ? '\$${_fmtPrice(liqEst)}' : 'N/A',
+                  _gold,
+                ),
+                const SizedBox(height: 6),
+                _infoRow(
+                  'Simulated position value',
+                  '\$${orderVal.toStringAsFixed(2)}',
+                  Colors.white,
+                ),
+              ],
+            ),
+          ),
         ],
-        const SizedBox(height: 10),
+        const SizedBox(height: 14),
         ElevatedButton(
           onPressed: _executeOrder,
           style: ElevatedButton.styleFrom(
-            backgroundColor: _isLongOrBuy
-                ? const Color(0xFF00E5A0)
-                : const Color(0xFFEF4444),
-            foregroundColor: const Color(0xFF070B14),
-            padding: const EdgeInsets.symmetric(vertical: 12),
+            backgroundColor: _isLongOrBuy ? _bull : _bear,
+            foregroundColor: _bgCanvas,
+            elevation: 0,
+            padding: const EdgeInsets.symmetric(vertical: 13),
             shape:
                 RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
           ),
           child: Text(
             'Simulate Paper ${_isPerpsMode ? (_isLongOrBuy ? "Long" : "Short") : (_isLongOrBuy ? "Buy" : "Sell")} $_baseCoin',
-            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5),
           ),
         ),
         const Padding(
-          padding: EdgeInsets.symmetric(vertical: 6),
+          padding: EdgeInsets.symmetric(vertical: 7),
           child: Text(
             'Simulation only • fees and gas are not calculated',
             textAlign: TextAlign.center,
-            style: TextStyle(color: Colors.white54, fontSize: 10),
+            style: TextStyle(color: Color(0xFF71717A), fontSize: 10),
           ),
         ),
       ],
@@ -1112,23 +1713,62 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
 
     return Container(
       decoration: const BoxDecoration(
-        color: Color(0xFF0B0F17),
-        border: Border(left: BorderSide(color: Color(0xFF1C2333))),
+        color: _bgPanel,
+        border: Border(left: BorderSide(color: _borderCol)),
       ),
       padding: const EdgeInsets.all(12),
       child: scrollable ? SingleChildScrollView(child: content) : content,
     );
   }
 
+  Widget _pctBtn(String label, double fraction) {
+    return Expanded(
+      child: InkWell(
+        onTap: () => _applyMarginPercent(fraction),
+        borderRadius: BorderRadius.circular(6),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 5),
+          decoration: BoxDecoration(
+            color: _bgCanvas,
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(color: _borderCol),
+          ),
+          alignment: Alignment.center,
+          child: Text(
+            label,
+            style: const TextStyle(
+              color: Color(0xFFA1A1AA),
+              fontSize: 10,
+              fontWeight: FontWeight.w700,
+              fontFamily: 'monospace',
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _infoRow(String label, String val, Color col) {
     return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        Text(label,
-            style: const TextStyle(color: Colors.white54, fontSize: 11)),
-        Text(val,
-            style: TextStyle(
-                color: col, fontSize: 11, fontWeight: FontWeight.bold)),
+        Expanded(
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: Color(0xFF71717A), fontSize: 10.5),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          val,
+          style: TextStyle(
+            color: col,
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            fontFamily: 'monospace',
+          ),
+        ),
       ],
     );
   }
@@ -1141,38 +1781,48 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
         padding: const EdgeInsets.only(bottom: 4),
         decoration: BoxDecoration(
           border: Border(
-              bottom: BorderSide(
-                  color: active ? const Color(0xFF00E5A0) : Colors.transparent,
-                  width: 2)),
+            bottom: BorderSide(
+              color: active ? _bull : Colors.transparent,
+              width: 2,
+            ),
+          ),
         ),
-        child: Text(label,
-            style: TextStyle(
-                color: active ? Colors.white : Colors.white54,
-                fontSize: 11,
-                fontWeight: FontWeight.bold)),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: active ? Colors.white : const Color(0xFF71717A),
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
       ),
     );
   }
 
   Widget _orderSideBtn(
-      String label, bool active, Color col, VoidCallback onTap) {
+    String label,
+    bool active,
+    Color col,
+    VoidCallback onTap,
+  ) {
     return Expanded(
       child: GestureDetector(
         onTap: onTap,
         child: Container(
           padding: const EdgeInsets.symmetric(vertical: 8),
           decoration: BoxDecoration(
-            color:
-                active ? col.withValues(alpha: 0.18) : const Color(0xFF141B29),
+            color: active ? col : Colors.transparent,
             borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: active ? col : Colors.transparent),
           ),
           alignment: Alignment.center,
-          child: Text(label,
-              style: TextStyle(
-                  color: active ? col : Colors.white54,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 12)),
+          child: Text(
+            label,
+            style: TextStyle(
+              color: active ? _bgCanvas : const Color(0xFFA1A1AA),
+              fontWeight: FontWeight.w800,
+              fontSize: 12,
+            ),
+          ),
         ),
       ),
     );

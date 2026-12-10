@@ -6,9 +6,19 @@ edition = "2021"
 [dependencies]
 aes-gcm = { version = "0.10", features = ["aes", "alloc"] }
 equinox-key-vault = { path = "../../../crates/key-vault" }
+equinox-payment-ledger = { path = "../../../crates/payment-ledger" }
+eqx-rpc-client = { path = "../../../crates/rpc-client" }
+equinox-signing-dex-mpc = { path = "../../../crates/signing-dex-mpc" }
+hex = "0.4"
 pbkdf2 = "0.12"
 rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 sha2 = "0.10"
 zeroize = { version = "1.7", features = ["alloc"] }
+
+[dev-dependencies]
+bincode = "1.3"
+ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 
 [workspace]

@@ -4,11 +4,11 @@
 // Features: 128-Bit (12-Word) & 256-Bit (24-Word) CSPRNG Entropy, SHA-256 Checksum Bit-Packing,
 // PBKDF2-HMAC-SHA512 Key Stretching, Constant-Time Checksum Verification & RAM Zeroization.
 
+use super::bip39_english::BIP39_ENGLISH_WORDS;
 use crate::crypto::hash::constant_time_eq;
 use pbkdf2::pbkdf2_hmac;
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256, Sha512};
-use std::sync::OnceLock;
 use zeroize::Zeroize;
 
 /// PBKDF2-HMAC-SHA512 রাউন্ড সংখ্যা (BIP-39 স্ট্যান্ডার্ড অনুযায়ী ২,০৪৮ রাউন্ড)
@@ -20,48 +20,10 @@ pub const ENTROPY_BYTES_12_WORDS: usize = 16;
 /// ২৪ শব্দের ফ্রেজের জন্য ৩২ বাইট (২৫৬ বিট) এনট্রপি
 pub const ENTROPY_BYTES_24_WORDS: usize = 32;
 
-/// ৬৪টি মৌলিক ক্রিপ্টোগ্রাফিক রুট শব্দ (ইন্ডেক্স ০..৬৩)
-const ROOT_WORDS: [&str; 64] = [
-    "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract",
-    "absurd", "abuse", "access", "accident", "account", "accuse", "achieve", "acid",
-    "acoustic", "acquire", "across", "act", "action", "actor", "actress", "actual",
-    "adapt", "add", "addict", "address", "adjust", "admit", "adult", "advance",
-    "advice", "aerobic", "affair", "afford", "afraid", "again", "age", "agent",
-    "agree", "ahead", "aim", "air", "airport", "aisle", "alarm", "album",
-    "alcohol", "alert", "alien", "all", "alley", "allow", "almost", "alone",
-    "alpha", "already", "also", "alter", "always", "amateur", "amazing", "among",
-];
-
-/// ৩২টি ফোনেটিক সাফিক্স স্টেম (৬৪ * ৩২ = ২,০৪৮টি সম্পূর্ণ ইউনিক ও দ্ব্যর্থহীন শব্দ তৈরির জন্য)
-const STEM_SUFFIXES: [&str; 32] = [
-    "", "apex", "arc", "atom", "axis", "bolt", "core", "crest",
-    "crypt", "dawn", "drift", "echo", "edge", "flux", "forge", "gate",
-    "glow", "grid", "halo", "helm", "hive", "jade", "knot", "link",
-    "lock", "lynx", "mesh", "mint", "node", "nova", "orb", "peak",
-];
-
-/// মেমোরিতে একবারই ইনিশিয়ালাইজ হওয়া ২,০৪৮টি শব্দের (১১-বিট) ডিটারমিনিস্টিক ডিকশনারি
-fn lexicon_2048() -> &'static Vec<String> {
-    static LEXICON: OnceLock<Vec<String>> = OnceLock::new();
-    LEXICON.get_or_init(|| {
-        let mut words = Vec::with_capacity(2048);
-        for suffix in STEM_SUFFIXES.iter() {
-            for root in ROOT_WORDS.iter() {
-                if suffix.is_empty() {
-                    words.push((*root).to_string());
-                } else {
-                    words.push(format!("{}{}", root, suffix));
-                }
-            }
-        }
-        words
-    })
-}
-
-/// কোনো শব্দ ২,০৪৮ শব্দের তালিকায় থাকলে তার ১১-বিট ইন্ডেক্স (`0..2047`) রিটার্ন করে
+/// কোনো শব্দ স্ট্যান্ডার্ড BIP-39 ইংরেজি তালিকায় থাকলে তার ১১-বিট ইন্ডেক্স (`0..2047`) রিটার্ন করে
 #[inline]
 fn word_to_index(word: &str) -> Option<usize> {
-    lexicon_2048().iter().position(|w| w == word)
+    BIP39_ENGLISH_WORDS.binary_search(&word).ok()
 }
 
 /// ইউজারের দেওয়া ম্নিমোনিক ফ্রেজের অতিরিক্ত স্পেস ও বড় হাতের অক্ষর পরিষ্কার (Canonicalize) করে
@@ -91,32 +53,36 @@ pub fn generate_mnemonic_24() -> Result<String, String> {
     result
 }
 
-/// ১৬-বাইট (১২৮-বিট) অথবা ৩২-বাইট (২৫৬-বিট) র‍্যান্ডম এনট্রপি থেকে SHA-256 চেকসামসহ ম্নিমোনিক তৈরি করে
+/// ১৬/২০/২৪/২৮/৩২-বাইট এনট্রপি থেকে স্ট্যান্ডার্ড BIP-39 (SHA-256 চেকসামসহ ১২/১৫/১৮/২১/২৪ শব্দ) ম্নিমোনিক তৈরি করে
 pub fn entropy_to_mnemonic(entropy: &[u8]) -> Result<String, String> {
     let (word_count, checksum_bits) = match entropy.len() {
-        ENTROPY_BYTES_12_WORDS => (12usize, 4usize),
-        ENTROPY_BYTES_24_WORDS => (24usize, 8usize),
+        16 => (12usize, 4usize),
+        20 => (15usize, 5usize),
+        24 => (18usize, 6usize),
+        28 => (21usize, 7usize),
+        32 => (24usize, 8usize),
         other => {
             return Err(format!(
-                "অবৈধ এনট্রপি আকার: {} বাইট (হতে হবে ১৬ বাইট বা ৩২ বাইট)",
+                "অবৈধ এনট্রপি আকার: {} বাইট (হতে হবে ১৬, ২০, ২৪, ২৮ বা ৩২ বাইট)",
                 other
             ))
         }
     };
 
+    let checksum_mask = if checksum_bits == 8 {
+        0xFFu8
+    } else {
+        !((1u8 << (8 - checksum_bits)) - 1)
+    };
+
     // SHA-256 হ্যাশের প্রথম বাইট থেকে চেকসাম বিট সংগ্রহ
     let hash = Sha256::digest(entropy);
-    let checksum_byte = hash[0];
+    let checksum_byte = hash[0] & checksum_mask;
 
     let mut bit_buffer = vec![0u8; entropy.len() + 1];
     bit_buffer[..entropy.len()].copy_from_slice(entropy);
-    bit_buffer[entropy.len()] = if checksum_bits == 4 {
-        checksum_byte & 0xF0
-    } else {
-        checksum_byte
-    };
+    bit_buffer[entropy.len()] = checksum_byte;
 
-    let dict = lexicon_2048();
     let mut selected_words = Vec::with_capacity(word_count);
 
     for w in 0..word_count {
@@ -128,24 +94,27 @@ pub fn entropy_to_mnemonic(entropy: &[u8]) -> Result<String, String> {
             let bit_val = (bit_buffer[byte_pos] >> bit_in_byte) & 1;
             idx = (idx << 1) | (bit_val as usize);
         }
-        selected_words.push(dict[idx].as_str());
+        selected_words.push(BIP39_ENGLISH_WORDS[idx]);
     }
 
     bit_buffer.zeroize();
     Ok(selected_words.join(" "))
 }
 
-/// ম্নিমোনিক ফ্রেজের শব্দসংখ্যা, অভিধানের বৈধতা এবং SHA-256 চেকসাম বিট যাচাই করে
+/// স্ট্যান্ডার্ড BIP-39 ম্নিমোনিক ফ্রেজের শব্দসংখ্যা, ইংরেজি অভিধানের বৈধতা এবং SHA-256 চেকসাম বিট যাচাই করে
 pub fn validate_mnemonic(mnemonic_phrase: &str) -> Result<(), String> {
     let normalized = normalize_phrase(mnemonic_phrase);
     let words: Vec<&str> = normalized.split_whitespace().collect();
 
     let (entropy_len, checksum_bits) = match words.len() {
-        12 => (ENTROPY_BYTES_12_WORDS, 4usize),
-        24 => (ENTROPY_BYTES_24_WORDS, 8usize),
+        12 => (16usize, 4usize),
+        15 => (20usize, 5usize),
+        18 => (24usize, 6usize),
+        21 => (28usize, 7usize),
+        24 => (32usize, 8usize),
         other => {
             return Err(format!(
-                "রিকভারি ফ্রেজে ঠিক ১২টি বা ২৪টি শব্দ থাকতে হবে, পাওয়া গেছে: {}টি",
+                "স্ট্যান্ডার্ড BIP-39 ফ্রেজে ১২, ১৫, ১৮, ২১ বা ২৪টি শব্দ থাকতে হবে, পাওয়া গেছে: {}টি",
                 other
             ))
         }
@@ -155,7 +124,7 @@ pub fn validate_mnemonic(mnemonic_phrase: &str) -> Result<(), String> {
     for (pos, &w) in words.iter().enumerate() {
         let idx = word_to_index(w).ok_or_else(|| {
             format!(
-                "ফ্রেজের #{} নম্বর শব্দটি ('{}') Equinox অভিধানে নেই বা বানান ভুল",
+                "ফ্রেজের #{} নম্বর শব্দটি ('{}') স্ট্যান্ডার্ড BIP-39 ইংরেজি তালিকায় নেই বা বানান ভুল",
                 pos + 1,
                 w
             )
@@ -176,22 +145,22 @@ pub fn validate_mnemonic(mnemonic_phrase: &str) -> Result<(), String> {
 
     let extracted_entropy = &unpacked[..entropy_len];
     let expected_hash = Sha256::digest(extracted_entropy);
-
-    let checksum_ok = if checksum_bits == 4 {
-        let actual_cs = [unpacked[entropy_len] & 0xF0];
-        let expected_cs = [expected_hash[0] & 0xF0];
-        constant_time_eq(&actual_cs, &expected_cs)
+    let checksum_mask = if checksum_bits == 8 {
+        0xFFu8
     } else {
-        let actual_cs = [unpacked[entropy_len]];
-        let expected_cs = [expected_hash[0]];
-        constant_time_eq(&actual_cs, &expected_cs)
+        !((1u8 << (8 - checksum_bits)) - 1)
     };
+
+    let actual_cs = [unpacked[entropy_len] & checksum_mask];
+    let expected_cs = [expected_hash[0] & checksum_mask];
+    let checksum_ok = constant_time_eq(&actual_cs, &expected_cs);
 
     unpacked.zeroize();
 
     if !checksum_ok {
         return Err(
-            "রিকভারি ফ্রেজের SHA-256 চেকসাম মেলেনি! কোনো শব্দ ভুল বা ওলটপালট হয়েছে।".to_string(),
+            "রিকভারি ফ্রেজের BIP-39 SHA-256 চেকসাম মেলেনি! কোনো শব্দ ভুল বা ওলটপালট হয়েছে।"
+                .to_string(),
         );
     }
 
@@ -231,16 +200,38 @@ mod tests {
 
     #[test]
     fn test_all_2048_words_are_strictly_unique_and_lowercase() {
-        let dict = lexicon_2048();
-        assert_eq!(dict.len(), 2048);
+        assert_eq!(BIP39_ENGLISH_WORDS.len(), 2048);
 
-        let unique_set: HashSet<&String> = dict.iter().collect();
-        assert_eq!(unique_set.len(), 2048, "Every single word in 2048 lexicon must be unique");
+        let unique_set: HashSet<&str> = BIP39_ENGLISH_WORDS.iter().copied().collect();
+        assert_eq!(unique_set.len(), 2048, "Every single word in BIP-39 English list must be unique");
 
-        for w in dict {
+        for w in BIP39_ENGLISH_WORDS {
             assert!(!w.is_empty());
             assert!(w.chars().all(|c| c.is_ascii_lowercase()));
         }
+
+        // Verify official BIP-39 English standard vectors (not synthetic words)
+        assert_eq!(BIP39_ENGLISH_WORDS[0], "abandon");
+        assert_eq!(BIP39_ENGLISH_WORDS[2047], "zoo");
+        assert!(word_to_index("abandonapex").is_none());
+
+        let zero_12 = entropy_to_mnemonic(&[0u8; 16]).unwrap();
+        assert_eq!(
+            zero_12,
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+        );
+        let zero_24 = entropy_to_mnemonic(&[0u8; 32]).unwrap();
+        assert_eq!(
+            zero_24,
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"
+        );
+
+        // Official BIP-39 vector seed check with "TREZOR" passphrase
+        let seed_trezor = mnemonic_to_seed(&zero_12, Some("TREZOR")).unwrap();
+        assert_eq!(
+            hex::encode(seed_trezor),
+            "c55257c360c07c72029aebc1b53c05ed0362ada38ead3e3e9efa3708e53495531f09a6987599d18264c1e1c92f2cf141630c7a3c4ab7c81b2f001698e7463b04"
+        );
     }
 
     #[test]

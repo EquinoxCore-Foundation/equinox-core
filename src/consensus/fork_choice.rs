@@ -195,7 +195,7 @@ impl ForkResolver {
         }
     }
 
-    fn ancestor_at_height(
+    pub fn ancestor_at_height(
         &self,
         mut cursor_hash: Hash256,
         target_height: u64,
@@ -215,15 +215,31 @@ impl ForkResolver {
         }
     }
 
-    pub fn add_candidate_header(
+    pub fn recent_headers_for_parent(&self, mut cursor_hash: Hash256, count: usize) -> Vec<BlockHeader> {
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let Some(node) = self.blocks_by_hash.get(&cursor_hash) else {
+                break;
+            };
+            out.push(node.header.clone());
+            if node.header.height == 0 {
+                break;
+            }
+            cursor_hash = node.header.prev_block_hash;
+        }
+        out.reverse();
+        out
+    }
+
+    fn insert_validated_candidate_header(
         &mut self,
         header: BlockHeader,
-    ) -> Result<Option<ReorgPlan>, String> {
+    ) -> Result<(Hash256, u128, Option<ReorgPlan>), String> {
         self.sync_direct_header_insertions()?;
 
         let block_hash = header.hash();
-        if self.blocks_by_hash.contains_key(&block_hash) {
-            return Ok(None);
+        if let Some(existing) = self.blocks_by_hash.get(&block_hash) {
+            return Ok((block_hash, existing.cumulative_work, None));
         }
 
         if header.height <= self.finalized_height && header.height != 0 {
@@ -306,16 +322,29 @@ impl ForkResolver {
                 && block_hash < current_best.block_hash);
 
         if !wins_fork_choice {
-            return Ok(None);
+            return Ok((block_hash, new_cum_work, None));
         }
 
         let reorg_plan = self.compute_reorg_plan(current_best.block_hash, block_hash)?;
+        Ok((block_hash, new_cum_work, Some(reorg_plan)))
+    }
+
+    pub fn add_candidate_header(
+        &mut self,
+        header: BlockHeader,
+    ) -> Result<Option<ReorgPlan>, String> {
+        let header_height = header.height;
+        let (block_hash, new_cum_work, plan_opt) =
+            self.insert_validated_candidate_header(header)?;
+        let Some(reorg_plan) = plan_opt else {
+            return Ok(None);
+        };
         if !reorg_plan.disconnected_hashes.is_empty() {
             self.blocks_by_hash.remove(&block_hash);
-            if let Some(hashes) = self.hashes_by_height.get_mut(&header.height) {
+            if let Some(hashes) = self.hashes_by_height.get_mut(&header_height) {
                 hashes.retain(|hash| hash != &block_hash);
                 if hashes.is_empty() {
-                    self.hashes_by_height.remove(&header.height);
+                    self.hashes_by_height.remove(&header_height);
                 }
             }
             return Err(
@@ -325,6 +354,49 @@ impl ForkResolver {
         }
         self.apply_reorg_plan(&reorg_plan, block_hash, new_cum_work);
         Ok(Some(reorg_plan))
+    }
+
+    /// Validates and stages a candidate header (including side-fork headers).
+    /// Linear tip extensions are applied immediately; competing forks with disconnected blocks
+    /// return `Ok(Some(plan))` without altering the canonical tip until `commit_reorg_plan` is called.
+    pub fn stage_candidate_header(
+        &mut self,
+        header: BlockHeader,
+    ) -> Result<Option<ReorgPlan>, String> {
+        let (block_hash, new_cum_work, plan_opt) =
+            self.insert_validated_candidate_header(header)?;
+        let Some(reorg_plan) = plan_opt else {
+            return Ok(None);
+        };
+        if reorg_plan.disconnected_hashes.is_empty() {
+            self.apply_reorg_plan(&reorg_plan, block_hash, new_cum_work);
+        }
+        Ok(Some(reorg_plan))
+    }
+
+    /// Activates a previously staged `ReorgPlan` after UTXO rollback & replay have succeeded.
+    pub fn commit_reorg_plan(&mut self, plan: &ReorgPlan) -> Result<(), String> {
+        let new_tip_hash = *plan
+            .connected_hashes
+            .last()
+            .ok_or_else(|| "Cannot commit empty reorg plan".to_string())?;
+        let new_tip_node = self
+            .blocks_by_hash
+            .get(&new_tip_hash)
+            .ok_or_else(|| "New fork tip missing from block tree".to_string())?
+            .clone();
+        if plan.common_ancestor_height < self.finalized_height {
+            return Err("Reorg rejected: fork attempts to revert finalized checkpoint".to_string());
+        }
+        if (plan.disconnected_hashes.len() as u64) > MAX_ALLOWED_REORG_DEPTH {
+            return Err(format!(
+                "Reorg depth ({}) exceeds MAX_ALLOWED_REORG_DEPTH ({})",
+                plan.disconnected_hashes.len(),
+                MAX_ALLOWED_REORG_DEPTH
+            ));
+        }
+        self.apply_reorg_plan(plan, new_tip_hash, new_tip_node.cumulative_work);
+        Ok(())
     }
 
     pub fn append_to_main_chain(&mut self, header: BlockHeader) -> Result<(), String> {
@@ -650,5 +722,50 @@ mod tests {
             .submit_signed_bft_vote(1, h1_a.hash(), val1.public_key(), &sig_a)
             .unwrap());
         assert_eq!(resolver.finalized_height, 1);
+    }
+
+    #[test]
+    fn test_stage_and_commit_competing_fork_with_higher_cumulative_work() {
+        let addr = derive_deterministic_genesis_address("GENESIS");
+        let mut genesis = Block::genesis(&addr, &addr, &addr, &addr);
+        genesis.mine(Some(100_000));
+        let gen_hash = genesis.hash();
+        let diff = genesis.header.difficulty_target;
+
+        let mut resolver = ForkResolver::new(genesis.header.clone());
+
+        let h1_a = make_mined_header(1, gen_hash, diff, 1_729_468_815, 100);
+        let h1_b = make_mined_header(1, gen_hash, diff, 1_729_468_816, 200);
+        assert!(resolver.stage_candidate_header(h1_a.clone()).unwrap().is_some());
+
+        // h1_b either loses tie-break (None) or wins tie-break immediately; ensure we test a 2-block overtaking fork
+        let (canonical_h1, fork_h1) = if h1_b.hash() < h1_a.hash() {
+            // Reset so h1_a is canonical with lower hash, and h1_b loses tie-break
+            let mut r2 = ForkResolver::new(genesis.header.clone());
+            r2.stage_candidate_header(h1_b.clone()).unwrap();
+            resolver = r2;
+            (h1_b, h1_a)
+        } else {
+            (h1_a, h1_b)
+        };
+
+        assert!(resolver.stage_candidate_header(fork_h1.clone()).unwrap().is_none());
+        assert_eq!(resolver.current_state().tip_hash, canonical_h1.hash());
+
+        let fork_h2 = make_mined_header(2, fork_h1.hash(), diff, 1_729_468_830, 300);
+        let plan = resolver
+            .stage_candidate_header(fork_h2.clone())
+            .unwrap()
+            .expect("2-block fork must produce reorg plan");
+        assert_eq!(plan.disconnected_hashes, vec![canonical_h1.hash()]);
+        assert_eq!(plan.connected_hashes, vec![fork_h1.hash(), fork_h2.hash()]);
+        // Tip remains on canonical_h1 until commit_reorg_plan
+        assert_eq!(resolver.current_state().tip_hash, canonical_h1.hash());
+
+        resolver.commit_reorg_plan(&plan).unwrap();
+        assert_eq!(resolver.current_state().tip_hash, fork_h2.hash());
+        assert_eq!(resolver.current_state().height, 2);
+        assert_eq!(resolver.headers_by_height.get(&1).unwrap().hash(), fork_h1.hash());
+        assert_eq!(resolver.headers_by_height.get(&2).unwrap().hash(), fork_h2.hash());
     }
 }

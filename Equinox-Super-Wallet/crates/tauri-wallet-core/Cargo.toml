@@ -10,5 +10,3 @@ pbkdf2 = "0.12"
 rand = "0.8"
 sha2 = "0.10"
 zeroize = { version = "1.7", features = ["alloc"] }
-
-[workspace]

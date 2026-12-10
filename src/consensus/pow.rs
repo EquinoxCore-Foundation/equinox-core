@@ -115,21 +115,30 @@ impl ProofOfWorkEngine {
             }
         }
 
-        // ২. লিডিং-জিরো বিট মোডে (`1..=256`) ২৫৬-বিট ASERT অনুপাত অনুযায়ী বিট ডিফিকাল্টি সমন্বয়
+        // ২. লিডিং-জিরো বিট মোডে (`1..=256`) অ্যাঙ্করের difficulty_target থেকে ২৫৬-বিট ASERT অনুপাত অনুযায়ী বিট ডিফিকাল্টি সমন্বয়
         let current_diff = current_header
             .difficulty_target
             .clamp(MIN_DIFFICULTY_BITS, MAX_DIFFICULTY_BITS);
-        let Ok(anchor_t256) = TargetU256::from_leading_zero_bits(current_diff) else {
+        let anchor_diff = anchor
+            .difficulty_target
+            .clamp(MIN_DIFFICULTY_BITS, MAX_DIFFICULTY_BITS);
+        let Ok(anchor_t256) = TargetU256::from_leading_zero_bits(anchor_diff) else {
             return current_diff;
         };
-        let Ok(next_t256) = AsertDifficultyEngine::calculate_next_asert_target_256(
+        let min_t256 = TargetU256::from_leading_zero_bits(MAX_DIFFICULTY_BITS)
+            .unwrap_or(TargetU256::ONE);
+        let max_t256 = TargetU256::from_leading_zero_bits(MIN_DIFFICULTY_BITS)
+            .unwrap_or(TargetU256::MAX);
+        let Ok(next_t256) = AsertDifficultyEngine::calculate_next_asert_target_256_with_bounds(
             &anchor_t256,
             anchor.height,
             anchor.timestamp,
             current_header.height,
             current_header.timestamp,
+            min_t256,
+            max_t256,
         ) else {
-            return current_diff;
+            return anchor_diff;
         };
 
         let half_anchor = anchor_t256.shr_bits(1);
@@ -138,17 +147,35 @@ impl ProofOfWorkEngine {
             .unwrap_or(TargetU256::MAX);
 
         if next_t256 <= half_anchor {
-            current_diff
-                .checked_add(1)
-                .unwrap_or(MAX_DIFFICULTY_BITS)
+            let mut steps = 1u32;
+            while anchor_diff + steps < MAX_DIFFICULTY_BITS {
+                let next_step_target = anchor_t256.shr_bits(steps + 1);
+                if next_step_target.is_zero() || next_t256 > next_step_target {
+                    break;
+                }
+                steps += 1;
+            }
+            anchor_diff
+                .saturating_add(steps)
                 .min(MAX_DIFFICULTY_BITS)
         } else if next_t256 >= double_anchor {
-            current_diff
-                .checked_sub(1)
-                .unwrap_or(MIN_DIFFICULTY_BITS)
+            let mut steps = 1u32;
+            let mut doubled = double_anchor;
+            while anchor_diff.saturating_sub(steps) > MIN_DIFFICULTY_BITS {
+                let Some(next_double) = doubled.checked_add(&doubled) else {
+                    break;
+                };
+                if next_t256 < next_double {
+                    break;
+                }
+                doubled = next_double;
+                steps += 1;
+            }
+            anchor_diff
+                .saturating_sub(steps)
                 .max(MIN_DIFFICULTY_BITS)
         } else {
-            current_diff
+            anchor_diff
         }
     }
 
@@ -250,5 +277,44 @@ mod tests {
         assert_eq!(mtp, 1_000 + 6 * 15);
         assert!(ProofOfWorkEngine::validate_block_timestamp(mtp, &headers, 2_000).is_err());
         assert!(ProofOfWorkEngine::validate_block_timestamp(mtp + 1, &headers, 2_000).is_ok());
+        assert!(ProofOfWorkEngine::validate_block_timestamp(2_000 + MAX_FUTURE_BLOCK_TIME_SECS + 1, &headers, 2_000).is_err());
+
+        // 4. Verify ASERT uses anchor.difficulty_target rather than drifting on current_header.difficulty_target
+        let anchor_hdr = BlockHeader {
+            version: 1,
+            height: 0,
+            prev_block_hash: ZERO_HASH,
+            merkle_root: ZERO_HASH,
+            timestamp: 1_000_000,
+            difficulty_target: 4,
+            nonce: 0,
+        };
+        let steady_parent = BlockHeader {
+            version: 1,
+            height: 10,
+            prev_block_hash: ZERO_HASH,
+            merkle_root: ZERO_HASH,
+            timestamp: 1_000_000 + 10 * TARGET_BLOCK_TIME_SECS,
+            difficulty_target: 6, // even if parent differed, anchor target governs steady-state window
+            nonce: 0,
+        };
+        assert_eq!(
+            ProofOfWorkEngine::calculate_next_difficulty(&steady_parent, Some(&anchor_hdr)),
+            4
+        );
+
+        let fast_parent = BlockHeader {
+            version: 1,
+            height: 10,
+            prev_block_hash: ZERO_HASH,
+            merkle_root: ZERO_HASH,
+            timestamp: 1_000_000 + 10 * TARGET_BLOCK_TIME_SECS - (ASERT_HALF_LIFE_SECS as u64),
+            difficulty_target: 4,
+            nonce: 0,
+        };
+        assert_eq!(
+            ProofOfWorkEngine::calculate_next_difficulty(&fast_parent, Some(&anchor_hdr)),
+            5
+        );
     }
 }

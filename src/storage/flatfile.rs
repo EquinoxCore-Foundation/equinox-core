@@ -119,7 +119,32 @@ impl FlatFileStorage {
     /// ফাইল নম্বর অনুযায়ী ফাইলের নাম তৈরি করে (যেমন: `0` -> `blk00000.dat`)
     #[inline]
     pub fn blk_file_path(&self, file_index: u32) -> PathBuf {
-        self.data_dir.join(format!("blk{:05}.dat", file_index))
+        Self::blk_file_path_in(&self.data_dir, file_index)
+    }
+
+    #[inline]
+    pub fn blk_file_path_in(data_dir: &Path, file_index: u32) -> PathBuf {
+        data_dir.join(format!("blk{:05}.dat", file_index))
+    }
+
+    #[inline]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    #[inline]
+    pub fn magic_bytes(&self) -> [u8; 4] {
+        self.magic_bytes
+    }
+
+    #[inline]
+    pub fn get_block_location_by_height(&self, height: u64) -> Option<BlockDiskLocation> {
+        self.height_index.get(&height).cloned()
+    }
+
+    #[inline]
+    pub fn get_block_location_by_hash(&self, block_hash: &Hash256) -> Option<BlockDiskLocation> {
+        self.hash_index.get(block_hash).cloned()
     }
 
     /// পেলোড সাইজ নিরাপদ সীমার ভেতরে আছে কি না তা পরীক্ষা করে (OOM Crash Guard)
@@ -248,9 +273,18 @@ impl FlatFileStorage {
 
     /// ডিস্কের নির্দিষ্ট লোকেশন (`BlockDiskLocation`) থেকে সরাসরি সিক করে ব্লক রিড ও যাচাই করে
     pub fn read_block_at(&self, loc: &BlockDiskLocation) -> Result<Block, StorageError> {
+        Self::read_block_from_dir(&self.data_dir, self.magic_bytes, loc)
+    }
+
+    /// Mutex লক না ধরেই ডিস্ক থেকে সরাসরি O(1) অফসেটে ব্লক রিড ও চেকসাম যাচাই করে
+    pub fn read_block_from_dir(
+        data_dir: &Path,
+        magic_bytes: [u8; 4],
+        loc: &BlockDiskLocation,
+    ) -> Result<Block, StorageError> {
         Self::validate_payload_size(loc.payload_size)?;
 
-        let file_path = self.blk_file_path(loc.file_index);
+        let file_path = Self::blk_file_path_in(data_dir, loc.file_index);
         let mut file = File::open(file_path)?;
 
         // পুরো ফাইল না পড়ে সরাসরি কাঙ্ক্ষিত বাইট অফসেটে চলে যায় (O(1) Seek)
@@ -260,7 +294,7 @@ impl FlatFileStorage {
         file.read_exact(&mut header_buf)?;
 
         // ১. কনস্ট্যান্ট-টাইমে নেটওয়ার্ক ম্যাজিক বাইটস যাচাই
-        if !constant_time_eq(&header_buf[0..4], &self.magic_bytes) {
+        if !constant_time_eq(&header_buf[0..4], &magic_bytes) {
             return Err(StorageError::InvalidMagicBytes);
         }
 
@@ -444,6 +478,11 @@ impl FlatFileStorage {
             }
         }
         false
+    }
+
+    /// রিঅর্গ হলে নতুন টিপের উপরের পরিত্যক্ত হাইটগুলো ক্যানোনিকাল হাইট ইনডেক্স থেকে সরিয়ে দেয়
+    pub fn remove_canonical_heights_above(&mut self, max_height: u64) {
+        self.height_index.retain(|&h, _| h <= max_height);
     }
 
     /// ডিস্কে বর্তমানে মোট কতটি ব্লক সংরক্ষিত আছে

@@ -1,16 +1,17 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use equinox_consensus::{
-    calculate_block_subsidy, AsertConfig, BftFinalityGuard, U256, ATOMIC_UNITS_PER_EQX,
-    CHAIN_ID_MAINNET, GENESIS_PREMINE_ATOMIC, MAX_SUPPLY_ATOMIC,
+    calculate_block_subsidy, validate_block_timestamp, AsertConfig, BftFinalityGuard, U256,
+    ATOMIC_UNITS_PER_EQX, CHAIN_ID_MAINNET, GENESIS_PREMINE_ATOMIC, MAX_SUPPLY_ATOMIC,
+    MEDIAN_TIME_PAST_WINDOW,
 };
 use equinox_crypto::address::{
     decode_and_verify_address, encode_from_hash160, encode_mainnet_address,
@@ -22,14 +23,12 @@ use equinox_network::protocol::WireMessage;
 use equinox_network::transport::{NodeStaticKey, MAINNET_PROLOGUE};
 use equinox_storage::engine::UtxoStorageEngine;
 use equinox_storage::types::{OutPoint, UtxoEntry, WriteBatch};
-use equinox_wallet::mnemonic::mnemonic_to_seed;
-use equinox_wallet::slip10::{equinox_hd_path, Slip10Key};
 use sha2::{Digest, Sha256};
 
 use crate::block::FullBlock;
 use crate::genesis::{
-    build_mainnet_genesis_batch, to_hex, GenesisVaultSpec, DEVELOPER_VAULT_ATOMIC,
-    FOUNDER_VAULT_ATOMIC, LIQUIDITY_VAULT_ATOMIC, MARKETING_VAULT_ATOMIC,
+    build_mainnet_genesis_batch, public_testnet_genesis_vault_spec, to_hex,
+    DEVELOPER_VAULT_ATOMIC, FOUNDER_VAULT_ATOMIC, LIQUIDITY_VAULT_ATOMIC, MARKETING_VAULT_ATOMIC,
 };
 use crate::mempool::{Mempool, DEFAULT_MAX_MEMPOOL_TXS, DEFAULT_MIN_FEE_ATOMIC};
 use crate::script::{
@@ -167,8 +166,11 @@ pub fn now_millis() -> u64 {
         .as_millis() as u64
 }
 
+const SAVED_BLOCK_MAGIC: [u8; 4] = *b"EQXB";
+const MAX_SAVED_BLOCK_BYTES: usize = 32 * 1024 * 1024;
+
 fn load_saved_blocks(path: &Path) -> Vec<FullBlock> {
-    let mut file = match File::open(path) {
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(f) => f,
         Err(_) => return Vec::new(),
     };
@@ -179,32 +181,70 @@ fn load_saved_blocks(path: &Path) -> Vec<FullBlock> {
     let mut out = Vec::new();
     let mut offset = 0usize;
     while offset + 4 <= raw.len() {
-        let len = u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap()) as usize;
-        offset += 4;
-        if len == 0 || offset + len > raw.len() {
-            break;
-        }
-        match FullBlock::decode_bytes(&raw[offset..offset + len]) {
-            Ok(blk) => {
-                out.push(blk);
-                offset += len;
+        if raw.len() >= offset + 12 && &raw[offset..offset + 4] == &SAVED_BLOCK_MAGIC {
+            let len = u32::from_le_bytes(raw[offset + 4..offset + 8].try_into().unwrap()) as usize;
+            let stored_crc = u32::from_le_bytes(raw[offset + 8..offset + 12].try_into().unwrap());
+            if len == 0 || len > MAX_SAVED_BLOCK_BYTES || offset + 12 + len > raw.len() {
+                break;
             }
-            Err(_) => break,
+            let payload = &raw[offset + 12..offset + 12 + len];
+            if crc32fast::hash(payload) != stored_crc {
+                break;
+            }
+            match FullBlock::decode_bytes(payload) {
+                Ok(blk) => {
+                    out.push(blk);
+                    offset += 12 + len;
+                }
+                Err(_) => break,
+            }
+        } else {
+            // Backward-compatible legacy unframed read
+            let len = u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap()) as usize;
+            if len == 0 || len > MAX_SAVED_BLOCK_BYTES || offset + 4 + len > raw.len() {
+                break;
+            }
+            match FullBlock::decode_bytes(&raw[offset + 4..offset + 4 + len]) {
+                Ok(blk) => {
+                    out.push(blk);
+                    offset += 4 + len;
+                }
+                Err(_) => break,
+            }
         }
+    }
+    if offset < raw.len() {
+        let _ = file.set_len(offset as u64);
+        let _ = file.sync_data();
     }
     out
 }
 
 fn append_saved_block(path: &Path, blk: &FullBlock) -> Result<(), String> {
     let encoded = blk.encode_bytes();
+    if encoded.len() > MAX_SAVED_BLOCK_BYTES {
+        return Err("Encoded block exceeds maximum saved block size".to_string());
+    }
+    let crc = crc32fast::hash(&encoded);
+
+    let mut frame = Vec::with_capacity(12 + encoded.len());
+    frame.extend_from_slice(&SAVED_BLOCK_MAGIC);
+    frame.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&crc.to_le_bytes());
+    frame.extend_from_slice(&encoded);
+
     let mut file = OpenOptions::new()
         .create(true)
-        .append(true)
+        .read(true)
+        .write(true)
         .open(path)
         .map_err(|e| format!("Failed to open block store: {}", e))?;
-    file.write_all(&(encoded.len() as u32).to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    file.write_all(&encoded).map_err(|e| e.to_string())?;
+    let start_len = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    if let Err(e) = file.write_all(&frame).and_then(|_| file.sync_data()) {
+        let _ = file.set_len(start_len);
+        let _ = file.sync_data();
+        return Err(e.to_string());
+    }
     Ok(())
 }
 
@@ -221,26 +261,8 @@ impl NodeState {
             );
         }
 
-        let testnet_phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let seed = mnemonic_to_seed(testnet_phrase, "EquinoxTestnetGenesis9333")
-            .map_err(|_| "Testnet genesis seed derivation failed".to_string())?;
-
-        let mut vault_addrs = Vec::with_capacity(4);
-        for idx in 0..4u32 {
-            let path = equinox_hd_path(idx, 0, 0).map_err(|_| "Invalid HD path".to_string())?;
-            let k = Slip10Key::derive_path(&*seed, &path)
-                .map_err(|_| "SLIP-0010 derivation failed".to_string())?;
-            vault_addrs.push(k.mainnet_address());
-        }
-
         let genesis_ts = 1_795_000_000u64;
-        let spec = GenesisVaultSpec {
-            founder_address: vault_addrs[0].clone(),
-            liquidity_address: vault_addrs[1].clone(),
-            developer_address: vault_addrs[2].clone(),
-            marketing_address: vault_addrs[3].clone(),
-            timestamp_utc: genesis_ts,
-        };
+        let spec = public_testnet_genesis_vault_spec(genesis_ts);
         let genesis = build_mainnet_genesis_batch(&spec)?;
 
         let wal_ref = wal_path.as_ref();
@@ -278,15 +300,15 @@ impl NodeState {
             }
         };
 
-        let dao_address = vault_addrs[2].clone();
+        let dao_address = spec.developer_address.clone();
         let dao_h160 = decode_and_verify_address(&dao_address)
             .map_err(|_| "Invalid DAO treasury address".to_string())?;
 
         let mut balances = HashMap::new();
-        balances.insert(vault_addrs[0].clone(), FOUNDER_VAULT_ATOMIC);
-        balances.insert(vault_addrs[1].clone(), LIQUIDITY_VAULT_ATOMIC);
-        balances.insert(vault_addrs[2].clone(), DEVELOPER_VAULT_ATOMIC);
-        balances.insert(vault_addrs[3].clone(), MARKETING_VAULT_ATOMIC);
+        balances.insert(spec.founder_address.clone(), FOUNDER_VAULT_ATOMIC);
+        balances.insert(spec.liquidity_address.clone(), LIQUIDITY_VAULT_ATOMIC);
+        balances.insert(spec.developer_address.clone(), DEVELOPER_VAULT_ATOMIC);
+        balances.insert(spec.marketing_address.clone(), MARKETING_VAULT_ATOMIC);
         balances.entry(miner_address.clone()).or_insert(0);
 
         let mut asert = AsertConfig::default();
@@ -528,6 +550,16 @@ impl NodeState {
             return Err("Block pre-state_root mismatch".to_string());
         }
 
+        let mut recent_timestamps: Vec<u64> = self
+            .recent_blocks
+            .iter()
+            .rev()
+            .take(MEDIAN_TIME_PAST_WINDOW)
+            .map(|b| b.timestamp)
+            .collect();
+        recent_timestamps.reverse();
+        validate_block_timestamp(block.timestamp, &recent_timestamps, now_secs())?;
+
         let block_hash = block.pow_hash();
         if !U256::meets_target(block_hash, self.current_target) {
             return Err("Block Proof-of-Work fails current ASERT target".to_string());
@@ -761,5 +793,132 @@ impl NodeState {
         let whole = atomic / ATOMIC_UNITS_PER_EQX;
         let frac = atomic % ATOMIC_UNITS_PER_EQX;
         format!("{}.{:08}", whole, frac)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_saved_blocks_crc32_and_corrupt_tail_healing() {
+        let path = std::env::temp_dir().join(format!(
+            "eqx_runtime_crc32_heal_{}.blocks",
+            now_millis()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let b1 = FullBlock {
+            height: 1,
+            prev_hash: [0x11u8; 32],
+            state_root: [0x22u8; 32],
+            miner_h160: [0x33u8; 20],
+            timestamp: 1_700_000_001,
+            nonce: 42,
+            txs: vec![],
+        };
+        let b2 = FullBlock {
+            height: 2,
+            prev_hash: [0x44u8; 32],
+            state_root: [0x55u8; 32],
+            miner_h160: [0x33u8; 20],
+            timestamp: 1_700_000_031,
+            nonce: 99,
+            txs: vec![],
+        };
+
+        append_saved_block(&path, &b1).expect("append b1");
+        let valid_after_b1 = std::fs::metadata(&path).unwrap().len();
+        append_saved_block(&path, &b2).expect("append b2");
+        let valid_after_b2 = std::fs::metadata(&path).unwrap().len();
+
+        let loaded = load_saved_blocks(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].height, 1);
+        assert_eq!(loaded[1].height, 2);
+
+        // Append partial / bad-CRC tail frame to simulate power cut
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"EQXB\x20\x00\x00\x00\xde\xad\xbe\xefpartial").unwrap();
+            f.sync_data().unwrap();
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() > valid_after_b2);
+
+        let healed = load_saved_blocks(&path);
+        assert_eq!(healed.len(), 2);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            valid_after_b2,
+            "corrupt trailing tail must be truncated with set_len"
+        );
+
+        // Corrupt a payload byte inside block #2 and verify CRC32 truncates cleanly back to block #1
+        {
+            let mut bytes = std::fs::read(&path).unwrap();
+            let last_idx = bytes.len() - 1;
+            bytes[last_idx] ^= 0xFF;
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        let healed_crc = load_saved_blocks(&path);
+        assert_eq!(healed_crc.len(), 1);
+        assert_eq!(healed_crc[0].height, 1);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), valid_after_b1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_apply_verified_block_rejects_mtp_and_future_drift() {
+        let wal = std::env::temp_dir().join(format!(
+            "eqx_runtime_mtp_future_{}.wal",
+            now_millis()
+        ));
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(wal.with_extension("blocks"));
+
+        let mut state = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        let prev_hash = state.storage.tip_hash();
+        let state_root = state.storage.compute_state_root();
+        let genesis_ts = state.last_block_timestamp;
+
+        // 1. Time-warp block with timestamp <= MTP-11 (genesis_ts) must be rejected
+        let mut stale_blk = FullBlock {
+            height: 1,
+            prev_hash,
+            state_root,
+            miner_h160: state.miner_h160,
+            timestamp: genesis_ts,
+            nonce: 0,
+            txs: vec![],
+        };
+        while !U256::meets_target(stale_blk.pow_hash(), state.current_target) {
+            stale_blk.nonce = stale_blk.nonce.wrapping_add(1);
+        }
+        let err_mtp = state.apply_verified_block(stale_blk).unwrap_err();
+        assert!(err_mtp.contains("MTP-11"), "unexpected error: {}", err_mtp);
+
+        // 2. Future-drift block beyond MAX_FUTURE_BLOCK_TIME_SECS must be rejected
+        let mut future_blk = FullBlock {
+            height: 1,
+            prev_hash,
+            state_root,
+            miner_h160: state.miner_h160,
+            timestamp: now_secs() + equinox_consensus::MAX_FUTURE_BLOCK_TIME_SECS + 60,
+            nonce: 0,
+            txs: vec![],
+        };
+        while !U256::meets_target(future_blk.pow_hash(), state.current_target) {
+            future_blk.nonce = future_blk.nonce.wrapping_add(1);
+        }
+        let err_future = state.apply_verified_block(future_blk).unwrap_err();
+        assert!(
+            err_future.contains("future drift"),
+            "unexpected error: {}",
+            err_future
+        );
+
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(wal.with_extension("blocks"));
     }
 }

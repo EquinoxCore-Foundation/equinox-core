@@ -2,3 +2,6 @@
 name = "eqx-wallet-engine"
 version = "0.6.0"
 edition = "2021"
+
+[dependencies]
+sha2 = "0.10"

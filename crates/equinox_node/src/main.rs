@@ -30,10 +30,10 @@ use equinox_network::protocol::WireMessage;
 use equinox_network::transport::{NodeStaticKey, NoiseHandshake, MAINNET_PROLOGUE};
 use equinox_storage::engine::UtxoStorageEngine;
 use equinox_storage::types::OutPoint;
-use equinox_wallet::mnemonic::mnemonic_to_seed;
-use equinox_wallet::slip10::{equinox_hd_path, Slip10Key};
 
-use crate::genesis::{build_mainnet_genesis_batch, to_hex, GenesisVaultSpec};
+use crate::genesis::{
+    build_mainnet_genesis_batch, public_testnet_genesis_vault_spec, to_hex, GenesisVaultSpec,
+};
 use crate::miner::spawn_cpu_miner;
 use crate::p2p_tcp::{spawn_outbound_peer, spawn_p2p_listener};
 use crate::rpc_http::spawn_rpc_server;
@@ -44,25 +44,7 @@ use crate::tx::{SignedTransaction, TxOutput};
 fn run_end_to_end_verification() -> Result<(), String> {
     println!("=== Equinox Core (EQX) Mainnet v1.0.0 Full-Stack Verification ===");
 
-    let demo_phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-    let master_seed = mnemonic_to_seed(demo_phrase, "EquinoxMainnetCheck")
-        .map_err(|_| "Mnemonic derivation failed".to_string())?;
-
-    let mut vault_addrs = Vec::with_capacity(4);
-    for account_idx in 0..4u32 {
-        let path = equinox_hd_path(account_idx, 0, 0).map_err(|_| "Invalid HD path".to_string())?;
-        let key = Slip10Key::derive_path(&*master_seed, &path)
-            .map_err(|_| "SLIP-0010 derivation failed".to_string())?;
-        vault_addrs.push(key.mainnet_address());
-    }
-
-    let spec = GenesisVaultSpec {
-        founder_address: vault_addrs[0].clone(),
-        liquidity_address: vault_addrs[1].clone(),
-        developer_address: vault_addrs[2].clone(),
-        marketing_address: vault_addrs[3].clone(),
-        timestamp_utc: 1_795_000_000,
-    };
+    let spec = public_testnet_genesis_vault_spec(1_795_000_000);
     let genesis = build_mainnet_genesis_batch(&spec)?;
 
     let nanos = SystemTime::now()

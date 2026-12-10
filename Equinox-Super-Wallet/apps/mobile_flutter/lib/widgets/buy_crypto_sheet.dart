@@ -203,8 +203,12 @@ class _BuyCryptoSheetState extends State<BuyCryptoSheet> {
                 child: ElevatedButton(
                   onPressed: null,
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF10B981),
-                    foregroundColor: const Color(0xFF070A10),
+                    backgroundColor: const Color(0xFF00E599),
+                    foregroundColor: const Color(0xFF041A12),
+                    disabledBackgroundColor: const Color(0xFF18202B),
+                    disabledForegroundColor: const Color(0xFF94A3B8),
+                    side: const BorderSide(color: Color(0xFF2A3647)),
+                    elevation: 0,
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(14),
                     ),

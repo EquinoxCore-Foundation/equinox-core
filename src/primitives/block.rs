@@ -4,11 +4,11 @@
 // Bit-Level PoW Target Verifier & 6-Byte Short-ID Compact Block Relay Engine.
 
 use crate::config::{
-    Network, NetworkConfig, MAINNET_GENESIS_TIMESTAMP, MAX_BLOCK_SIZE_BYTES,
-    OWNER_TIER1_UNLOCKED_AMOUNT, OWNER_TIER1_UNLOCK_HEIGHT, OWNER_TIER2_LOCKED_AMOUNT,
-    OWNER_TIER2_UNLOCK_HEIGHT, OWNER_TIER3_YEAR4_AMOUNT, OWNER_TIER3_YEAR4_UNLOCK_HEIGHT,
-    OWNER_TIER3_YEAR5_AMOUNT, OWNER_TIER3_YEAR5_UNLOCK_HEIGHT, PREMINE_ECOSYSTEM_RESERVE,
-    PREMINE_EXCHANGE_LIQUIDITY, PREMINE_MARKETING_AND_DEV, PREMINE_SUPPLY,
+    NetworkConfig, MAINNET_GENESIS_TIMESTAMP, MAX_BLOCK_SIZE_BYTES, OWNER_TIER1_UNLOCKED_AMOUNT,
+    OWNER_TIER1_UNLOCK_HEIGHT, OWNER_TIER2_LOCKED_AMOUNT, OWNER_TIER2_UNLOCK_HEIGHT,
+    OWNER_TIER3_YEAR4_AMOUNT, OWNER_TIER3_YEAR4_UNLOCK_HEIGHT, OWNER_TIER3_YEAR5_AMOUNT,
+    OWNER_TIER3_YEAR5_UNLOCK_HEIGHT, PREMINE_ECOSYSTEM_RESERVE, PREMINE_EXCHANGE_LIQUIDITY,
+    PREMINE_MARKETING_AND_DEV, PREMINE_SUPPLY,
 };
 use crate::consensus::asert::TargetU256;
 use crate::consensus::pow::ProofOfWorkEngine;
@@ -17,7 +17,7 @@ use crate::crypto::hash::{
 };
 use crate::crypto::merkle::{compute_merkle_root, has_duplicate_transactions};
 use crate::primitives::transaction::{Transaction, TxOutput};
-use crate::wallet::address::derive_deterministic_genesis_address_for_network;
+use crate::wallet::address::hash160_to_address_for_network;
 use serde::{Deserialize, Serialize};
 
 /// জেনেসিস ব্লকের নির্ধারিত ইউনিক্স টাইমস্ট্যাম্প
@@ -181,6 +181,7 @@ impl Block {
         let genesis_coinbase = Transaction {
             version: 1,
             chain_id: config.chain_id,
+            block_height: Some(0),
             inputs: Vec::new(),
             outputs,
             timestamp: config.genesis_timestamp,
@@ -297,30 +298,14 @@ impl Block {
 }
 
 impl NetworkConfig {
-    /// Derives deterministic vault addresses (`owner`, `liquidity`, `marketing`, `reserve`)
-    /// using network-specific prefixes (`eqx` for Mainnet, `teqx` for Testnet).
+    /// Encodes the configured public genesis vault `Hash160`s (`owner`, `liquidity`, `marketing`, `reserve`)
+    /// using network-specific prefixes (`eqx` for Mainnet, `teqx` for Testnet) without deriving any private keys.
     pub fn genesis_vault_addresses(&self) -> (String, String, String, String) {
-        let prefix = match self.network {
-            Network::Mainnet => "EQX_MAINNET",
-            Network::Testnet => "EQX_TESTNET",
-        };
         (
-            derive_deterministic_genesis_address_for_network(
-                &format!("{}_OWNER_VAULT", prefix),
-                self,
-            ),
-            derive_deterministic_genesis_address_for_network(
-                &format!("{}_EXCHANGE_LIQUIDITY_VAULT", prefix),
-                self,
-            ),
-            derive_deterministic_genesis_address_for_network(
-                &format!("{}_MARKETING_AND_DEV_VAULT", prefix),
-                self,
-            ),
-            derive_deterministic_genesis_address_for_network(
-                &format!("{}_ECOSYSTEM_RESERVE_VAULT", prefix),
-                self,
-            ),
+            hash160_to_address_for_network(&self.genesis_vaults.owner_hash160, self),
+            hash160_to_address_for_network(&self.genesis_vaults.liquidity_hash160, self),
+            hash160_to_address_for_network(&self.genesis_vaults.marketing_hash160, self),
+            hash160_to_address_for_network(&self.genesis_vaults.reserve_hash160, self),
         )
     }
 

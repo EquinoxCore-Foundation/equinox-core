@@ -125,6 +125,12 @@ pub struct SessionTicket {
     pub addresses: MultiChainAccountAddresses,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionSigningChain {
+    EqxNative,
+    Evm,
+}
+
 /// র‍্যামে ডিক্রিপ্টেড সিড বাফার যা Drop হওয়ার সাথে সাথে স্বয়ংক্রিয়ভাবে Zeroize হয়
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct SecretSeedMaterial {
@@ -772,6 +778,69 @@ impl ProductionVaultSessionManager {
     pub fn lock_now(&mut self) {
         self.unlocked_seed = None; // Triggers ZeroizeOnDrop automatically
         self.active_session = None;
+    }
+
+    pub fn active_session(&self) -> Option<&SessionTicket> {
+        self.active_session.as_ref()
+    }
+
+    /// সক্রিয় TOTP/Recovery সেশন যাচাই করে এবং অটো-লক টাইমআউট না পেরোলে সেশন রিফ্রেশ করে।
+    pub fn verify_active_session(
+        &mut self,
+        session_id_hex: &str,
+        current_unix: u64,
+    ) -> Result<SessionTicket, VaultError> {
+        if self.enforce_auto_lock(current_unix) {
+            return Err(VaultError::SessionLocked);
+        }
+        if self.unlocked_seed.is_none() {
+            return Err(VaultError::SessionLocked);
+        }
+        let ticket = self
+            .active_session
+            .as_mut()
+            .ok_or(VaultError::SessionLocked)?;
+        if ticket.session_id_hex != session_id_hex.trim() || current_unix > ticket.expires_at_unix {
+            return Err(VaultError::SessionLocked);
+        }
+        self.last_activity_unix = current_unix;
+        ticket.expires_at_unix = current_unix.saturating_add(SESSION_IDLE_TIMEOUT_SECS);
+        Ok(ticket.clone())
+    }
+
+    /// শুধুমাত্র Rust-এর ভেতরে Zeroizing<[u8; 32]> সাইনিং কি ডেরাইভ করে (কখনোই JS IPC-তে ফেরত দেয় না)।
+    pub fn derive_signing_key_for_session(
+        &mut self,
+        session_id_hex: &str,
+        chain: SessionSigningChain,
+        account_index: u32,
+        current_unix: u64,
+    ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let _ = self.verify_active_session(session_id_hex, current_unix)?;
+        let seed = &self
+            .unlocked_seed
+            .as_ref()
+            .ok_or(VaultError::SessionLocked)?
+            .seed_64;
+        match chain {
+            SessionSigningChain::EqxNative => {
+                let sk = HdWalletEngine::derive_slip10_ed25519(
+                    seed,
+                    &[44, 9333, account_index, 0],
+                )?;
+                Ok(Zeroizing::new(sk.to_bytes()))
+            }
+            SessionSigningChain::Evm => {
+                let h = 0x8000_0000u32;
+                let sk = HdWalletEngine::derive_bip32_secp256k1(
+                    seed,
+                    &[44 | h, 60 | h, 0 | h, 0, account_index],
+                )?;
+                let mut key_bytes = Zeroizing::new([0u8; 32]);
+                key_bytes.copy_from_slice(&sk.to_bytes());
+                Ok(key_bytes)
+            }
+        }
     }
 }
 

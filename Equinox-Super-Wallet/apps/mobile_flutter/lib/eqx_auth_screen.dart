@@ -2,6 +2,7 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:forui/forui.dart';
 import 'eqx_multichain_vault.dart';
 import 'services/social_auth_service.dart';
 import 'services/theme_controller.dart';
@@ -180,31 +181,79 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
     );
   }
 
-  Future<bool?> _confirmReplaceVault(ThemePalette palette) {
-    return showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: palette.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-          side: BorderSide(color: palette.border),
-        ),
-        title: const Text('Replace wallet on this device?'),
-        content: const Text(
-          'This will replace the encrypted wallet currently stored on this device. '
-          'Make sure you have backed up your previous recovery phrase first.',
-          style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 13),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
+  Future<bool?> _confirmReplaceVault(
+    BuildContext dialogContext,
+    ThemePalette palette,
+  ) {
+    return showFDialog<bool>(
+      context: dialogContext,
+      builder: (context, style, animation) => FDialog(
+        animation: animation,
+        constraints: const BoxConstraints(minWidth: 280, maxWidth: 400),
+        builder: (context, style) => Padding(
+          padding: const EdgeInsets.all(22),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF43F5E).withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(9),
+                      border: Border.all(
+                        color: const Color(0xFFF43F5E).withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: const Icon(
+                      Icons.warning_amber_rounded,
+                      color: Color(0xFFF43F5E),
+                      size: 18,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'Replace wallet on this device?',
+                      style: style.titleTextStyle.copyWith(fontSize: 16),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'This will replace the encrypted wallet currently stored on this device. '
+                'Make sure you have backed up your previous recovery phrase first.',
+                style: style.bodyTextStyle.copyWith(fontSize: 13, height: 1.45),
+              ),
+              const SizedBox(height: 20),
+              Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 10,
+                runSpacing: 8,
+                children: [
+                  FButton(
+                    variant: FButtonVariant.outline,
+                    size: FButtonSizeVariant.sm,
+                    mainAxisSize: MainAxisSize.min,
+                    onPress: () => Navigator.pop(context, false),
+                    child: const Text('Cancel'),
+                  ),
+                  FButton(
+                    variant: FButtonVariant.destructive,
+                    size: FButtonSizeVariant.sm,
+                    mainAxisSize: MainAxisSize.min,
+                    onPress: () => Navigator.pop(context, true),
+                    child: const Text('Replace Wallet'),
+                  ),
+                ],
+              ),
+            ],
           ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Replace Wallet'),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -235,7 +284,10 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
     }
   }
 
-  Future<void> _submitCreate(ThemePalette palette) async {
+  Future<void> _submitCreate(
+    BuildContext dialogContext,
+    ThemePalette palette,
+  ) async {
     if (!_seedRevealed || !_isQuizPassed || !_backupAcknowledged) {
       setState(
         () => _error =
@@ -249,9 +301,9 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
     });
     try {
       final hasExisting = await EqxMultiChainVault.hasEncryptedVault();
-      if (!mounted) return;
+      if (!mounted || !dialogContext.mounted) return;
       if (hasExisting) {
-        final replace = await _confirmReplaceVault(palette);
+        final replace = await _confirmReplaceVault(dialogContext, palette);
         if (replace != true || !mounted) return;
       }
 
@@ -277,7 +329,10 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
     }
   }
 
-  Future<void> _submitImport(ThemePalette palette) async {
+  Future<void> _submitImport(
+    BuildContext dialogContext,
+    ThemePalette palette,
+  ) async {
     final phrase = EqxMultiChainVault.normalizeMnemonic(_seedCtrl.text);
     if (!EqxMultiChainVault.isValidMnemonic(phrase)) {
       setState(() => _error = 'Invalid 12-word BIP-39 recovery phrase');
@@ -299,9 +354,9 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
     });
     try {
       final hasExisting = await EqxMultiChainVault.hasEncryptedVault();
-      if (!mounted) return;
+      if (!mounted || !dialogContext.mounted) return;
       if (hasExisting) {
-        final replace = await _confirmReplaceVault(palette);
+        final replace = await _confirmReplaceVault(dialogContext, palette);
         if (replace != true || !mounted) return;
       }
       await EqxMultiChainVault.createVault(
@@ -343,7 +398,10 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
     }
   }
 
-  Future<void> _signInWithPhone(ThemePalette palette) async {
+  Future<void> _signInWithPhone(
+    BuildContext dialogContext,
+    ThemePalette palette,
+  ) async {
     if (_socialBusy) return;
     setState(() {
       _socialBusy = true;
@@ -351,10 +409,11 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
       _error = null;
     });
     try {
-      final phoneNumber = await showDialog<String>(
-        context: context,
-        builder: (context) => _AuthInputDialog(
+      final phoneNumber = await showFDialog<String>(
+        context: dialogContext,
+        builder: (context, _, animation) => _AuthInputDialog(
           palette: palette,
+          animation: animation,
           title: 'Continue with Phone',
           fieldKey: const ValueKey('social-phone-input'),
           hint: 'Phone number with country code',
@@ -366,13 +425,14 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
               : null,
         ),
       );
-      if (phoneNumber == null || !mounted) return;
+      if (phoneNumber == null || !mounted || !dialogContext.mounted) return;
       await _socialAuthService.requestPhoneOtp(phoneNumber);
-      if (!mounted) return;
-      final otp = await showDialog<String>(
-        context: context,
-        builder: (context) => _AuthInputDialog(
+      if (!mounted || !dialogContext.mounted) return;
+      final otp = await showFDialog<String>(
+        context: dialogContext,
+        builder: (context, _, animation) => _AuthInputDialog(
           palette: palette,
+          animation: animation,
           title: 'Verify Phone',
           fieldKey: const ValueKey('social-otp-input'),
           hint: '6-digit OTP',
@@ -415,41 +475,93 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final isTouch = MediaQuery.sizeOf(context).width < 900;
     return ValueListenableBuilder<PremiumSkin>(
       valueListenable: ThemeController.skin,
       builder: (context, skin, _) {
         final palette = ThemeController.paletteFor(skin);
-        return Scaffold(
-          backgroundColor: palette.background,
-          body: SafeArea(
-            child: Center(
-              child: SingleChildScrollView(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 420),
-                  child: Container(
-                    padding: const EdgeInsets.all(24),
-                    decoration: BoxDecoration(
-                      color: palette.surface,
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: palette.border),
-                    ),
-                    child: AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 220),
-                      child: switch (_step) {
-                        _AuthStep.welcome => _buildWelcomeView(palette),
-                        _AuthStep.unlock => _buildUnlockView(palette),
-                        _AuthStep.createCredentials =>
-                          _buildCreateCredentialsView(palette),
-                        _AuthStep.createBackup =>
-                          _buildCreateBackupView(palette),
-                        _AuthStep.importWallet => _buildImportView(palette),
-                      },
+        return FTheme(
+          data: buildEqxForuiTheme(palette, touch: isTouch),
+          child: Scaffold(
+            backgroundColor: palette.background,
+            body: Stack(
+              children: [
+                // Subtle pro exchange terminal ambient glow
+                Positioned(
+                  top: -140,
+                  left: 0,
+                  right: 0,
+                  child: IgnorePointer(
+                    child: Center(
+                      child: Container(
+                        width: 460,
+                        height: 280,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          gradient: RadialGradient(
+                            colors: [
+                              palette.primary.withValues(alpha: 0.14),
+                              Colors.transparent,
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ),
-              ),
+                SafeArea(
+                  child: Center(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                        vertical: 28,
+                      ),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 428),
+                        child: FCard(
+                          clipBehavior: Clip.antiAlias,
+                          style: FCardStyleDelta.delta(
+                            decoration: DecorationDelta.value(
+                              BoxDecoration(
+                                color: palette.surface,
+                                borderRadius: BorderRadius.circular(18),
+                                border: Border.all(color: palette.border),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Colors.black.withValues(alpha: 0.45),
+                                    blurRadius: 28,
+                                    offset: const Offset(0, 12),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Builder(
+                              builder: (themeContext) => AnimatedSwitcher(
+                                duration: const Duration(milliseconds: 220),
+                                child: switch (_step) {
+                                  _AuthStep.welcome =>
+                                    _buildWelcomeView(themeContext, palette),
+                                  _AuthStep.unlock =>
+                                    _buildUnlockView(palette),
+                                  _AuthStep.createCredentials =>
+                                    _buildCreateCredentialsView(palette),
+                                  _AuthStep.createBackup =>
+                                    _buildCreateBackupView(themeContext, palette),
+                                  _AuthStep.importWallet =>
+                                    _buildImportView(themeContext, palette),
+                                },
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
         );
@@ -461,43 +573,82 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
     return Column(
       children: [
         Container(
-          width: 56,
-          height: 56,
+          width: 58,
+          height: 58,
           decoration: BoxDecoration(
-            color: palette.raisedSurface,
-            borderRadius: BorderRadius.circular(14),
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                palette.primary.withValues(alpha: 0.20),
+                palette.raisedSurface,
+              ],
+            ),
+            borderRadius: BorderRadius.circular(15),
             border: Border.all(
-              color: palette.primary.withValues(alpha: 0.45),
+              color: palette.primary.withValues(alpha: 0.50),
               width: 1.2,
             ),
+            boxShadow: [
+              BoxShadow(
+                color: palette.primary.withValues(alpha: 0.14),
+                blurRadius: 18,
+              ),
+            ],
           ),
           alignment: Alignment.center,
           child: Text(
             'EQX',
             style: TextStyle(
               color: palette.primary,
-              fontWeight: FontWeight.w800,
+              fontWeight: FontWeight.w900,
               fontSize: 18,
               letterSpacing: 1.2,
             ),
           ),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 14),
+        FBadge(
+          variant: FBadgeVariant.outline,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: palette.primary,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 6),
+              const Text(
+                'PRO VAULT TERMINAL',
+                style: TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.9,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
         const Text(
           'Equinox Super-Wallet',
           textAlign: TextAlign.center,
           style: TextStyle(
             color: Colors.white,
             fontSize: 22,
-            fontWeight: FontWeight.w700,
-            letterSpacing: -0.3,
+            fontWeight: FontWeight.w800,
+            letterSpacing: -0.4,
           ),
         ),
         const SizedBox(height: 6),
         Text(
           subtitle ?? 'Non-Custodial Layer-1 Vault • Argon2id PoW',
           textAlign: TextAlign.center,
-          style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 13),
+          style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 12.5),
         ),
       ],
     );
@@ -515,44 +666,34 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
       children: [
         Row(
           children: [
-            InkWell(
-              onTap: onBack,
-              borderRadius: BorderRadius.circular(8),
-              child: Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  color: palette.raisedSurface,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: palette.border),
-                ),
-                child: const Icon(
-                  Icons.arrow_back_rounded,
-                  color: Colors.white70,
-                  size: 18,
-                ),
-              ),
+            FButton.icon(
+              variant: FButtonVariant.outline,
+              size: FButtonSizeVariant.sm,
+              semanticsLabel: 'Back',
+              onPress: onBack,
+              child: const Icon(FLucideIcons.arrowLeft, size: 16),
             ),
             const Spacer(),
             if (badge != null)
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                decoration: BoxDecoration(
-                  color: palette.primary.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(
-                    color: palette.primary.withValues(alpha: 0.35),
+              FBadge(
+                variant: FBadgeVariant.secondary,
+                style: FBadgeStyleDelta.delta(
+                  decoration: DecorationDelta.value(
+                    BoxDecoration(
+                      color: palette.primary.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: palette.primary.withValues(alpha: 0.35),
+                      ),
+                    ),
                   ),
-                ),
-                child: Text(
-                  badge,
-                  style: TextStyle(
+                  labelTextStyle: TextStyleDelta.delta(
                     color: palette.primary,
                     fontSize: 11,
-                    fontWeight: FontWeight.w600,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
+                child: Text(badge),
               ),
           ],
         ),
@@ -575,7 +716,47 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
     );
   }
 
-  Widget _buildWelcomeView(ThemePalette palette) {
+  Widget _buildPasswordField({
+    required Key fieldKey,
+    required TextEditingController controller,
+    required String label,
+    required String hint,
+    required bool obscure,
+    required ValueChanged<bool> onObscureChange,
+    TextInputAction textInputAction = TextInputAction.next,
+    ValueChanged<String>? onSubmit,
+  }) {
+    return FTextField.password(
+      key: fieldKey,
+      control: FTextFieldControl.managed(controller: controller),
+      obscureTextControl: FObscureTextControl.lifted(
+        value: obscure,
+        onChange: onObscureChange,
+      ),
+      label: Text(label),
+      hint: hint,
+      textInputAction: textInputAction,
+      onSubmit: onSubmit,
+      prefixBuilder: (context, style, _, variants) => FTextField.prefixIconBuilder(
+        context,
+        style,
+        variants,
+        const Icon(Icons.lock_outline, size: 17),
+      ),
+    );
+  }
+
+  Widget _btnLabel(String text, {TextStyle? style}) {
+    return Flexible(
+      child: Text(
+        text,
+        textAlign: TextAlign.center,
+        style: style,
+      ),
+    );
+  }
+
+  Widget _buildWelcomeView(BuildContext themeContext, ThemePalette palette) {
     return Column(
       key: const ValueKey('step-welcome'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -592,40 +773,51 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
             _featurePill(palette, Icons.hub_outlined, 'Multi-Chain'),
           ],
         ),
-        const SizedBox(height: 28),
-        FilledButton.icon(
-          onPressed: () => _goToStep(_AuthStep.createCredentials),
-          icon: const Icon(Icons.add_circle_outline_rounded, size: 18),
-          label: const Text(
+        const SizedBox(height: 26),
+        FButton(
+          variant: FButtonVariant.primary,
+          size: FButtonSizeVariant.lg,
+          onPress: () => _goToStep(_AuthStep.createCredentials),
+          prefix: const Icon(Icons.add_circle_outline_rounded, size: 18),
+          child: _btnLabel(
             'Create New Wallet',
-            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
           ),
         ),
         const SizedBox(height: 10),
-        OutlinedButton.icon(
-          onPressed: () => _goToStep(_AuthStep.importWallet),
-          icon: const Icon(Icons.key_outlined, size: 18),
-          label: const Text(
+        FButton(
+          variant: FButtonVariant.outline,
+          size: FButtonSizeVariant.lg,
+          onPress: () => _goToStep(_AuthStep.importWallet),
+          prefix: const Icon(Icons.key_outlined, size: 18),
+          child: _btnLabel(
             'Import Existing Wallet',
-            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
           ),
         ),
         if (_hasExistingVault) ...[
-          const SizedBox(height: 12),
-          TextButton(
-            onPressed: () => _goToStep(_AuthStep.unlock),
-            child: Text(
+          const SizedBox(height: 10),
+          FButton(
+            variant: FButtonVariant.ghost,
+            size: FButtonSizeVariant.sm,
+            onPress: () => _goToStep(_AuthStep.unlock),
+            prefix: Icon(Icons.lock_open_rounded, size: 15, color: palette.primary),
+            child: _btnLabel(
               'Unlock existing vault on this device',
-              style: TextStyle(color: palette.primary, fontSize: 13),
+              style: TextStyle(
+                color: palette.primary,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         ],
         if (_socialAuthService.testMode) ...[
           const SizedBox(height: 20),
-          Row(
+          const Row(
             children: [
-              Expanded(child: Divider(color: palette.border)),
-              const Padding(
+              Expanded(child: FDivider()),
+              Padding(
                 padding: EdgeInsets.symmetric(horizontal: 10),
                 child: Text(
                   'TEST MODE QUICK SIGN-IN',
@@ -637,7 +829,7 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
                   ),
                 ),
               ),
-              Expanded(child: Divider(color: palette.border)),
+              Expanded(child: FDivider()),
             ],
           ),
           const SizedBox(height: 12),
@@ -645,8 +837,11 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
             palette: palette,
             label: 'Continue with Google',
             provider: SocialAuthProvider.google,
-            icon: const Icon(Icons.g_mobiledata_rounded,
-                color: Color(0xFF60A5FA), size: 22),
+            icon: const Icon(
+              Icons.g_mobiledata_rounded,
+              color: Color(0xFF60A5FA),
+              size: 22,
+            ),
             onTap: () => _signInWithProvider(SocialAuthProvider.google),
           ),
           const SizedBox(height: 8),
@@ -654,9 +849,12 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
             palette: palette,
             label: 'Continue with Phone (OTP)',
             provider: SocialAuthProvider.phone,
-            icon: const Icon(Icons.sms_outlined,
-                color: Color(0xFF34D399), size: 18),
-            onTap: () => _signInWithPhone(palette),
+            icon: const Icon(
+              Icons.sms_outlined,
+              color: Color(0xFF34D399),
+              size: 18,
+            ),
+            onTap: () => _signInWithPhone(themeContext, palette),
           ),
         ],
         if (_error != null) _buildErrorBanner(_error!),
@@ -673,76 +871,61 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
           palette,
           subtitle: 'Enter your vault password to unlock',
         ),
-        const SizedBox(height: 24),
-        TextField(
-          key: const ValueKey('wallet-password'),
+        const SizedBox(height: 22),
+        _buildPasswordField(
+          fieldKey: const ValueKey('wallet-password'),
           controller: _passwordCtrl,
-          obscureText: _obscurePassword,
-          style: const TextStyle(color: Colors.white, fontSize: 14),
-          onSubmitted: (_) => _walletBusy ? null : _submitUnlock(),
-          decoration: InputDecoration(
-            prefixIcon:
-                const Icon(Icons.lock_outline, color: Colors.white54, size: 19),
-            hintText: 'Vault Password (min 8 characters)',
-            suffixIcon: IconButton(
-              onPressed: () =>
-                  setState(() => _obscurePassword = !_obscurePassword),
-              icon: Icon(
-                _obscurePassword
-                    ? Icons.visibility_outlined
-                    : Icons.visibility_off_outlined,
-                color: Colors.white54,
-                size: 19,
-              ),
-            ),
-          ),
+          label: 'Vault Password',
+          hint: 'Vault Password (min 8 characters)',
+          obscure: _obscurePassword,
+          onObscureChange: (v) => setState(() => _obscurePassword = v),
+          textInputAction: TextInputAction.done,
+          onSubmit: (_) => _walletBusy ? null : _submitUnlock(),
         ),
         if (_error != null) _buildErrorBanner(_error!),
         const SizedBox(height: 18),
-        FilledButton(
-          onPressed: _walletBusy ? null : _submitUnlock,
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              if (_walletBusy) ...[
-                SizedBox(
-                  width: 15,
-                  height: 15,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: palette.onPrimary,
-                  ),
-                ),
-                const SizedBox(width: 9),
-              ],
-              Text(
-                _walletBusy ? 'Unlocking Vault...' : 'Unlock Wallet',
-                style:
-                    const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
-              ),
-            ],
+        FButton(
+          variant: FButtonVariant.primary,
+          size: FButtonSizeVariant.lg,
+          onPress: _walletBusy ? null : _submitUnlock,
+          prefix: _walletBusy
+              ? const FCircularProgress(size: FCircularProgressSizeVariant.xs)
+              : const Icon(Icons.lock_open_rounded, size: 17),
+          child: _btnLabel(
+            _walletBusy ? 'Unlocking Vault...' : 'Unlock Wallet',
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
           ),
         ),
         const SizedBox(height: 18),
-        Divider(color: palette.border),
-        const SizedBox(height: 8),
+        const FDivider(),
+        const SizedBox(height: 10),
         Wrap(
           alignment: WrapAlignment.spaceBetween,
           spacing: 8,
           runSpacing: 4,
           children: [
-            TextButton(
-              onPressed: () => _goToStep(_AuthStep.createCredentials),
+            FButton(
+              variant: FButtonVariant.ghost,
+              size: FButtonSizeVariant.sm,
+              mainAxisSize: MainAxisSize.min,
+              onPress: () => _goToStep(_AuthStep.createCredentials),
               child: const Text(
                 'Create New Wallet',
                 style: TextStyle(color: Color(0xFFA1A1AA), fontSize: 12),
               ),
             ),
-            TextButton(
-              onPressed: () => _goToStep(_AuthStep.importWallet),
+            FButton(
+              variant: FButtonVariant.ghost,
+              size: FButtonSizeVariant.sm,
+              mainAxisSize: MainAxisSize.min,
+              onPress: () => _goToStep(_AuthStep.importWallet),
               child: Text(
                 'Import 12-Word Seed',
-                style: TextStyle(color: palette.primary, fontSize: 12),
+                style: TextStyle(
+                  color: palette.primary,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
           ],
@@ -765,108 +948,69 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
               _goToStep(_hasExistingVault ? _AuthStep.unlock : _AuthStep.welcome),
         ),
         const SizedBox(height: 20),
-        TextField(
-          controller: _nameCtrl,
-          style: const TextStyle(color: Colors.white, fontSize: 14),
-          decoration: const InputDecoration(
-            prefixIcon: Icon(
-              Icons.account_balance_wallet_outlined,
-              color: Colors.white54,
-              size: 19,
-            ),
-            hintText: 'Vault Name (e.g. Personal Vault)',
+        FTextField(
+          control: FTextFieldControl.managed(controller: _nameCtrl),
+          label: const Text('Vault Name'),
+          hint: 'Vault Name (e.g. Personal Vault)',
+          textInputAction: TextInputAction.next,
+          prefixBuilder: (context, style, variants) =>
+              FTextField.prefixIconBuilder(
+            context,
+            style,
+            variants,
+            const Icon(Icons.account_balance_wallet_outlined, size: 17),
           ),
         ),
         const SizedBox(height: 12),
-        TextField(
-          key: const ValueKey('wallet-password'),
+        _buildPasswordField(
+          fieldKey: const ValueKey('wallet-password'),
           controller: _passwordCtrl,
-          obscureText: _obscurePassword,
-          style: const TextStyle(color: Colors.white, fontSize: 14),
-          decoration: InputDecoration(
-            prefixIcon:
-                const Icon(Icons.lock_outline, color: Colors.white54, size: 19),
-            hintText: 'Vault Password (min 8 characters)',
-            suffixIcon: IconButton(
-              onPressed: () =>
-                  setState(() => _obscurePassword = !_obscurePassword),
-              icon: Icon(
-                _obscurePassword
-                    ? Icons.visibility_outlined
-                    : Icons.visibility_off_outlined,
-                color: Colors.white54,
-                size: 19,
-              ),
-            ),
-          ),
+          label: 'Vault Password',
+          hint: 'Vault Password (min 8 characters)',
+          obscure: _obscurePassword,
+          onObscureChange: (v) => setState(() => _obscurePassword = v),
         ),
         const SizedBox(height: 12),
-        TextField(
-          key: const ValueKey('wallet-password-confirm'),
+        _buildPasswordField(
+          fieldKey: const ValueKey('wallet-password-confirm'),
           controller: _confirmPasswordCtrl,
-          obscureText: _obscureConfirm,
-          style: const TextStyle(color: Colors.white, fontSize: 14),
-          onSubmitted: (_) => _proceedToSeedStep(),
-          decoration: InputDecoration(
-            prefixIcon:
-                const Icon(Icons.lock_outline, color: Colors.white54, size: 19),
-            hintText: 'Confirm Vault Password',
-            suffixIcon: IconButton(
-              onPressed: () =>
-                  setState(() => _obscureConfirm = !_obscureConfirm),
-              icon: Icon(
-                _obscureConfirm
-                    ? Icons.visibility_outlined
-                    : Icons.visibility_off_outlined,
-                color: Colors.white54,
-                size: 19,
-              ),
-            ),
-          ),
+          label: 'Confirm Password',
+          hint: 'Confirm Vault Password',
+          obscure: _obscureConfirm,
+          onObscureChange: (v) => setState(() => _obscureConfirm = v),
+          textInputAction: TextInputAction.done,
+          onSubmit: (_) => _proceedToSeedStep(),
         ),
         const SizedBox(height: 14),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: palette.raisedSurface,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: palette.border),
-          ),
-          child: const Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Icon(Icons.visibility_off_outlined,
-                  color: Color(0xFFA1A1AA), size: 17),
-              SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  'Your 12-word recovery phrase will be generated on the next '
-                  'step and kept hidden until you reveal it.',
-                  style: TextStyle(
-                    color: Color(0xFFA1A1AA),
-                    fontSize: 12,
-                    height: 1.4,
-                  ),
-                ),
-              ),
-            ],
+        FAlert(
+          variant: FAlertVariant.primary,
+          icon: const Icon(FLucideIcons.eyeClosed, size: 16),
+          title: const Text('Zero-Knowledge Seed Generation'),
+          subtitle: const Text(
+            'Your 12-word recovery phrase will be generated on the next '
+            'step and kept hidden until you reveal it.',
           ),
         ),
         if (_error != null) _buildErrorBanner(_error!),
         const SizedBox(height: 20),
-        FilledButton.icon(
-          onPressed: _proceedToSeedStep,
-          icon: const Icon(Icons.arrow_forward_rounded, size: 18),
-          label: const Text(
+        FButton(
+          variant: FButtonVariant.primary,
+          size: FButtonSizeVariant.lg,
+          onPress: _proceedToSeedStep,
+          suffix: const Icon(Icons.arrow_forward_rounded, size: 18),
+          child: _btnLabel(
             'Continue & Generate Seed',
-            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
           ),
         ),
       ],
     );
   }
 
-  Widget _buildCreateBackupView(ThemePalette palette) {
+  Widget _buildCreateBackupView(
+    BuildContext themeContext,
+    ThemePalette palette,
+  ) {
     final words =
         _generatedSeed.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
     final canSubmit = !_walletBusy &&
@@ -924,10 +1068,13 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
                             TextStyle(color: Color(0xFFA1A1AA), fontSize: 12),
                       ),
                       const SizedBox(height: 14),
-                      OutlinedButton.icon(
-                        onPressed: () => setState(() => _seedRevealed = true),
-                        icon: const Icon(Icons.visibility_outlined, size: 16),
-                        label: const Text('Tap to Reveal 12-Word Phrase'),
+                      FButton(
+                        variant: FButtonVariant.outline,
+                        size: FButtonSizeVariant.sm,
+                        mainAxisSize: MainAxisSize.min,
+                        onPress: () => setState(() => _seedRevealed = true),
+                        prefix: const Icon(FLucideIcons.eye, size: 15),
+                        child: _btnLabel('Tap to Reveal 12-Word Phrase'),
                       ),
                     ],
                   ),
@@ -985,27 +1132,36 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
                     ),
                     const SizedBox(height: 12),
                     Wrap(
-                      spacing: 4,
-                      runSpacing: 4,
+                      spacing: 6,
+                      runSpacing: 6,
                       alignment: WrapAlignment.spaceBetween,
                       children: [
-                        TextButton.icon(
-                          onPressed: _copySeedPhrase,
-                          icon: const Icon(Icons.copy_rounded, size: 15),
-                          label: const Text('Copy',
+                        FButton(
+                          variant: FButtonVariant.ghost,
+                          size: FButtonSizeVariant.xs,
+                          mainAxisSize: MainAxisSize.min,
+                          onPress: _copySeedPhrase,
+                          prefix: const Icon(Icons.copy_rounded, size: 14),
+                          child: const Text('Copy',
                               style: TextStyle(fontSize: 12)),
                         ),
-                        TextButton.icon(
-                          onPressed: () => setState(() {
+                        FButton(
+                          variant: FButtonVariant.ghost,
+                          size: FButtonSizeVariant.xs,
+                          mainAxisSize: MainAxisSize.min,
+                          onPress: () => setState(() {
                             _generateFreshSeedAndQuiz();
                             _seedRevealed = true;
                           }),
-                          icon: const Icon(Icons.refresh_rounded, size: 15),
-                          label: const Text('New Seed',
+                          prefix: const Icon(Icons.refresh_rounded, size: 14),
+                          child: const Text('New Seed',
                               style: TextStyle(fontSize: 12)),
                         ),
-                        TextButton(
-                          onPressed: () =>
+                        FButton(
+                          variant: FButtonVariant.ghost,
+                          size: FButtonSizeVariant.xs,
+                          mainAxisSize: MainAxisSize.min,
+                          onPress: () =>
                               setState(() => _seedRevealed = false),
                           child: const Text('Hide',
                               style: TextStyle(
@@ -1074,8 +1230,15 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
                   runSpacing: 6,
                   children: _verifyOptions.map((word) {
                     final selected = _selectedVerifyWords.contains(word);
-                    return ChoiceChip(
-                      label: Text(
+                    return FButton(
+                      variant: selected
+                          ? FButtonVariant.primary
+                          : FButtonVariant.outline,
+                      size: FButtonSizeVariant.xs,
+                      mainAxisSize: MainAxisSize.min,
+                      selected: selected,
+                      onPress: () => _toggleVerifyWord(word),
+                      child: Text(
                         word,
                         style: TextStyle(
                           color: selected ? palette.onPrimary : Colors.white,
@@ -1083,11 +1246,6 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
                           fontFamily: 'monospace',
                         ),
                       ),
-                      selected: selected,
-                      selectedColor: palette.primary,
-                      backgroundColor: palette.background,
-                      side: BorderSide(color: palette.border),
-                      onSelected: (_) => _toggleVerifyWord(word),
                     );
                   }).toList(),
                 ),
@@ -1101,27 +1259,26 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
               ],
             ),
           ),
-          const SizedBox(height: 10),
-          Material(
-            type: MaterialType.transparency,
-            child: CheckboxListTile(
-              value: _backupAcknowledged,
-              onChanged: (v) => setState(() => _backupAcknowledged = v ?? false),
-              contentPadding: EdgeInsets.zero,
-              controlAffinity: ListTileControlAffinity.leading,
-              activeColor: palette.primary,
-              title: const Text(
-                'I saved my 12-word phrase offline and understand it cannot be recovered if lost.',
-                style: TextStyle(color: Color(0xFFD4D4D8), fontSize: 12),
-              ),
+          const SizedBox(height: 12),
+          FCheckbox(
+            value: _backupAcknowledged,
+            onChange: (v) => setState(() => _backupAcknowledged = v),
+            label: const Text(
+              'I saved my 12-word phrase offline and understand it cannot be recovered if lost.',
+              style: TextStyle(color: Color(0xFFD4D4D8), fontSize: 12),
             ),
           ),
         ],
         if (_error != null) _buildErrorBanner(_error!),
         const SizedBox(height: 16),
-        FilledButton(
-          onPressed: canSubmit ? () => _submitCreate(palette) : null,
-          child: Text(
+        FButton(
+          variant: FButtonVariant.primary,
+          size: FButtonSizeVariant.lg,
+          onPress: canSubmit ? () => _submitCreate(themeContext, palette) : null,
+          prefix: _walletBusy
+              ? const FCircularProgress(size: FCircularProgressSizeVariant.xs)
+              : const Icon(Icons.verified_user_outlined, size: 17),
+          child: _btnLabel(
             _walletBusy ? 'Securing Wallet...' : 'Create Secure Wallet',
             style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
           ),
@@ -1130,7 +1287,7 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
     );
   }
 
-  Widget _buildImportView(ThemePalette palette) {
+  Widget _buildImportView(BuildContext themeContext, ThemePalette palette) {
     return Column(
       key: const ValueKey('step-import'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1139,77 +1296,56 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
           palette: palette,
           title: 'Import Existing Wallet',
           subtitle: 'Restore your wallet with your 12-word BIP-39 phrase.',
+          badge: 'BIP-39',
           onBack: () =>
               _goToStep(_hasExistingVault ? _AuthStep.unlock : _AuthStep.welcome),
         ),
         const SizedBox(height: 20),
-        TextField(
+        FTextField(
           key: const ValueKey('wallet-recovery-phrase'),
-          controller: _seedCtrl,
+          control: FTextFieldControl.managed(controller: _seedCtrl),
+          label: const Text('Recovery Phrase'),
+          hint: 'Enter your 12-word BIP-39 recovery phrase',
+          minLines: 3,
           maxLines: 3,
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 13,
-            fontFamily: 'monospace',
-          ),
-          decoration: const InputDecoration(
-            prefixIcon:
-                Icon(Icons.key_outlined, color: Colors.white54, size: 19),
-            hintText: 'Enter your 12-word BIP-39 recovery phrase',
+          prefixBuilder: (context, style, variants) =>
+              FTextField.prefixIconBuilder(
+            context,
+            style,
+            variants,
+            const Icon(Icons.key_outlined, size: 17),
           ),
         ),
         const SizedBox(height: 12),
-        TextField(
-          key: const ValueKey('wallet-password'),
+        _buildPasswordField(
+          fieldKey: const ValueKey('wallet-password'),
           controller: _passwordCtrl,
-          obscureText: _obscurePassword,
-          style: const TextStyle(color: Colors.white, fontSize: 14),
-          decoration: InputDecoration(
-            prefixIcon:
-                const Icon(Icons.lock_outline, color: Colors.white54, size: 19),
-            hintText: 'New Vault Password (min 8 characters)',
-            suffixIcon: IconButton(
-              onPressed: () =>
-                  setState(() => _obscurePassword = !_obscurePassword),
-              icon: Icon(
-                _obscurePassword
-                    ? Icons.visibility_outlined
-                    : Icons.visibility_off_outlined,
-                color: Colors.white54,
-                size: 19,
-              ),
-            ),
-          ),
+          label: 'New Vault Password',
+          hint: 'New Vault Password (min 8 characters)',
+          obscure: _obscurePassword,
+          onObscureChange: (v) => setState(() => _obscurePassword = v),
         ),
         const SizedBox(height: 12),
-        TextField(
-          key: const ValueKey('wallet-password-confirm'),
+        _buildPasswordField(
+          fieldKey: const ValueKey('wallet-password-confirm'),
           controller: _confirmPasswordCtrl,
-          obscureText: _obscureConfirm,
-          style: const TextStyle(color: Colors.white, fontSize: 14),
-          onSubmitted: (_) => _walletBusy ? null : _submitImport(palette),
-          decoration: InputDecoration(
-            prefixIcon:
-                const Icon(Icons.lock_outline, color: Colors.white54, size: 19),
-            hintText: 'Confirm Vault Password',
-            suffixIcon: IconButton(
-              onPressed: () =>
-                  setState(() => _obscureConfirm = !_obscureConfirm),
-              icon: Icon(
-                _obscureConfirm
-                    ? Icons.visibility_outlined
-                    : Icons.visibility_off_outlined,
-                color: Colors.white54,
-                size: 19,
-              ),
-            ),
-          ),
+          label: 'Confirm Password',
+          hint: 'Confirm Vault Password',
+          obscure: _obscureConfirm,
+          onObscureChange: (v) => setState(() => _obscureConfirm = v),
+          textInputAction: TextInputAction.done,
+          onSubmit: (_) => _walletBusy ? null : _submitImport(themeContext, palette),
         ),
         if (_error != null) _buildErrorBanner(_error!),
         const SizedBox(height: 20),
-        FilledButton(
-          onPressed: _walletBusy ? null : () => _submitImport(palette),
-          child: Text(
+        FButton(
+          variant: FButtonVariant.primary,
+          size: FButtonSizeVariant.lg,
+          onPress: _walletBusy ? null : () => _submitImport(themeContext, palette),
+          prefix: _walletBusy
+              ? const FCircularProgress(size: FCircularProgressSizeVariant.xs)
+              : const Icon(Icons.download_rounded, size: 17),
+          child: _btnLabel(
             _walletBusy ? 'Importing Wallet...' : 'Import Wallet',
             style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
           ),
@@ -1219,12 +1355,16 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
   }
 
   Widget _featurePill(ThemePalette palette, IconData icon, String label) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: palette.raisedSurface,
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: palette.border),
+    return FBadge(
+      variant: FBadgeVariant.outline,
+      style: FBadgeStyleDelta.delta(
+        decoration: DecorationDelta.value(
+          BoxDecoration(
+            color: palette.raisedSurface,
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: palette.border),
+          ),
+        ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1281,57 +1421,28 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
     required VoidCallback onTap,
   }) {
     final isPending = _socialBusy && _pendingProvider == provider;
-    return OutlinedButton(
-      onPressed: _socialBusy ? null : onTap,
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          icon,
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 13),
-            ),
-          ),
-          if (isPending) ...[
-            const SizedBox(width: 10),
-            SizedBox(
-              width: 14,
-              height: 14,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                color: palette.primary,
-              ),
-            ),
-          ],
-        ],
+    return FButton(
+      variant: FButtonVariant.outline,
+      size: FButtonSizeVariant.md,
+      onPress: _socialBusy ? null : onTap,
+      prefix: icon,
+      suffix: isPending
+          ? const FCircularProgress(size: FCircularProgressSizeVariant.xs)
+          : null,
+      child: _btnLabel(
+        label,
+        style: const TextStyle(fontSize: 13),
       ),
     );
   }
 
   Widget _buildErrorBanner(String message) {
-    return Container(
-      margin: const EdgeInsets.only(top: 12),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: Colors.redAccent.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: Colors.redAccent.withValues(alpha: 0.45)),
-      ),
-      child: Row(
-        children: [
-          const Icon(Icons.error_outline, color: Colors.redAccent, size: 16),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              message,
-              style: const TextStyle(color: Colors.redAccent, fontSize: 12),
-            ),
-          ),
-        ],
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: FAlert(
+        variant: FAlertVariant.destructive,
+        icon: const Icon(FLucideIcons.circleAlert, size: 16),
+        title: Text(message),
       ),
     );
   }
@@ -1340,6 +1451,7 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
 class _AuthInputDialog extends StatefulWidget {
   const _AuthInputDialog({
     required this.palette,
+    required this.animation,
     required this.title,
     required this.fieldKey,
     required this.hint,
@@ -1352,6 +1464,7 @@ class _AuthInputDialog extends StatefulWidget {
   });
 
   final ThemePalette palette;
+  final Animation<double> animation;
   final String title;
   final Key fieldKey;
   final String hint;
@@ -1375,60 +1488,87 @@ class _AuthInputDialogState extends State<_AuthInputDialog> {
     super.dispose();
   }
 
+  void _submit() {
+    final text = _controller.text.trim();
+    if (text.isNotEmpty) {
+      Navigator.pop(context, text);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      backgroundColor: widget.palette.surface,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(color: widget.palette.border),
-      ),
-      title: Text(widget.title),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (widget.description != null) ...[
+    return FDialog(
+      animation: widget.animation,
+      constraints: const BoxConstraints(minWidth: 280, maxWidth: 400),
+      builder: (context, style) => Padding(
+        padding: const EdgeInsets.all(22),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
             Text(
-              widget.description!,
-              style: const TextStyle(color: Colors.white70, fontSize: 12),
+              widget.title,
+              style: style.titleTextStyle.copyWith(fontSize: 17),
             ),
             const SizedBox(height: 10),
-          ],
-          if (widget.note != null) ...[
-            Text(
-              widget.note!,
-              style: TextStyle(color: widget.palette.primary, fontSize: 12),
+            if (widget.description != null) ...[
+              Text(
+                widget.description!,
+                style: style.bodyTextStyle.copyWith(fontSize: 12.5),
+              ),
+              const SizedBox(height: 8),
+            ],
+            if (widget.note != null) ...[
+              FBadge(
+                variant: FBadgeVariant.outline,
+                child: Text(
+                  widget.note!,
+                  style: TextStyle(color: widget.palette.primary, fontSize: 11.5),
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
+            FTextField(
+              key: widget.fieldKey,
+              control: FTextFieldControl.managed(controller: _controller),
+              autofocus: true,
+              keyboardType: widget.keyboardType,
+              maxLength: widget.maxLength,
+              hint: widget.hint,
+              onSubmit: (_) => _submit(),
+              prefixBuilder: (context, fieldStyle, variants) =>
+                  FTextField.prefixIconBuilder(
+                context,
+                fieldStyle,
+                variants,
+                Icon(widget.icon, size: 17),
+              ),
             ),
-            const SizedBox(height: 12),
-          ],
-          TextField(
-            key: widget.fieldKey,
-            controller: _controller,
-            autofocus: true,
-            keyboardType: widget.keyboardType,
-            maxLength: widget.maxLength,
-            decoration: InputDecoration(
-              prefixIcon: Icon(widget.icon, color: Colors.white54, size: 19),
-              hintText: widget.hint,
+            const SizedBox(height: 18),
+            Wrap(
+              alignment: WrapAlignment.end,
+              spacing: 10,
+              runSpacing: 8,
+              children: [
+                FButton(
+                  variant: FButtonVariant.outline,
+                  size: FButtonSizeVariant.sm,
+                  mainAxisSize: MainAxisSize.min,
+                  onPress: () => Navigator.pop(context),
+                  child: const Text('Cancel'),
+                ),
+                FButton(
+                  variant: FButtonVariant.primary,
+                  size: FButtonSizeVariant.sm,
+                  mainAxisSize: MainAxisSize.min,
+                  onPress: _submit,
+                  child: Text(widget.buttonLabel),
+                ),
+              ],
             ),
-          ),
-        ],
+          ],
+        ),
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: () {
-            if (_controller.text.trim().isNotEmpty) {
-              Navigator.pop(context, _controller.text.trim());
-            }
-          },
-          child: Text(widget.buttonLabel),
-        ),
-      ],
     );
   }
 }

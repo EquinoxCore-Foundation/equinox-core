@@ -404,15 +404,38 @@ impl AsertDifficultyEngine {
         current_height: u64,
         current_timestamp: u64,
     ) -> Result<TargetU256, String> {
+        let max_target = Self::validate_and_decode_compact_nbits(MAX_COMPACT_NBITS)?;
+        let min_target = Self::validate_and_decode_compact_nbits(MIN_COMPACT_NBITS)?;
+        Self::calculate_next_asert_target_256_with_bounds(
+            anchor_target,
+            anchor_height,
+            anchor_timestamp,
+            current_height,
+            current_timestamp,
+            min_target,
+            max_target,
+        )
+    }
+
+    /// ২৫৬-বিট ইন্টিজার ASERT অ্যালগরিদম (কাস্টম টার্গেট সীমাসহ, যা লিডিং-জিরো ও কম্প্যাক্ট উভয় মোডে কাজ করে)
+    pub fn calculate_next_asert_target_256_with_bounds(
+        anchor_target: &TargetU256,
+        anchor_height: u64,
+        anchor_timestamp: u64,
+        current_height: u64,
+        current_timestamp: u64,
+        min_target: TargetU256,
+        max_target: TargetU256,
+    ) -> Result<TargetU256, String> {
         if anchor_target.is_zero() {
             return Err("Anchor 256-bit target cannot be zero".to_string());
         }
         if current_height <= anchor_height {
             return Err("Current height must be strictly greater than anchor height".to_string());
         }
-
-        let max_target = Self::validate_and_decode_compact_nbits(MAX_COMPACT_NBITS)?;
-        let min_target = Self::validate_and_decode_compact_nbits(MIN_COMPACT_NBITS)?;
+        if min_target > max_target {
+            return Err("Invalid ASERT target bounds: min_target > max_target".to_string());
+        }
 
         let height_diff = current_height
             .checked_sub(anchor_height)

@@ -8,8 +8,8 @@ use crate::config::{
     Network, NetworkConfig, ADDRESS_VERSION_BYTE, MAINNET_ADDRESS_PREFIX,
     MAINNET_ADDRESS_VERSION_BYTE, TESTNET_ADDRESS_PREFIX, TESTNET_ADDRESS_VERSION_BYTE,
 };
-use crate::crypto::hash::{constant_time_eq, hash160, sha256d, sha256d_tagged, Hash160};
-use crate::crypto::keys::{KeyPair, PublicKeyBytes};
+use crate::crypto::hash::{constant_time_eq, hash160, sha256d, Hash160};
+use crate::crypto::keys::PublicKeyBytes;
 
 fn encode_base58check(version_byte: u8, pub_hash: &Hash160) -> String {
     let mut payload = [0u8; 21];
@@ -92,18 +92,24 @@ pub fn hash160_to_address_for_network(pub_hash: &Hash160, config: &NetworkConfig
     format!("{}{}", config.address_prefix, body)
 }
 
-/// কোনো হার্ডকোডেড স্ট্রিং ছাড়াই প্রটোকলের জেনেসিস ভল্টের জন্য ১০০% বৈধ ক্রিপ্টোগ্রাফিক অ্যাড্রেস তৈরি করে
+/// টেস্ট-অনলি: প্রটোকলের জেনেসিস ভল্টের জন্য ডিটারমিনিস্টিক ক্রিপ্টোগ্রাফিক অ্যাড্রেস তৈরি করে
+#[cfg(test)]
 pub fn derive_deterministic_genesis_address(vault_role_tag: &str) -> String {
+    use crate::crypto::hash::sha256d_tagged;
+    use crate::crypto::keys::KeyPair;
     let seed = sha256d_tagged(b"EQX_OFFICIAL_GENESIS_VAULT_KEY_V1", vault_role_tag.as_bytes());
     let kp = KeyPair::from_secret_bytes(seed);
     pubkey_to_address(&kp.public_key())
 }
 
-/// Derives a deterministic genesis vault address scoped to a specific `NetworkConfig`.
+/// টেস্ট-অনলি: নির্দিষ্ট `NetworkConfig`-এর জন্য ডিটারমিনিস্টিক জেনেসিস ভল্ট অ্যাড্রেস তৈরি করে
+#[cfg(test)]
 pub fn derive_deterministic_genesis_address_for_network(
     vault_role_tag: &str,
     config: &NetworkConfig,
 ) -> String {
+    use crate::crypto::hash::sha256d_tagged;
+    use crate::crypto::keys::KeyPair;
     let scoped_tag = format!("{}:{}", config.network.as_str(), vault_role_tag);
     let seed = sha256d_tagged(b"EQX_OFFICIAL_GENESIS_VAULT_KEY_V1", scoped_tag.as_bytes());
     let kp = KeyPair::from_secret_bytes(seed);
@@ -169,6 +175,7 @@ pub fn verify_address_ownership_for_network(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::keys::KeyPair;
 
     #[test]
     fn test_address_generation_and_strict_validation() {

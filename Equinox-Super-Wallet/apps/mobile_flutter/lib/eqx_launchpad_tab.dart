@@ -1,9 +1,12 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:forui/forui.dart';
 import 'package:http/http.dart' as http;
 import 'eqx_multichain_vault.dart';
 import 'services/network_controller.dart';
+import 'services/theme_controller.dart';
+import 'widgets/network_switcher_pill.dart';
 
 class _LaunchToken {
   final String assetId;
@@ -228,15 +231,17 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
   }
 
   void _toast(String msg, {bool err = false}) {
+    final palette = ThemeController.paletteFor(ThemeController.currentSkin);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         behavior: SnackBarBehavior.floating,
-        backgroundColor: err ? Colors.redAccent : const Color(0xFF00D68F),
+        backgroundColor: err ? const Color(0xFFF43F5E) : palette.primary,
         content: Text(
           msg,
           style: TextStyle(
-              color: err ? Colors.white : const Color(0xFF08090C),
-              fontWeight: FontWeight.w700),
+            color: err ? Colors.white : palette.onPrimary,
+            fontWeight: FontWeight.w700,
+          ),
         ),
       ),
     );
@@ -244,123 +249,362 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
 
   @override
   Widget build(BuildContext context) {
-    return RefreshIndicator(
-      color: const Color(0xFF00D68F),
-      backgroundColor: const Color(0xFF13151C),
-      onRefresh: _syncFromNode,
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 680),
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(20, 14, 20, 40),
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Equinox Launchpad',
-                          overflow: TextOverflow.ellipsis,
-                          maxLines: 1,
-                          style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 20,
-                              fontWeight: FontWeight.w700),
+    final isTouch = MediaQuery.sizeOf(context).width < 900;
+    return ValueListenableBuilder<PremiumSkin>(
+      valueListenable: ThemeController.skin,
+      builder: (context, skin, _) {
+        final palette = ThemeController.paletteFor(skin);
+        final statusCol =
+            _nodeOnline ? palette.primary : const Color(0xFFF5B731);
+
+        return FTheme(
+          data: buildEqxForuiTheme(palette, touch: isTouch),
+          child: ColoredBox(
+            color: palette.background,
+            child: Stack(
+              children: [
+                // Subtle Obsidian Terminal Ambient Glow
+                Positioned(
+                  top: -120,
+                  right: -60,
+                  child: IgnorePointer(
+                    child: Container(
+                      width: 340,
+                      height: 260,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: RadialGradient(
+                          colors: [
+                            palette.primary.withValues(alpha: 0.11),
+                            Colors.transparent,
+                          ],
                         ),
-                        SizedBox(height: 2),
-                        Text(
-                          'Native UTXO Assets • Consensus Enforced',
-                          overflow: TextOverflow.ellipsis,
-                          maxLines: 1,
-                          style:
-                              TextStyle(color: Color(0xFF8A919E), fontSize: 12),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                    decoration: BoxDecoration(
-                      color: (_nodeOnline
-                              ? const Color(0xFF00D68F)
-                              : const Color(0xFFF5B731))
-                          .withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: Text(
-                      _nodeOnline
-                          ? 'Node Live :${NetworkController.instance.rpcPort}'
-                          : 'Node Offline (${NetworkController.instance.chainId})',
-                      overflow: TextOverflow.ellipsis,
-                      maxLines: 1,
-                      style: TextStyle(
-                        color: _nodeOnline
-                            ? const Color(0xFF00D68F)
-                            : const Color(0xFFF5B731),
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
                       ),
                     ),
                   ),
-                ],
-              ),
-              const SizedBox(height: 18),
-              Container(
-                padding: const EdgeInsets.all(4),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF13151C),
-                  borderRadius: BorderRadius.circular(14),
                 ),
-                child: Row(
-                  children: [
-                    _segBtn('Live Launches', _tab == 0,
-                        () => setState(() => _tab = 0)),
-                    _segBtn('Create Token', _tab == 1,
-                        () => setState(() => _tab = 1)),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 18),
-              if (_tab == 0)
-                if (_tokens.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 28),
-                    child: Text(
-                      _nodeOnline
-                          ? 'No live token launches were returned by the node.'
-                          : 'Live launches are unavailable while the node is offline.',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: Color(0xFF8A919E),
-                        fontSize: 13,
+                RefreshIndicator(
+                  color: palette.primary,
+                  backgroundColor: palette.surface,
+                  onRefresh: _syncFromNode,
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 720),
+                      child: ListView(
+                        padding: const EdgeInsets.fromLTRB(20, 24, 20, 44),
+                        children: [
+                          const TestnetModeBanner(),
+                          if (NetworkController.instance.config.isTestnet)
+                            const SizedBox(height: 14),
+                          // Pro Launchpad Header Card
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(20),
+                            child: Container(
+                              padding: const EdgeInsets.all(18),
+                              decoration: eqxElevatedCardDecoration(
+                                palette,
+                                radius: 20,
+                              ),
+                              child: Row(
+                                children: [
+                                  Container(
+                                    width: 44,
+                                    height: 44,
+                                    decoration: BoxDecoration(
+                                      gradient: LinearGradient(
+                                        begin: Alignment.topLeft,
+                                        end: Alignment.bottomRight,
+                                        colors: [
+                                          palette.primary
+                                              .withValues(alpha: 0.24),
+                                          palette.primary
+                                              .withValues(alpha: 0.06),
+                                        ],
+                                      ),
+                                      borderRadius: BorderRadius.circular(13),
+                                      border: Border.all(
+                                        color: palette.primary
+                                            .withValues(alpha: 0.45),
+                                      ),
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: palette.primary
+                                              .withValues(alpha: 0.18),
+                                          blurRadius: 12,
+                                        ),
+                                      ],
+                                    ),
+                                    child: Icon(
+                                      Icons.rocket_launch_rounded,
+                                      color: palette.primary,
+                                      size: 22,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 14),
+                                  const Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'Equinox Launchpad',
+                                          overflow: TextOverflow.ellipsis,
+                                          maxLines: 1,
+                                          style: TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 19,
+                                            fontWeight: FontWeight.w800,
+                                            letterSpacing: -0.3,
+                                          ),
+                                        ),
+                                        SizedBox(height: 2),
+                                        Text(
+                                          'Native UTXO Assets • Consensus Enforced',
+                                          overflow: TextOverflow.ellipsis,
+                                          maxLines: 1,
+                                          style: TextStyle(
+                                            color: Color(0xFF94A3B8),
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 5.5,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: statusCol.withValues(alpha: 0.12),
+                                      borderRadius: BorderRadius.circular(999),
+                                      border: Border.all(
+                                        color:
+                                            statusCol.withValues(alpha: 0.38),
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Container(
+                                          width: 6,
+                                          height: 6,
+                                          decoration: BoxDecoration(
+                                            color: statusCol,
+                                            shape: BoxShape.circle,
+                                            boxShadow: [
+                                              BoxShadow(
+                                                color: statusCol
+                                                    .withValues(alpha: 0.7),
+                                                blurRadius: 6,
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Text(
+                                          _nodeOnline
+                                              ? 'Node Live :${NetworkController.instance.rpcPort}'
+                                              : 'Node Offline (${NetworkController.instance.chainId})',
+                                          overflow: TextOverflow.ellipsis,
+                                          maxLines: 1,
+                                          style: TextStyle(
+                                            color: statusCol,
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w700,
+                                            fontFamily: 'monospace',
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+
+                          // Obsidian Segmented Pill Switcher
+                          Container(
+                            padding: const EdgeInsets.all(4),
+                            decoration: BoxDecoration(
+                              color: palette.inputWell,
+                              borderRadius: BorderRadius.circular(13),
+                              border: Border.all(color: palette.border),
+                            ),
+                            child: Row(
+                              children: [
+                                _segBtn(
+                                  palette,
+                                  'Live Launches',
+                                  _tab == 0,
+                                  () => setState(() => _tab = 0),
+                                ),
+                                const SizedBox(width: 4),
+                                _segBtn(
+                                  palette,
+                                  'Create Token',
+                                  _tab == 1,
+                                  () => setState(() => _tab = 1),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 18),
+
+                          if (_tab == 0)
+                            if (_tokens.isEmpty)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 24,
+                                  vertical: 34,
+                                ),
+                                decoration: eqxElevatedCardDecoration(
+                                  palette,
+                                  radius: 20,
+                                ),
+                                child: Column(
+                                  children: [
+                                    Container(
+                                      width: 52,
+                                      height: 52,
+                                      decoration: BoxDecoration(
+                                        gradient: LinearGradient(
+                                          begin: Alignment.topLeft,
+                                          end: Alignment.bottomRight,
+                                          colors: [
+                                            statusCol.withValues(alpha: 0.20),
+                                            statusCol.withValues(alpha: 0.06),
+                                          ],
+                                        ),
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color:
+                                              statusCol.withValues(alpha: 0.42),
+                                        ),
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: statusCol.withValues(
+                                              alpha: 0.16,
+                                            ),
+                                            blurRadius: 14,
+                                          ),
+                                        ],
+                                      ),
+                                      child: Icon(
+                                        _nodeOnline
+                                            ? Icons.rocket_launch_outlined
+                                            : Icons.cloud_off_rounded,
+                                        color: statusCol,
+                                        size: 24,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 16),
+                                    Text(
+                                      _nodeOnline
+                                          ? 'No Live Launches Yet'
+                                          : 'Equinox Node Offline',
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: -0.2,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      _nodeOnline
+                                          ? 'No consensus tokens have been deployed on this network yet. Switch to Create Token to launch the first asset.'
+                                          : 'Unable to reach your local Equinox node RPC. Start or reconnect your node to browse live token launches.',
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(
+                                        color: ThemePalette.disabledText,
+                                        fontSize: 12.5,
+                                        height: 1.45,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 18),
+                                    FButton(
+                                      variant: FButtonVariant.secondary,
+                                      size: FButtonSizeVariant.sm,
+                                      mainAxisSize: MainAxisSize.min,
+                                      onPress: _syncFromNode,
+                                      prefix: Icon(
+                                        Icons.refresh_rounded,
+                                        size: 15,
+                                        color: palette.primary,
+                                      ),
+                                      child: Text(
+                                        'Retry Node',
+                                        style: TextStyle(
+                                          color: palette.primary,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              )
+                            else
+                              ..._tokens
+                                  .map((t) => _buildLaunchCard(palette, t))
+                          else
+                            _buildCreateForm(palette),
+                        ],
                       ),
                     ),
-                  )
-                else
-                  ..._tokens.map(_buildLaunchCard)
-              else
-                _buildCreateForm(),
-            ],
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
-  Widget _segBtn(String label, bool active, VoidCallback onTap) {
+  Widget _segBtn(
+    ThemePalette palette,
+    String label,
+    bool active,
+    VoidCallback onTap,
+  ) {
     return Expanded(
-      child: GestureDetector(
+      child: InkWell(
         onTap: onTap,
-        child: Container(
+        borderRadius: BorderRadius.circular(10),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
           padding: const EdgeInsets.symmetric(vertical: 10),
           decoration: BoxDecoration(
-            color: active ? Colors.white : Colors.transparent,
+            gradient: active
+                ? LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      palette.primary.withValues(alpha: 0.22),
+                      palette.primary.withValues(alpha: 0.08),
+                    ],
+                  )
+                : null,
             borderRadius: BorderRadius.circular(10),
+            border: active
+                ? Border.all(
+                    color: palette.primary.withValues(alpha: 0.45),
+                  )
+                : Border.all(color: Colors.transparent),
+            boxShadow: active
+                ? [
+                    BoxShadow(
+                      color: palette.primary.withValues(alpha: 0.16),
+                      blurRadius: 12,
+                    ),
+                  ]
+                : null,
           ),
           alignment: Alignment.center,
           child: Text(
@@ -368,9 +612,9 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
             overflow: TextOverflow.ellipsis,
             maxLines: 1,
             style: TextStyle(
-              color: active ? const Color(0xFF08090C) : const Color(0xFF9CA3AF),
-              fontWeight: FontWeight.w700,
-              fontSize: 13,
+              color: active ? palette.primary : ThemePalette.disabledText,
+              fontWeight: FontWeight.w800,
+              fontSize: 12.5,
             ),
           ),
         ),
@@ -378,30 +622,50 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
     );
   }
 
-  Widget _buildLaunchCard(_LaunchToken t) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF13151C),
+  Widget _buildLaunchCard(ThemePalette palette, _LaunchToken t) {
+    final badgeText = t.ticker.substring(
+      0,
+      t.ticker.length > 3 ? 3 : t.ticker.length,
+    );
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: EqxHoverSurface(
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.05)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+        builder: (context, hovered) => Container(
+          padding: const EdgeInsets.all(16),
+          decoration: eqxElevatedCardDecoration(
+            palette,
+            radius: 18,
+            hovered: hovered,
+          ),
+          child: Row(
             children: [
-              CircleAvatar(
-                radius: 20,
-                backgroundColor: const Color(0xFF1E222D),
+              Container(
+                width: 42,
+                height: 42,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      const Color(0xFFF5B731).withValues(alpha: 0.24),
+                      const Color(0xFFF5B731).withValues(alpha: 0.08),
+                    ],
+                  ),
+                  border: Border.all(
+                    color: const Color(0xFFF5B731).withValues(alpha: 0.45),
+                  ),
+                ),
+                alignment: Alignment.center,
                 child: Text(
-                    t.ticker.substring(
-                        0, t.ticker.length > 3 ? 3 : t.ticker.length),
-                    style: const TextStyle(
-                        color: Color(0xFFF5B731),
-                        fontSize: 10,
-                        fontWeight: FontWeight.w800)),
+                  badgeText,
+                  style: const TextStyle(
+                    color: Color(0xFFF5B731),
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -413,34 +677,43 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
                       overflow: TextOverflow.ellipsis,
                       maxLines: 1,
                       style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w700),
+                        color: Colors.white,
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
-                    const SizedBox(height: 2),
+                    const SizedBox(height: 3),
                     Text(
                       'Supply: ${t.supply} • ${t.assetId}',
                       overflow: TextOverflow.ellipsis,
                       maxLines: 1,
                       style: const TextStyle(
-                          color: Color(0xFF8A919E), fontSize: 11),
+                        color: Color(0xFF94A3B8),
+                        fontSize: 11,
+                        fontFamily: 'monospace',
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
                     ),
                   ],
                 ),
               ),
               const SizedBox(width: 8),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF00D68F).withValues(alpha: 0.14),
-                  borderRadius: BorderRadius.circular(12),
+                  color: palette.primary.withValues(alpha: 0.13),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: palette.primary.withValues(alpha: 0.35),
+                  ),
                 ),
                 child: Text(
                   'Live on Equinox L1',
                   overflow: TextOverflow.ellipsis,
                   maxLines: 1,
-                  style: const TextStyle(
-                    color: Color(0xFF00D68F),
+                  style: TextStyle(
+                    color: palette.primary,
                     fontSize: 10,
                     fontWeight: FontWeight.w700,
                   ),
@@ -448,101 +721,175 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
               ),
             ],
           ),
-        ],
+        ),
       ),
     );
   }
 
-  Widget _buildCreateForm() {
+  Widget _buildCreateForm(ThemePalette palette) {
     return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: const Color(0xFF13151C),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
-      ),
+      padding: const EdgeInsets.all(22),
+      decoration: eqxElevatedCardDecoration(palette, radius: 20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Text('Deploy Native UTXO Token',
-              style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700)),
-          const SizedBox(height: 4),
-          const Text('Broadcasts eqx_deployToken directly to Equinox Rust Node',
-              style: TextStyle(color: Color(0xFF8A919E), fontSize: 11)),
-          const SizedBox(height: 16),
-          _input(_nameCtrl, 'Token Name (e.g. Equinox Gold)'),
-          const SizedBox(height: 10),
-          _input(_tickerCtrl, 'Ticker Symbol (e.g. EGD)'),
-          const SizedBox(height: 10),
-          _input(_supplyCtrl, 'Total Fixed Supply', number: true),
-          const SizedBox(height: 12),
-          Material(
-            color: Colors.transparent,
-            child: SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Fixed Supply (Minting Disabled Forever)',
-                  style: TextStyle(color: Colors.white, fontSize: 13)),
-              value: _fixedSupply,
-              activeThumbColor: const Color(0xFF00D68F),
-              onChanged: (v) => setState(() => _fixedSupply = v),
+          const Text(
+            'Deploy Native UTXO Token',
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: 16.5,
+              fontWeight: FontWeight.w800,
+              letterSpacing: -0.2,
             ),
           ),
-          Material(
-            color: Colors.transparent,
-            child: SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Auto-Migrate to Equinox AMM DEX',
-                  style: TextStyle(color: Colors.white, fontSize: 13)),
-              value: _autoDexMigrate,
-              activeThumbColor: const Color(0xFF00D68F),
-              onChanged: (v) => setState(() => _autoDexMigrate = v),
-            ),
+          const SizedBox(height: 4),
+          const Text(
+            'Broadcasts eqx_deployToken directly to Equinox Rust Node',
+            style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11.5),
+          ),
+          const SizedBox(height: 18),
+          _input(palette, _nameCtrl, 'Token Name', 'e.g. Equinox Gold'),
+          const SizedBox(height: 12),
+          _input(palette, _tickerCtrl, 'Ticker Symbol', 'e.g. EGD'),
+          const SizedBox(height: 12),
+          _input(
+            palette,
+            _supplyCtrl,
+            'Total Fixed Supply',
+            '1000000',
+            number: true,
           ),
           const SizedBox(height: 14),
-          ElevatedButton(
-            onPressed: _deploying ? null : _deployToken,
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF00D68F),
-              foregroundColor: const Color(0xFF08090C),
-              padding: const EdgeInsets.symmetric(vertical: 14),
-              shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14)),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+            decoration: BoxDecoration(
+              color: palette.inputWell,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: palette.border),
             ),
-            child: _deploying
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                        strokeWidth: 2, color: Color(0xFF08090C)))
-                : const Text('Deploy Live on Equinox Node',
-                    style:
-                        TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+            child: Column(
+              children: [
+                Material(
+                  color: Colors.transparent,
+                  child: SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text(
+                      'Fixed Supply (Minting Disabled Forever)',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    value: _fixedSupply,
+                    activeThumbColor: palette.primary,
+                    onChanged: (v) => setState(() => _fixedSupply = v),
+                  ),
+                ),
+                Divider(height: 1, color: palette.border),
+                Material(
+                  color: Colors.transparent,
+                  child: SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text(
+                      'Auto-Migrate to Equinox AMM DEX',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    value: _autoDexMigrate,
+                    activeThumbColor: palette.primary,
+                    onChanged: (v) => setState(() => _autoDexMigrate = v),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 18),
+          EqxHoverSurface(
+            borderRadius: BorderRadius.circular(13),
+            onTap: _deploying ? null : _deployToken,
+            builder: (context, hovered) => Container(
+              padding: const EdgeInsets.symmetric(vertical: 14),
+              decoration: eqxPrimaryGradientDecoration(
+                palette,
+                borderRadius: BorderRadius.circular(13),
+                hovered: hovered,
+                disabled: _deploying,
+              ),
+              alignment: Alignment.center,
+              child: _deploying
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.2,
+                        color: ThemePalette.disabledText,
+                      ),
+                    )
+                  : Text(
+                      'Deploy Live on Equinox Node',
+                      style: TextStyle(
+                        color: palette.onPrimary,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 14,
+                      ),
+                    ),
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _input(TextEditingController ctrl, String hint,
-      {bool number = false}) {
-    return TextField(
-      controller: ctrl,
-      keyboardType: number ? TextInputType.number : TextInputType.text,
-      style: const TextStyle(color: Colors.white, fontSize: 14),
-      decoration: InputDecoration(
-        hintText: hint,
-        hintStyle: const TextStyle(color: Color(0xFF6B7280), fontSize: 13),
-        filled: true,
-        fillColor: const Color(0xFF08090C),
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-        border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(12),
-            borderSide: BorderSide.none),
-      ),
+  Widget _input(
+    ThemePalette palette,
+    TextEditingController ctrl,
+    String label,
+    String hint, {
+    bool number = false,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: const TextStyle(
+            color: Color(0xFF94A3B8),
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 6),
+        TextField(
+          controller: ctrl,
+          keyboardType: number ? TextInputType.number : TextInputType.text,
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 14,
+            fontFamily: number ? 'monospace' : null,
+            fontFeatures: number ? const [FontFeature.tabularFigures()] : null,
+          ),
+          decoration: InputDecoration(
+            hintText: hint,
+            hintStyle: const TextStyle(color: Color(0xFF64748B), fontSize: 13),
+            filled: true,
+            fillColor: palette.inputWell,
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: BorderSide(color: palette.border),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: BorderSide(color: palette.primary, width: 1.5),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

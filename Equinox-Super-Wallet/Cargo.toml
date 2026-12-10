@@ -16,6 +16,8 @@ members = [
     "crates/century-autonomy-engine",
     "crates/payment-gateway",
     "crates/tauri-wallet-core",
-    "crates/production-exchange-core"
+    "crates/production-exchange-core",
+    "crates/signing-dex-mpc",
+    "crates/payment-ledger"
 ]
 resolver = "2"

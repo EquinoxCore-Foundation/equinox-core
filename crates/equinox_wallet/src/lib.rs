@@ -1,5 +1,6 @@
 ﻿#![forbid(unsafe_code)]
 
+mod bip39_english;
 pub mod hardware;
 pub mod mnemonic;
 pub mod slip10;

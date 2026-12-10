@@ -2,12 +2,13 @@
 #![forbid(unsafe_code)]
 
 use crate::config::{
-    calculate_capped_block_reward, NetworkConfig, MAX_SUPPLY, OWNER_TIER1_UNLOCKED_AMOUNT,
-    OWNER_TIER1_UNLOCK_HEIGHT, OWNER_TIER2_LOCKED_AMOUNT, OWNER_TIER2_UNLOCK_HEIGHT,
-    OWNER_TIER3_YEAR4_AMOUNT, OWNER_TIER3_YEAR4_UNLOCK_HEIGHT, OWNER_TIER3_YEAR5_AMOUNT,
-    OWNER_TIER3_YEAR5_UNLOCK_HEIGHT, PREMINE_ECOSYSTEM_RESERVE, PREMINE_EXCHANGE_LIQUIDITY,
-    PREMINE_MARKETING_AND_DEV, PREMINE_SUPPLY,
+    calculate_capped_block_reward, NetworkConfig, DAA_AVERAGING_WINDOW, MAX_SUPPLY,
+    OWNER_TIER1_UNLOCKED_AMOUNT, OWNER_TIER1_UNLOCK_HEIGHT, OWNER_TIER2_LOCKED_AMOUNT,
+    OWNER_TIER2_UNLOCK_HEIGHT, OWNER_TIER3_YEAR4_AMOUNT, OWNER_TIER3_YEAR4_UNLOCK_HEIGHT,
+    OWNER_TIER3_YEAR5_AMOUNT, OWNER_TIER3_YEAR5_UNLOCK_HEIGHT, PREMINE_ECOSYSTEM_RESERVE,
+    PREMINE_EXCHANGE_LIQUIDITY, PREMINE_MARKETING_AND_DEV, PREMINE_SUPPLY,
 };
+use crate::consensus::pow::ProofOfWorkEngine;
 use crate::consensus::tokenomics::TokenomicsEngine;
 use crate::crypto::hash::{constant_time_eq, Hash256, ZERO_HASH};
 use crate::primitives::block::{Block, BlockHeader};
@@ -16,6 +17,7 @@ use crate::state::outpoint::OutPoint;
 use crate::state::utxo_set::UtxoSet;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// চেইন রিঅর্গ (Reorg) হলে ব্লকের সমস্ত UTXO ও Key-Image পরিবর্তন পূর্বাবস্থায় ফিরিয়ে নেওয়ার আনডু রেকর্ড
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +45,13 @@ pub struct BlockValidationOutcome {
 pub struct ConsensusValidator;
 
 impl ConsensusValidator {
+    fn current_unix_timestamp() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_729_468_800)
+    }
+
     /// ব্লক যাচাই ও অ্যাটমিকভাবে UTXO লেজারে প্রয়োগ করে এবং রিঅর্গ রোলব্যাকের জন্য `BlockUndoData` তৈরি করে
     pub fn validate_and_apply_block(
         block: &Block,
@@ -54,6 +63,9 @@ impl ConsensusValidator {
         Self::validate_and_apply_block_internal(
             block,
             parent_header,
+            None,
+            &[],
+            Self::current_unix_timestamp(),
             utxo_set,
             spent_key_images,
             current_total_supply,
@@ -73,6 +85,9 @@ impl ConsensusValidator {
         Self::validate_and_apply_block_internal(
             block,
             parent_header,
+            None,
+            &[],
+            Self::current_unix_timestamp(),
             utxo_set,
             spent_key_images,
             current_total_supply,
@@ -80,9 +95,39 @@ impl ConsensusValidator {
         )
     }
 
+    /// Full consensus validation with explicit ASERT window anchor, MTP-11 recent headers, and wall-clock time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_and_apply_block_with_context(
+        block: &Block,
+        parent_header: Option<&BlockHeader>,
+        difficulty_anchor: Option<&BlockHeader>,
+        recent_headers: &[BlockHeader],
+        current_network_time: u64,
+        utxo_set: &mut UtxoSet,
+        spent_key_images: &mut HashSet<Hash256>,
+        current_total_supply: u64,
+        network_config: Option<&NetworkConfig>,
+    ) -> Result<BlockValidationOutcome, String> {
+        Self::validate_and_apply_block_internal(
+            block,
+            parent_header,
+            difficulty_anchor,
+            recent_headers,
+            current_network_time,
+            utxo_set,
+            spent_key_images,
+            current_total_supply,
+            network_config,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn validate_and_apply_block_internal(
         block: &Block,
         parent_header: Option<&BlockHeader>,
+        difficulty_anchor: Option<&BlockHeader>,
+        recent_headers: &[BlockHeader],
+        current_network_time: u64,
         utxo_set: &mut UtxoSet,
         spent_key_images: &mut HashSet<Hash256>,
         current_total_supply: u64,
@@ -98,6 +143,19 @@ impl ConsensusValidator {
                         "Genesis block must have height 0 and zero prev_block_hash".to_string(),
                     );
                 }
+                if let Some(cfg) = network_config {
+                    if block.header.difficulty_target != cfg.initial_difficulty_bits {
+                        return Err(format!(
+                            "Genesis block difficulty mismatch: expected {}, got {}",
+                            cfg.initial_difficulty_bits, block.header.difficulty_target
+                        ));
+                    }
+                }
+                ProofOfWorkEngine::validate_block_timestamp(
+                    block.header.timestamp,
+                    &[],
+                    current_network_time,
+                )?;
             }
             Some(parent) => {
                 let expected_h = parent
@@ -116,6 +174,50 @@ impl ConsensusValidator {
                 if block.header.timestamp < parent.timestamp {
                     return Err("Block timestamp is earlier than parent timestamp".to_string());
                 }
+
+                let expected_anchor_height = height.saturating_sub(DAA_AVERAGING_WINDOW);
+                let effective_anchor = match difficulty_anchor {
+                    Some(anchor) => {
+                        if anchor.height != expected_anchor_height {
+                            return Err(format!(
+                                "Invalid difficulty anchor height: expected #{}, got #{}",
+                                expected_anchor_height, anchor.height
+                            ));
+                        }
+                        anchor
+                    }
+                    None => {
+                        if expected_anchor_height == parent.height {
+                            parent
+                        } else {
+                            return Err(format!(
+                                "Missing difficulty anchor header at height #{} for block #{}",
+                                expected_anchor_height, height
+                            ));
+                        }
+                    }
+                };
+                let expected_difficulty =
+                    ProofOfWorkEngine::calculate_next_difficulty(parent, Some(effective_anchor));
+                if block.header.difficulty_target != expected_difficulty {
+                    return Err(format!(
+                        "Unexpected block difficulty target: expected {}, got {}",
+                        expected_difficulty, block.header.difficulty_target
+                    ));
+                }
+
+                let fallback_recent;
+                let effective_recent = if recent_headers.is_empty() {
+                    fallback_recent = [parent.clone()];
+                    &fallback_recent[..]
+                } else {
+                    recent_headers
+                };
+                ProofOfWorkEngine::validate_block_timestamp(
+                    block.header.timestamp,
+                    effective_recent,
+                    current_network_time,
+                )?;
             }
         }
 
@@ -148,9 +250,21 @@ impl ConsensusValidator {
                         "First transaction must be a valid coinbase with zero fee".to_string(),
                     );
                 }
+                if tx.block_height != Some(height) {
+                    return Err(format!(
+                        "Coinbase block_height commitment mismatch: expected Some({}), got {:?}",
+                        height, tx.block_height
+                    ));
+                }
             } else {
                 if tx.is_coinbase() {
                     return Err(format!("Unexpected coinbase at transaction index #{}", tx_idx));
+                }
+                if tx.block_height.is_some() {
+                    return Err(format!(
+                        "Non-coinbase transaction #{} must not set block_height",
+                        tx_idx
+                    ));
                 }
                 let sig_valid = match network_config {
                     Some(cfg) => tx.verify_signatures_for_chain(cfg.chain_id),
@@ -408,7 +522,7 @@ mod tests {
             1,
             genesis.hash(),
             vec![cb1, tx1],
-            2,
+            genesis.header.difficulty_target,
             genesis.header.timestamp + 15,
         );
         blk1.mine(Some(50_000));
@@ -521,7 +635,7 @@ mod tests {
             1,
             genesis.hash(),
             vec![cb1, tx1, tx2],
-            2,
+            genesis.header.difficulty_target,
             genesis.header.timestamp + 15,
         );
         blk1.mine(Some(50_000));
@@ -588,7 +702,13 @@ mod tests {
         tx1.sign_input(0, &kp_owner).unwrap();
 
         let cb1 = Transaction::new_coinbase(1, miner_addr.clone(), 20_000, genesis.header.timestamp + 10);
-        let mut blk1 = Block::new(1, genesis.hash(), vec![cb1, tx1.clone()], 2, genesis.header.timestamp + 10);
+        let mut blk1 = Block::new(
+            1,
+            genesis.hash(),
+            vec![cb1, tx1.clone()],
+            genesis.header.difficulty_target,
+            genesis.header.timestamp + 10,
+        );
         blk1.mine(Some(50_000));
 
         let b1_out = ConsensusValidator::validate_and_apply_block(
@@ -615,15 +735,20 @@ mod tests {
         tx2.sign_input(0, &kp_alice).unwrap();
 
         let cb2 = Transaction::new_coinbase(2, miner_addr, 20_000, blk1.header.timestamp + 10);
-        let mut blk2 = Block::new(2, blk1.hash(), vec![cb2, tx2], 2, blk1.header.timestamp + 10);
+        let blk2_diff = ProofOfWorkEngine::calculate_next_difficulty(&blk1.header, Some(&genesis.header));
+        let mut blk2 = Block::new(2, blk1.hash(), vec![cb2, tx2], blk2_diff, blk1.header.timestamp + 10);
         blk2.mine(Some(50_000));
 
-        let b2_out = ConsensusValidator::validate_and_apply_block(
+        let b2_out = ConsensusValidator::validate_and_apply_block_with_context(
             &blk2,
             Some(&blk1.header),
+            Some(&genesis.header),
+            &[genesis.header.clone(), blk1.header.clone()],
+            blk2.header.timestamp + 10,
             &mut utxo_set,
             &mut spent_images,
             b1_out.new_total_supply_atomic,
+            None,
         )
         .unwrap();
 
@@ -648,5 +773,126 @@ mod tests {
         assert_eq!(supply_after_rb1, gen_out.new_total_supply_atomic);
         assert_eq!(utxo_set.compute_state_root(), gen_state_root);
         assert!(spent_images.is_empty());
+    }
+
+    #[test]
+    fn test_validator_enforces_difficulty_mtp11_future_drift_and_coinbase_height() {
+        let kp = KeyPair::generate();
+        let addr = pubkey_to_address(&kp.public_key());
+        let mut utxo_set = UtxoSet::new();
+        let mut spent_images = HashSet::new();
+
+        let mut genesis = Block::genesis(&addr, &addr, &addr, &addr);
+        genesis.mine(Some(50_000));
+        let gen_out = ConsensusValidator::validate_and_apply_block_with_context(
+            &genesis,
+            None,
+            None,
+            &[],
+            genesis.header.timestamp + 15,
+            &mut utxo_set,
+            &mut spent_images,
+            0,
+            None,
+        )
+        .unwrap();
+
+        let now = genesis.header.timestamp + 30;
+        let expected_diff =
+            ProofOfWorkEngine::calculate_next_difficulty(&genesis.header, Some(&genesis.header));
+
+        // 1. Wrong difficulty target must fail
+        let mut bad_diff = Block::new(
+            1,
+            genesis.hash(),
+            vec![Transaction::new_coinbase(1, addr.clone(), 0, genesis.header.timestamp + 15)],
+            expected_diff + 1,
+            genesis.header.timestamp + 15,
+        );
+        bad_diff.mine(Some(100_000));
+        let err_diff = ConsensusValidator::validate_and_apply_block_with_context(
+            &bad_diff,
+            Some(&genesis.header),
+            Some(&genesis.header),
+            &[genesis.header.clone()],
+            now,
+            &mut utxo_set,
+            &mut spent_images,
+            gen_out.new_total_supply_atomic,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_diff.contains("difficulty target"), "{}", err_diff);
+
+        // 2. Timestamp <= MTP-11 must fail
+        let mut bad_mtp = Block::new(
+            1,
+            genesis.hash(),
+            vec![Transaction::new_coinbase(1, addr.clone(), 0, genesis.header.timestamp)],
+            expected_diff,
+            genesis.header.timestamp,
+        );
+        bad_mtp.mine(Some(100_000));
+        let err_mtp = ConsensusValidator::validate_and_apply_block_with_context(
+            &bad_mtp,
+            Some(&genesis.header),
+            Some(&genesis.header),
+            &[genesis.header.clone()],
+            now,
+            &mut utxo_set,
+            &mut spent_images,
+            gen_out.new_total_supply_atomic,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_mtp.contains("MTP-11"), "{}", err_mtp);
+
+        // 3. Future drift beyond 120s must fail
+        let mut bad_future = Block::new(
+            1,
+            genesis.hash(),
+            vec![Transaction::new_coinbase(1, addr.clone(), 0, now + 121)],
+            expected_diff,
+            now + 121,
+        );
+        bad_future.mine(Some(100_000));
+        let err_future = ConsensusValidator::validate_and_apply_block_with_context(
+            &bad_future,
+            Some(&genesis.header),
+            Some(&genesis.header),
+            &[genesis.header.clone()],
+            now,
+            &mut utxo_set,
+            &mut spent_images,
+            gen_out.new_total_supply_atomic,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_future.contains("future drift"), "{}", err_future);
+
+        // 4. Coinbase missing or wrong block_height commitment must fail
+        let mut bad_cb = Transaction::new_coinbase(1, addr, 0, genesis.header.timestamp + 15);
+        bad_cb.block_height = Some(99);
+        let mut bad_cb_blk = Block::new(
+            1,
+            genesis.hash(),
+            vec![bad_cb],
+            expected_diff,
+            genesis.header.timestamp + 15,
+        );
+        bad_cb_blk.mine(Some(100_000));
+        let err_cb = ConsensusValidator::validate_and_apply_block_with_context(
+            &bad_cb_blk,
+            Some(&genesis.header),
+            Some(&genesis.header),
+            &[genesis.header.clone()],
+            now,
+            &mut utxo_set,
+            &mut spent_images,
+            gen_out.new_total_supply_atomic,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_cb.contains("block_height"), "{}", err_cb);
     }
 }

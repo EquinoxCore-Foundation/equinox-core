@@ -325,14 +325,36 @@ fn handle_http_client(
 
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
+    let mut expected_total_len: Option<usize> = None;
     let mut header_end: Option<usize> = None;
     let mut content_length: usize = 0;
+    let read_deadline = std::time::Instant::now() + Duration::from_secs(10);
 
     loop {
-        match stream.read(&mut chunk) {
+        if std::time::Instant::now() > read_deadline {
+            send_http_response(
+                &mut stream,
+                "408 Request Timeout",
+                r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Request timeout"},"id":null}"#,
+            );
+            return;
+        }
+
+        let to_read = match expected_total_len {
+            Some(target_len) => {
+                let remaining = target_len.saturating_sub(buf.len());
+                if remaining == 0 {
+                    break;
+                }
+                remaining.min(chunk.len())
+            }
+            None => chunk.len(),
+        };
+
+        match stream.read(&mut chunk[..to_read]) {
             Ok(0) => break,
             Ok(n) => {
-                if buf.len() + n > MAX_HTTP_BYTES {
+                if buf.len().saturating_add(n) > MAX_HTTP_BYTES {
                     send_http_response(
                         &mut stream,
                         "413 Payload Too Large",
@@ -342,31 +364,125 @@ fn handle_http_client(
                 }
                 buf.extend_from_slice(&chunk[..n]);
                 if header_end.is_none() {
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        header_end = Some(pos + 4);
+                    let sep_opt = buf
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|p| (p, 4))
+                        .or_else(|| buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2)));
+                    if let Some((pos, sep_len)) = sep_opt {
+                        let h_end = pos + sep_len;
+                        header_end = Some(h_end);
                         let headers_str = String::from_utf8_lossy(&buf[..pos]);
-                        for line in headers_str.lines() {
+                        let mut parsed_len: Option<usize> = None;
+                        let mut has_transfer_encoding = false;
+                        for line in headers_str.lines().skip(1) {
                             if let Some((k, v)) = line.split_once(':') {
-                                if k.eq_ignore_ascii_case("Content-Length") {
-                                    content_length = v.trim().parse().unwrap_or(0);
+                                if k.trim().eq_ignore_ascii_case("Content-Length") {
+                                    if parsed_len.is_some() {
+                                        send_http_response(
+                                            &mut stream,
+                                            "400 Bad Request",
+                                            r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Duplicate Content-Length header"},"id":null}"#,
+                                        );
+                                        return;
+                                    }
+                                    let Ok(len) = v.trim().parse::<usize>() else {
+                                        send_http_response(
+                                            &mut stream,
+                                            "400 Bad Request",
+                                            r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Content-Length header"},"id":null}"#,
+                                        );
+                                        return;
+                                    };
+                                    parsed_len = Some(len);
+                                } else if k.trim().eq_ignore_ascii_case("Transfer-Encoding") {
+                                    has_transfer_encoding = true;
                                 }
                             }
                         }
+                        let is_post = headers_str
+                            .lines()
+                            .next()
+                            .map(|line| line.starts_with("POST "))
+                            .unwrap_or(false);
+                        if has_transfer_encoding || (is_post && parsed_len.is_none()) {
+                            send_http_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Unsupported or missing HTTP framing"},"id":null}"#,
+                            );
+                            return;
+                        }
+                        content_length = parsed_len.unwrap_or(0);
+                        if content_length > MAX_HTTP_BYTES {
+                            send_http_response(
+                                &mut stream,
+                                "413 Payload Too Large",
+                                r#"{"jsonrpc":"2.0","error":{"code":-32003,"message":"Content-Length exceeds 256KB limit"},"id":null}"#,
+                            );
+                            return;
+                        }
+                        let Some(total_len) = h_end.checked_add(content_length) else {
+                            send_http_response(
+                                &mut stream,
+                                "400 Bad Request",
+                                r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Content-Length overflow"},"id":null}"#,
+                            );
+                            return;
+                        };
+                        if total_len > MAX_HTTP_BYTES {
+                            send_http_response(
+                                &mut stream,
+                                "413 Payload Too Large",
+                                r#"{"jsonrpc":"2.0","error":{"code":-32003,"message":"Payload too large"},"id":null}"#,
+                            );
+                            return;
+                        }
+                        expected_total_len = Some(total_len);
                     }
                 }
-                if let Some(h_end) = header_end {
-                    if buf.len() >= h_end + content_length {
+                if let Some(target_len) = expected_total_len {
+                    if buf.len() > target_len {
+                        send_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Unexpected trailing bytes after HTTP body"},"id":null}"#,
+                        );
+                        return;
+                    }
+                    if buf.len() == target_len {
                         break;
                     }
                 }
             }
-            Err(_) => break,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                send_http_response(
+                    &mut stream,
+                    "408 Request Timeout",
+                    r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Socket read timed out"},"id":null}"#,
+                );
+                return;
+            }
+            Err(_) => return,
         }
     }
 
     let Some(h_end) = header_end else {
         return;
     };
+    if let Some(target_len) = expected_total_len {
+        if buf.len() < target_len {
+            send_http_response(
+                &mut stream,
+                "400 Bad Request",
+                r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Incomplete HTTP request body"},"id":null}"#,
+            );
+            return;
+        }
+    }
     let head = String::from_utf8_lossy(&buf[..h_end]);
     if head.starts_with("OPTIONS ") {
         send_http_response(&mut stream, "204 No Content", "");

@@ -60,7 +60,7 @@ impl Mempool {
     /// ট্রানজ্যাকশনের কাঠামোগত বৈধতা, সিগনেচার, ন্যূনতম ফি এবং ডাবল-স্পেন্ড পরীক্ষা করে মেমপুলে যুক্ত করে
     pub fn add_transaction(&mut self, tx: Transaction) -> Result<Hash256, String> {
         // ১. কয়েনবেস ট্রানজ্যাকশন মেমপুলে আসতে পারবে না
-        if tx.is_coinbase() {
+        if tx.is_coinbase() || tx.block_height.is_some() {
             return Err("কয়েনবেস ট্রানজ্যাকশন মেমপুলে গ্রহণ করা হয় না".to_string());
         }
 

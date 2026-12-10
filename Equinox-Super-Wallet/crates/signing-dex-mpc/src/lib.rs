@@ -3,7 +3,7 @@
 
 pub mod broadcaster;
 pub use broadcaster::{BroadcastReceipt, LiveTestnetBroadcaster, TestnetNetwork, TestnetRpcConfig};
-use ed25519_dalek::{Signer as EdSigner, SigningKey as Ed25519SigningKey};
+use ed25519_dalek::{Signer as EdSigner, SigningKey as Ed25519SigningKey, VerifyingKey as Ed25519VerifyingKey};
 use hmac::{Hmac, Mac};
 use k256::ecdsa::{SigningKey as SecpSigningKey, VerifyingKey as SecpVerifyingKey};
 use k256::elliptic_curve::{Field, PrimeField};
@@ -73,12 +73,125 @@ pub struct EqxUtxoInput {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EqxUnsignedTx {
     pub chain_id: u64,
+    pub sender_public_key: [u8; 32],
     pub inputs: Vec<EqxUtxoInput>,
     pub recipient_address: String,
     pub change_address: String,
     pub send_amount_atomic: u64,
     pub fee_atomic: u64,
     pub timestamp: u64,
+}
+
+pub const EQX_TX_SIGNING_DOMAIN: &[u8] = b"EQX_MAINNET_TX_SIGNING_V2";
+
+mod sig64_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(sig: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut r_part = [0u8; 32];
+        let mut s_part = [0u8; 32];
+        r_part.copy_from_slice(&sig[0..32]);
+        s_part.copy_from_slice(&sig[32..64]);
+        (r_part, s_part).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let (r_part, s_part): ([u8; 32], [u8; 32]) = Deserialize::deserialize(deserializer)?;
+        let mut sig = [0u8; 64];
+        sig[0..32].copy_from_slice(&r_part);
+        sig[32..64].copy_from_slice(&s_part);
+        Ok(sig)
+    }
+}
+
+/// Wire-compatible mirror of `equinox_core::state::outpoint::OutPoint`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EqxBincodeOutPoint {
+    pub txid: [u8; 32],
+    pub vout: u32,
+}
+
+/// Wire-compatible mirror of `equinox_core::primitives::transaction::TxInput`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EqxBincodeTxInput {
+    pub prev_out: EqxBincodeOutPoint,
+    pub public_key: [u8; 32],
+    #[serde(with = "sig64_serde")]
+    pub signature: [u8; 64],
+}
+
+/// Wire-compatible mirror of `equinox_core::primitives::transaction::TxOutput`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EqxBincodeTxOutput {
+    pub amount: u64,
+    pub recipient_address: String,
+    pub unlock_height: u64,
+}
+
+/// Wire-compatible mirror of `equinox_core::primitives::transaction::Transaction`
+/// accepted by `equinox-core`'s `eqx_sendRawTransaction` (`bincode::deserialize::<Transaction>`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EqxBincodeTransaction {
+    pub version: u32,
+    pub chain_id: u64,
+    pub block_height: Option<u64>,
+    pub inputs: Vec<EqxBincodeTxInput>,
+    pub outputs: Vec<EqxBincodeTxOutput>,
+    pub timestamp: u64,
+    pub fee: u64,
+}
+
+impl EqxBincodeTransaction {
+    pub fn signing_message_for_chain(&self, chain_id: u64) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(280);
+        buf.extend_from_slice(EQX_TX_SIGNING_DOMAIN);
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        buf.extend_from_slice(&self.version.to_le_bytes());
+        match self.block_height {
+            Some(h) => {
+                buf.push(1);
+                buf.extend_from_slice(&h.to_le_bytes());
+            }
+            None => {
+                buf.push(0);
+            }
+        }
+        buf.extend_from_slice(&self.timestamp.to_le_bytes());
+        buf.extend_from_slice(&self.fee.to_le_bytes());
+
+        buf.extend_from_slice(&(self.inputs.len() as u32).to_le_bytes());
+        for inp in &self.inputs {
+            buf.extend_from_slice(&inp.prev_out.txid);
+            buf.extend_from_slice(&inp.prev_out.vout.to_le_bytes());
+            buf.extend_from_slice(&inp.public_key);
+        }
+
+        buf.extend_from_slice(&(self.outputs.len() as u32).to_le_bytes());
+        for out in &self.outputs {
+            buf.extend_from_slice(&out.amount.to_le_bytes());
+            buf.extend_from_slice(&out.unlock_height.to_le_bytes());
+            let addr_bytes = out.recipient_address.as_bytes();
+            buf.extend_from_slice(&(addr_bytes.len() as u32).to_le_bytes());
+            buf.extend_from_slice(addr_bytes);
+        }
+
+        buf
+    }
+
+    pub fn txid(&self) -> [u8; 32] {
+        let mut buf = self.signing_message_for_chain(self.chain_id);
+        for inp in &self.inputs {
+            buf.extend_from_slice(&inp.signature);
+        }
+        let first = Sha256::digest(&buf);
+        Sha256::digest(first).into()
+    }
 }
 
 /// প্রি-সাইন সিমুলেশন রিপোর্ট (এতে কোনো সিগনেচার বা র-ট্রানজ্যাকশন নেই, তাই ব্রডকাস্ট করা অসম্ভব)
@@ -157,14 +270,143 @@ pub struct ChainTransactionSigner;
 
 impl ChainTransactionSigner {
     pub fn verify_eqx_base58check(addr: &str) -> Result<(), ExecutionError> {
-        let decoded = bs58::decode(addr.trim())
-            .with_check(Some(0x21))
+        let trimmed = addr.trim();
+        let (body, expected_version) = if let Some(b) = trimmed.strip_prefix("teqx") {
+            (b, 0x6fu8)
+        } else if let Some(b) = trimmed.strip_prefix("eqx") {
+            (b, 0x21u8)
+        } else {
+            (trimmed, 0x21u8)
+        };
+        let decoded = bs58::decode(body)
+            .with_check(Some(expected_version))
             .into_vec()
             .map_err(|_| ExecutionError::InvalidAddress(addr.to_string()))?;
         if decoded.len() != 21 {
             return Err(ExecutionError::InvalidAddress(addr.to_string()));
         }
         Ok(())
+    }
+
+    pub fn verify_eqx_base58check_for_chain(
+        addr: &str,
+        chain_id: u64,
+    ) -> Result<(), ExecutionError> {
+        let trimmed = addr.trim();
+        let (body, expected_version) = match chain_id {
+            19333 => {
+                if let Some(b) = trimmed.strip_prefix("teqx") {
+                    (b, 0x6fu8)
+                } else {
+                    return Err(ExecutionError::InvalidAddress(addr.to_string()));
+                }
+            }
+            9333 => {
+                if let Some(b) = trimmed.strip_prefix("eqx") {
+                    (b, 0x21u8)
+                } else {
+                    (trimmed, 0x21u8)
+                }
+            }
+            other => {
+                return Err(ExecutionError::ChainIdMismatch {
+                    expected: 9333,
+                    actual: other,
+                })
+            }
+        };
+        let decoded = bs58::decode(body)
+            .with_check(Some(expected_version))
+            .into_vec()
+            .map_err(|_| ExecutionError::InvalidAddress(addr.to_string()))?;
+        if decoded.len() != 21 {
+            return Err(ExecutionError::InvalidAddress(addr.to_string()));
+        }
+        Ok(())
+    }
+
+    fn build_unsigned_l1_tx(tx: &EqxUnsignedTx) -> Result<EqxBincodeTransaction, ExecutionError> {
+        if tx.chain_id != 9333 && tx.chain_id != 19333 {
+            return Err(ExecutionError::ChainIdMismatch {
+                expected: 9333,
+                actual: tx.chain_id,
+            });
+        }
+        Self::verify_eqx_base58check_for_chain(&tx.recipient_address, tx.chain_id)?;
+        Self::verify_eqx_base58check_for_chain(&tx.change_address, tx.chain_id)?;
+
+        if tx.sender_public_key.iter().all(|&b| b == 0) {
+            return Err(ExecutionError::InvalidTransactionParams(
+                "Zero sender Ed25519 public key".into(),
+            ));
+        }
+        let vk = Ed25519VerifyingKey::from_bytes(&tx.sender_public_key)
+            .map_err(|e| ExecutionError::CryptoError(e.to_string()))?;
+        if vk.is_weak() {
+            return Err(ExecutionError::CryptoError("Weak Ed25519 public key".into()));
+        }
+
+        if tx.inputs.is_empty() || tx.send_amount_atomic == 0 || tx.fee_atomic < 10_000 {
+            return Err(ExecutionError::InvalidTransactionParams(
+                "Missing inputs, zero amount, or fee below minimum relay fee".into(),
+            ));
+        }
+
+        let mut total_in: u64 = 0;
+        for inp in &tx.inputs {
+            total_in = total_in.checked_add(inp.amount_atomic).ok_or_else(|| {
+                ExecutionError::InvalidTransactionParams("Input sum overflow".into())
+            })?;
+        }
+        let required = tx
+            .send_amount_atomic
+            .checked_add(tx.fee_atomic)
+            .ok_or_else(|| {
+                ExecutionError::InvalidTransactionParams("Send + fee overflow".into())
+            })?;
+        if total_in < required {
+            return Err(ExecutionError::InvalidTransactionParams(
+                "UTXO inputs insufficient for send amount + fee".into(),
+            ));
+        }
+        let change_amount = total_in - required;
+
+        let inputs = tx
+            .inputs
+            .iter()
+            .map(|inp| EqxBincodeTxInput {
+                prev_out: EqxBincodeOutPoint {
+                    txid: inp.prev_txid,
+                    vout: inp.vout,
+                },
+                public_key: tx.sender_public_key,
+                signature: [0u8; 64],
+            })
+            .collect();
+
+        let mut outputs = Vec::with_capacity(2);
+        outputs.push(EqxBincodeTxOutput {
+            amount: tx.send_amount_atomic,
+            recipient_address: tx.recipient_address.trim().to_string(),
+            unlock_height: 0,
+        });
+        if change_amount > 0 {
+            outputs.push(EqxBincodeTxOutput {
+                amount: change_amount,
+                recipient_address: tx.change_address.trim().to_string(),
+                unlock_height: 0,
+            });
+        }
+
+        Ok(EqxBincodeTransaction {
+            version: 1,
+            chain_id: tx.chain_id,
+            block_height: None,
+            inputs,
+            outputs,
+            timestamp: tx.timestamp,
+            fee: tx.fee_atomic,
+        })
     }
 
     /// ধাপ ৬.১: EVM ট্রানজ্যাকশন যাচাই ও EIP-155 Pre-Image Digest তৈরি (Simulation Step)
@@ -270,50 +512,18 @@ impl ChainTransactionSigner {
         })
     }
 
-    /// ধাপ ৬.৩: Equinox L1 UTXO ট্রানজ্যাকশন সিমুলেশন ও যাচাই
+    /// ধাপ ৬.৩: Equinox L1 UTXO ট্রানজ্যাকশন সিমুলেশন ও যাচাই (`EQX_MAINNET_TX_SIGNING_V2`)
     pub fn simulate_eqx_utxo_transaction(
         tx: &EqxUnsignedTx,
     ) -> Result<PreSignSimulationPreview, ExecutionError> {
-        if tx.chain_id != 9333 {
-            return Err(ExecutionError::ChainIdMismatch {
-                expected: 9333,
-                actual: tx.chain_id,
-            });
-        }
-        Self::verify_eqx_base58check(&tx.recipient_address)?;
-        Self::verify_eqx_base58check(&tx.change_address)?;
-
-        if tx.inputs.is_empty() || tx.send_amount_atomic == 0 || tx.fee_atomic < 10_000 {
-            return Err(ExecutionError::InvalidTransactionParams(
-                "Missing inputs, zero amount, or fee below minimum relay fee".into(),
-            ));
-        }
-
-        let total_in: u128 = tx.inputs.iter().map(|i| i.amount_atomic as u128).sum();
-        let required: u128 = (tx.send_amount_atomic as u128) + (tx.fee_atomic as u128);
-        if total_in < required {
-            return Err(ExecutionError::InvalidTransactionParams(
-                "UTXO inputs insufficient for send amount + fee".into(),
-            ));
-        }
-
-        let mut hasher = Sha256::new();
-        hasher.update(b"EQX_MAINNET_TX_SIGNING_V2");
-        hasher.update(&tx.chain_id.to_le_bytes());
-        hasher.update(&tx.timestamp.to_le_bytes());
-        hasher.update(&tx.fee_atomic.to_le_bytes());
-        for inp in &tx.inputs {
-            hasher.update(&inp.prev_txid);
-            hasher.update(&inp.vout.to_le_bytes());
-            hasher.update(&inp.amount_atomic.to_le_bytes());
-        }
-        hasher.update(tx.recipient_address.as_bytes());
-        hasher.update(&tx.send_amount_atomic.to_le_bytes());
-        let first: [u8; 32] = hasher.finalize().into();
+        let l1_tx = Self::build_unsigned_l1_tx(tx)?;
+        let signing_msg = l1_tx.signing_message_for_chain(tx.chain_id);
+        let first: [u8; 32] = Sha256::digest(&signing_msg).into();
         let digest: [u8; 32] = Sha256::digest(first).into();
+        let required: u128 = (tx.send_amount_atomic as u128) + (tx.fee_atomic as u128);
 
         Ok(PreSignSimulationPreview {
-            chain_id: 9333,
+            chain_id: tx.chain_id,
             pre_image_signing_digest: digest,
             sender_total_debit_atomic: required,
             recipient_net_credit_atomic: tx.send_amount_atomic as u128,
@@ -321,7 +531,7 @@ impl ChainTransactionSigner {
         })
     }
 
-    /// ধাপ ৬.৪: ইউজার অনুমোদন যাচাইয়ের পর Equinox L1 Ed25519 বাইনারি সাইনিং
+    /// ধাপ ৬.৪: ইউজার অনুমোদন যাচাইয়ের পর Equinox L1 Ed25519 + Bincode বাইনারি সাইনিং
     pub fn sign_eqx_utxo_transaction(
         tx: &EqxUnsignedTx,
         approval: &UserApprovalToken,
@@ -338,19 +548,25 @@ impl ChainTransactionSigner {
 
         let signing_key = Ed25519SigningKey::from_bytes(&**ed25519_secret_32);
         let pubkey_bytes = signing_key.verifying_key().to_bytes();
-        let signature = signing_key.sign(&preview.pre_image_signing_digest);
+        if pubkey_bytes != tx.sender_public_key {
+            return Err(ExecutionError::UnauthorizedSigningAttempt);
+        }
 
-        let mut raw_payload = Vec::with_capacity(256);
-        raw_payload.extend_from_slice(&preview.pre_image_signing_digest);
-        raw_payload.extend_from_slice(&pubkey_bytes);
-        raw_payload.extend_from_slice(&signature.to_bytes());
+        let mut l1_tx = Self::build_unsigned_l1_tx(tx)?;
+        let signing_msg = l1_tx.signing_message_for_chain(tx.chain_id);
+        let signature = signing_key.sign(&signing_msg).to_bytes();
+        for inp in &mut l1_tx.inputs {
+            inp.signature = signature;
+        }
 
-        let txid: [u8; 32] = Sha256::digest(Sha256::digest(&raw_payload)).into();
+        let raw_bincode = bincode::serialize(&l1_tx)
+            .map_err(|e| ExecutionError::CryptoError(format!("Bincode serialize failed: {}", e)))?;
+        let txid = l1_tx.txid();
 
         Ok(SignedRawTransaction {
-            chain_id: 9333,
+            chain_id: tx.chain_id,
             tx_hash_hex: format!("0x{}", hex::encode(txid)),
-            raw_tx_hex: format!("0x{}", hex::encode(raw_payload)),
+            raw_tx_hex: format!("0x{}", hex::encode(&raw_bincode)),
         })
     }
 }
@@ -1064,6 +1280,84 @@ mod tests {
         // RPC Guard must block non-TLS remote HTTP endpoints
         assert!(RpcSecurityGuard::validate_endpoint_url("http://88.198.10.20:8545").is_err());
         assert!(RpcSecurityGuard::validate_endpoint_url("https://rpc.equinoxnetwork.io").is_ok());
+    }
+
+    #[test]
+    fn test_eqx_utxo_signing_cross_compatibility_with_l1_bincode_and_ed25519() {
+        use ripemd::Ripemd160;
+
+        let sender_secret = Zeroizing::new([0x24u8; 32]);
+        let sender_sk = Ed25519SigningKey::from_bytes(&*sender_secret);
+        let sender_pubkey = sender_sk.verifying_key().to_bytes();
+
+        let recipient_sk = Ed25519SigningKey::from_bytes(&[0x55u8; 32]);
+        let recipient_pubkey = recipient_sk.verifying_key().to_bytes();
+
+        let make_legacy_e_addr = |pk: &[u8; 32]| -> String {
+            let h160 = Ripemd160::digest(Sha256::digest(pk));
+            let mut payload = [0u8; 21];
+            payload[0] = 0x21;
+            payload[1..21].copy_from_slice(&h160);
+            bs58::encode(payload).with_check().into_string()
+        };
+
+        let sender_addr = make_legacy_e_addr(&sender_pubkey);
+        let recipient_addr = make_legacy_e_addr(&recipient_pubkey);
+
+        let unsigned = EqxUnsignedTx {
+            chain_id: 9333,
+            sender_public_key: sender_pubkey,
+            inputs: vec![EqxUtxoInput {
+                prev_txid: [0xABu8; 32],
+                vout: 0,
+                amount_atomic: 50_0000_0000,
+            }],
+            recipient_address: recipient_addr.clone(),
+            change_address: sender_addr.clone(),
+            send_amount_atomic: 12_5000_0000,
+            fee_atomic: 10_000,
+            timestamp: 1_763_000_000,
+        };
+
+        let preview = ChainTransactionSigner::simulate_eqx_utxo_transaction(&unsigned).unwrap();
+        let approval = UserApprovalToken {
+            approved_digest: preview.pre_image_signing_digest,
+            approved_at_unix: 1000,
+            expires_at_unix: 1300,
+            explicit_user_consent: true,
+        };
+
+        let signed = ChainTransactionSigner::sign_eqx_utxo_transaction(
+            &unsigned,
+            &approval,
+            &sender_secret,
+            1100,
+        )
+        .unwrap();
+
+        let clean_hex = signed.raw_tx_hex.trim_start_matches("0x");
+        let raw_bytes = hex::decode(clean_hex).unwrap();
+        let decoded: EqxBincodeTransaction =
+            bincode::deserialize(&raw_bytes).expect("Must deserialize as L1 bincode Transaction");
+
+        assert_eq!(decoded.version, 1);
+        assert_eq!(decoded.chain_id, 9333);
+        assert_eq!(decoded.block_height, None);
+        assert_eq!(decoded.inputs.len(), 1);
+        assert_eq!(decoded.outputs.len(), 2);
+        assert_eq!(decoded.outputs[0].amount, 12_5000_0000);
+        assert_eq!(decoded.outputs[1].amount, 50_0000_0000 - 12_5000_0000 - 10_000);
+        assert_eq!(decoded.fee, 10_000);
+
+        let msg = decoded.signing_message_for_chain(9333);
+        let vk = Ed25519VerifyingKey::from_bytes(&decoded.inputs[0].public_key).unwrap();
+        let sig = ed25519_dalek::Signature::from_bytes(&decoded.inputs[0].signature);
+        assert!(vk.verify_strict(&msg, &sig).is_ok());
+
+        assert_eq!(
+            signed.tx_hash_hex,
+            format!("0x{}", hex::encode(decoded.txid()))
+        );
     }
 }
 

@@ -1,13 +1,11 @@
 ﻿// File: Equinox-Super-Wallet/crates/signing-dex-mpc/tests/e2e_testnet_broadcast.rs
 #![forbid(unsafe_code)]
 
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use equinox_signing_dex_mpc::{
-    ChainTransactionSigner, EvmUnsignedTx, ExecutionError, LiveTestnetBroadcaster,
-    SignedRawTransaction, TestnetNetwork, TestnetRpcConfig, UserApprovalToken,
+    ChainTransactionSigner, EqxBincodeTransaction, EqxUnsignedTx, EqxUtxoInput, EvmUnsignedTx,
+    ExecutionError, LiveTestnetBroadcaster, TestnetNetwork, TestnetRpcConfig, UserApprovalToken,
 };
 use ripemd::Ripemd160;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -16,99 +14,7 @@ use std::net::TcpListener;
 use std::thread;
 use zeroize::Zeroizing;
 
-const TX_SIGNING_DOMAIN: &[u8] = b"EQX_MAINNET_TX_SIGNING_V2";
 const EQX_VERSION_BYTE: u8 = 0x21;
-
-/// equinox-core/src/state/outpoint.rs এর হুবহু বাইনারি স্ট্রাকচার
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct L1OutPoint {
-    pub txid: [u8; 32],
-    pub vout: u32,
-}
-
-/// ৬৪-বাইট সিগনেচার Serde হেল্পার (equinox-core/src/primitives/transaction.rs এর সাথে সামঞ্জস্যপূর্ণ)
-mod sig64_serde {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    pub fn serialize<S>(sig: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut r = [0u8; 32];
-        let mut s = [0u8; 32];
-        r.copy_from_slice(&sig[0..32]);
-        s.copy_from_slice(&sig[32..64]);
-        (r, s).serialize(serializer)
-    }
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let (r, s): ([u8; 32], [u8; 32]) = Deserialize::deserialize(deserializer)?;
-        let mut sig = [0u8; 64];
-        sig[0..32].copy_from_slice(&r);
-        sig[32..64].copy_from_slice(&s);
-        Ok(sig)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct L1TxInput {
-    pub prev_out: L1OutPoint,
-    pub public_key: [u8; 32],
-    #[serde(with = "sig64_serde")]
-    pub signature: [u8; 64],
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct L1TxOutput {
-    pub amount: u64,
-    pub recipient_address: String,
-    pub unlock_height: u64,
-}
-
-/// equinox-core/src/primitives/transaction.rs এর হুবহু Transaction স্ট্রাকচার
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct L1Transaction {
-    pub version: u32,
-    pub inputs: Vec<L1TxInput>,
-    pub outputs: Vec<L1TxOutput>,
-    pub timestamp: u64,
-    pub fee: u64,
-}
-
-impl L1Transaction {
-    fn signing_message(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(256);
-        buf.extend_from_slice(TX_SIGNING_DOMAIN);
-        buf.extend_from_slice(&self.version.to_le_bytes());
-        buf.extend_from_slice(&self.timestamp.to_le_bytes());
-        buf.extend_from_slice(&self.fee.to_le_bytes());
-
-        buf.extend_from_slice(&(self.inputs.len() as u32).to_le_bytes());
-        for inp in &self.inputs {
-            buf.extend_from_slice(&inp.prev_out.txid);
-            buf.extend_from_slice(&inp.prev_out.vout.to_le_bytes());
-            buf.extend_from_slice(&inp.public_key);
-        }
-
-        buf.extend_from_slice(&(self.outputs.len() as u32).to_le_bytes());
-        for out in &self.outputs {
-            buf.extend_from_slice(&out.amount.to_le_bytes());
-            buf.extend_from_slice(&out.unlock_height.to_le_bytes());
-            buf.extend_from_slice(out.recipient_address.as_bytes());
-        }
-        buf
-    }
-
-    fn txid(&self) -> [u8; 32] {
-        let mut buf = self.signing_message();
-        for inp in &self.inputs {
-            buf.extend_from_slice(&inp.signature);
-        }
-        let first = Sha256::digest(&buf);
-        Sha256::digest(first).into()
-    }
-}
 
 fn pubkey_to_eqx_address(pubkey: &[u8; 32]) -> String {
     let sha = Sha256::digest(pubkey);
@@ -125,7 +31,7 @@ fn spawn_local_l1_rpc_harness() -> String {
     let addr = format!("http://{}", listener.local_addr().unwrap());
 
     thread::spawn(move || {
-        let mut mempool_txs: HashMap<String, L1Transaction> = HashMap::new();
+        let mut mempool_txs: HashMap<String, EqxBincodeTransaction> = HashMap::new();
         for _ in 0..2 {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = vec![0u8; 32 * 1024];
@@ -141,12 +47,14 @@ fn spawn_local_l1_rpc_harness() -> String {
                         let raw_hex = parsed["params"][0].as_str().unwrap_or("");
                         let clean = raw_hex.trim_start_matches("0x");
                         let tx_bytes = hex::decode(clean).expect("Valid hex");
-                        let tx: L1Transaction =
-                            bincode::deserialize(&tx_bytes).expect("Valid bincode L1Transaction");
+                        let tx: EqxBincodeTransaction = bincode::deserialize(&tx_bytes)
+                            .expect("Valid bincode EqxBincodeTransaction");
 
                         // Verify Ed25519 signature exactly as equinox-core/src/primitives/transaction.rs does
-                        let msg = tx.signing_message();
-                        let vk = VerifyingKey::from_bytes(&tx.inputs[0].public_key).unwrap();
+                        let msg = tx.signing_message_for_chain(tx.chain_id);
+                        let vk =
+                            ed25519_dalek::VerifyingKey::from_bytes(&tx.inputs[0].public_key)
+                                .unwrap();
                         let sig = ed25519_dalek::Signature::from_bytes(&tx.inputs[0].signature);
                         assert!(vk.verify_strict(&msg, &sig).is_ok());
 
@@ -197,11 +105,11 @@ fn spawn_local_l1_rpc_harness() -> String {
 fn test_end_to_end_equinox_l1_and_evm_testnet_broadcast_pipeline() {
     // ১. প্রেরক ও প্রাপকের আসল Ed25519 কী ও Base58Check (0x21) অ্যাড্রেস তৈরি
     let sender_secret = Zeroizing::new([0x24u8; 32]);
-    let sender_sk = SigningKey::from_bytes(&*sender_secret);
+    let sender_sk = ed25519_dalek::SigningKey::from_bytes(&*sender_secret);
     let sender_pubkey = sender_sk.verifying_key().to_bytes();
     let sender_address = pubkey_to_eqx_address(&sender_pubkey);
 
-    let recipient_sk = SigningKey::from_bytes(&[0x55u8; 32]);
+    let recipient_sk = ed25519_dalek::SigningKey::from_bytes(&[0x55u8; 32]);
     let recipient_address = pubkey_to_eqx_address(&recipient_sk.verifying_key().to_bytes());
 
     println!("[E2E Step 1] Sender EQX Address   : {}", sender_address);
@@ -211,54 +119,54 @@ fn test_end_to_end_equinox_l1_and_evm_testnet_broadcast_pipeline() {
     let input_utxo_amount = 50_0000_0000u64;
     let send_amount = 12_5000_0000u64;
     let fee_atomic = 10_000u64;
-    let change_amount = input_utxo_amount - send_amount - fee_atomic;
 
-    let mut l1_tx = L1Transaction {
-        version: 1,
-        inputs: vec![L1TxInput {
-            prev_out: L1OutPoint {
-                txid: [0xABu8; 32],
-                vout: 0,
-            },
-            public_key: sender_pubkey,
-            signature: [0u8; 64],
-        }],
-        outputs: vec![
-            L1TxOutput {
-                amount: send_amount,
-                recipient_address: recipient_address.clone(),
-                unlock_height: 0,
-            },
-            L1TxOutput {
-                amount: change_amount,
-                recipient_address: sender_address.clone(),
-                unlock_height: 0,
-            },
-        ],
-        timestamp: 1_763_000_000,
-        fee: fee_atomic,
-    };
-
-    // ৩. ইউজার অনুমোদন যাচাই ও অফলাইন Ed25519 সাইনিং
-    let signing_msg = l1_tx.signing_message();
-    let pre_image_digest: [u8; 32] = Sha256::digest(Sha256::digest(&signing_msg)).into();
-
-    let sig = sender_sk.sign(&signing_msg);
-    l1_tx.inputs[0].signature = sig.to_bytes();
-
-    let expected_txid_hex = hex::encode(l1_tx.txid());
-    let bincode_bytes = bincode::serialize(&l1_tx).expect("Serialize L1Transaction");
-    let raw_tx_hex = format!("0x{}", hex::encode(&bincode_bytes));
-
-    let signed_payload = SignedRawTransaction {
+    let unsigned = EqxUnsignedTx {
         chain_id: 9333,
-        tx_hash_hex: format!("0x{}", expected_txid_hex),
-        raw_tx_hex,
+        sender_public_key: sender_pubkey,
+        inputs: vec![EqxUtxoInput {
+            prev_txid: [0xABu8; 32],
+            vout: 0,
+            amount_atomic: input_utxo_amount,
+        }],
+        recipient_address: recipient_address.clone(),
+        change_address: sender_address.clone(),
+        send_amount_atomic: send_amount,
+        fee_atomic,
+        timestamp: 1_763_000_000,
     };
 
-    println!("[E2E Step 2] Pre-Image Digest     : 0x{}", hex::encode(pre_image_digest));
-    println!("[E2E Step 2] Signed Bincode Size  : {} bytes", bincode_bytes.len());
-    println!("[E2E Step 2] Computed L1 TxID     : {}", signed_payload.tx_hash_hex);
+    let preview = ChainTransactionSigner::simulate_eqx_utxo_transaction(&unsigned).unwrap();
+    let approval = UserApprovalToken {
+        approved_digest: preview.pre_image_signing_digest,
+        approved_at_unix: 1_763_000_000,
+        expires_at_unix: 1_763_000_600,
+        explicit_user_consent: true,
+    };
+
+    let signed_payload = ChainTransactionSigner::sign_eqx_utxo_transaction(
+        &unsigned,
+        &approval,
+        &sender_secret,
+        1_763_000_005,
+    )
+    .unwrap();
+    let expected_txid_hex = signed_payload
+        .tx_hash_hex
+        .trim_start_matches("0x")
+        .to_string();
+
+    println!(
+        "[E2E Step 2] Pre-Image Digest     : 0x{}",
+        hex::encode(preview.pre_image_signing_digest)
+    );
+    println!(
+        "[E2E Step 2] Signed Bincode Size  : {} bytes",
+        signed_payload.raw_tx_hex.trim_start_matches("0x").len() / 2
+    );
+    println!(
+        "[E2E Step 2] Computed L1 TxID     : {}",
+        signed_payload.tx_hash_hex
+    );
 
     // ৪. লোকাল টেস্টনেট RPC সার্ভারে ব্রডকাস্ট এবং eqx_getTransactionByHash দিয়ে অন-চেইন ভেরিফিকেশন
     let rpc_url = spawn_local_l1_rpc_harness();

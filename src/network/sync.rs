@@ -123,8 +123,8 @@ impl BlockSyncEngine {
                 return Err("পিয়ার অবৈধ প্রুফ-অফ-ওয়ার্ক (PoW) হেডার পাঠিয়েছে".to_string());
             }
 
-            // ৩. মেইন চেইনে সংযোগ
-            if let Err(e) = fork_resolver.append_to_main_chain(hdr) {
+            // ৩. মেইন চেইন বা ক্যান্ডিডেট ফর্ক ট্রিতে সংযোগ
+            if let Err(e) = fork_resolver.stage_candidate_header(hdr) {
                 peer_manager.penalize_peer(
                     peer_addr,
                     MisbehaviorReason::InvalidBlockHeaderOrPoW,

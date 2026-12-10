@@ -110,6 +110,7 @@ impl TxOutput {
 pub struct Transaction {
     pub version: u32,
     pub chain_id: u64,
+    pub block_height: Option<u64>,
     pub inputs: Vec<TxInput>,
     pub outputs: Vec<TxOutput>,
     pub timestamp: u64,
@@ -136,6 +137,7 @@ impl Transaction {
         Self {
             version: 1,
             chain_id,
+            block_height: None,
             inputs,
             outputs,
             timestamp,
@@ -168,6 +170,7 @@ impl Transaction {
         Self {
             version: 1,
             chain_id,
+            block_height: Some(block_height),
             inputs: Vec::new(),
             outputs: vec![TxOutput::new(total_reward, miner_address)],
             timestamp,
@@ -191,6 +194,15 @@ impl Transaction {
         buf.extend_from_slice(TX_SIGNING_DOMAIN);
         buf.extend_from_slice(&chain_id.to_le_bytes());
         buf.extend_from_slice(&self.version.to_le_bytes());
+        match self.block_height {
+            Some(h) => {
+                buf.push(1);
+                buf.extend_from_slice(&h.to_le_bytes());
+            }
+            None => {
+                buf.push(0);
+            }
+        }
         buf.extend_from_slice(&self.timestamp.to_le_bytes());
         buf.extend_from_slice(&self.fee.to_le_bytes());
 
@@ -395,5 +407,19 @@ mod tests {
         // Even if an attacker mutates tx.chain_id to Mainnet's 9333, signature verification fails
         tx.chain_id = mainnet_cfg.chain_id;
         assert!(!tx.verify_signatures_for_chain(MAINNET_CHAIN_ID));
+    }
+
+    #[test]
+    fn test_coinbase_block_height_commitment_in_signing_message_and_txid() {
+        let kp = KeyPair::generate();
+        let addr = pubkey_to_address(&kp.public_key());
+
+        let cb_h1 = Transaction::new_coinbase(1, addr.clone(), 0, 1_729_468_815);
+        let cb_h2 = Transaction::new_coinbase(2, addr, 0, 1_729_468_815);
+
+        assert_eq!(cb_h1.block_height, Some(1));
+        assert_eq!(cb_h2.block_height, Some(2));
+        assert_ne!(cb_h1.signing_message(), cb_h2.signing_message());
+        assert_ne!(cb_h1.txid(), cb_h2.txid());
     }
 }

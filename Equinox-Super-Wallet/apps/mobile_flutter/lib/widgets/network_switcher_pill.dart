@@ -60,13 +60,26 @@ class NetworkSwitcherPill extends StatelessWidget {
           ],
           child: Container(
             padding: EdgeInsets.symmetric(
-              horizontal: compact ? 8 : 10,
+              horizontal: compact ? 10 : 12,
               vertical: compact ? 6 : 7,
             ),
             decoration: BoxDecoration(
-              color: accent.withValues(alpha: 0.12),
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  accent.withValues(alpha: 0.16),
+                  accent.withValues(alpha: 0.08),
+                ],
+              ),
               borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: accent.withValues(alpha: 0.45)),
+              border: Border.all(color: accent.withValues(alpha: 0.42)),
+              boxShadow: [
+                BoxShadow(
+                  color: accent.withValues(alpha: 0.14),
+                  blurRadius: 10,
+                ),
+              ],
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -172,24 +185,49 @@ class TestnetModeBanner extends StatelessWidget {
         return Container(
           key: const ValueKey('testnet-mode-banner'),
           width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          height: 34,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
           decoration: BoxDecoration(
-            color: NetworkColors.testnetCyberCyan.withValues(alpha: 0.12),
+            gradient: LinearGradient(
+              begin: Alignment.centerLeft,
+              end: Alignment.centerRight,
+              colors: [
+                NetworkColors.testnetCyberCyan.withValues(alpha: 0.05),
+                NetworkColors.testnetCyberCyan.withValues(alpha: 0.11),
+                NetworkColors.testnetCyberCyan.withValues(alpha: 0.05),
+              ],
+            ),
             border: Border.all(
-              color: NetworkColors.testnetCyberCyan.withValues(alpha: 0.35),
+              color: NetworkColors.testnetCyberCyan.withValues(alpha: 0.26),
             ),
             borderRadius: BorderRadius.circular(10),
           ),
-          child: const Row(
+          child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(
+              Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: NetworkColors.testnetCyberCyan,
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: NetworkColors.testnetCyberCyan
+                          .withValues(alpha: 0.7),
+                      blurRadius: 6,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 7),
+              const Icon(
                 Icons.science_outlined,
                 color: NetworkColors.testnetCyberCyan,
-                size: 14,
+                size: 13.5,
               ),
-              SizedBox(width: 6),
-              Flexible(
+              const SizedBox(width: 6),
+              const Flexible(
                 child: Text(
                   'TESTNET MODE — No Real Value',
                   overflow: TextOverflow.ellipsis,
@@ -197,7 +235,7 @@ class TestnetModeBanner extends StatelessWidget {
                     color: NetworkColors.testnetCyberCyan,
                     fontSize: 11,
                     fontWeight: FontWeight.w700,
-                    letterSpacing: 0.3,
+                    letterSpacing: 0.35,
                   ),
                 ),
               ),

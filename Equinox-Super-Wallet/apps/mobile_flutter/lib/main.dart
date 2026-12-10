@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:forui/forui.dart';
 import 'eqx_auth_screen.dart';
 import 'eqx_clean_merchant_tab.dart';
 import 'eqx_clean_wallet_tab.dart';
@@ -36,14 +37,25 @@ ButtonStyle _primaryGradientButtonStyle(ThemePalette palette) {
   return ButtonStyle(
     backgroundColor: WidgetStateProperty.resolveWith((states) {
       if (states.contains(WidgetState.disabled)) {
-        return palette.primary.withValues(alpha: 0.35);
+        return ThemePalette.disabledSurface;
       }
       if (states.contains(WidgetState.hovered)) {
-        return palette.primary.withValues(alpha: 0.90);
+        return Color.lerp(palette.primary, Colors.white, 0.08)!;
       }
       return palette.primary;
     }),
-    foregroundColor: WidgetStatePropertyAll(palette.onPrimary),
+    foregroundColor: WidgetStateProperty.resolveWith((states) {
+      if (states.contains(WidgetState.disabled)) {
+        return ThemePalette.disabledText;
+      }
+      return palette.onPrimary;
+    }),
+    side: WidgetStateProperty.resolveWith((states) {
+      if (states.contains(WidgetState.disabled)) {
+        return const BorderSide(color: ThemePalette.disabledBorder);
+      }
+      return BorderSide.none;
+    }),
     overlayColor: WidgetStatePropertyAll(Colors.white.withValues(alpha: 0.08)),
     elevation: const WidgetStatePropertyAll(0),
     padding: const WidgetStatePropertyAll(
@@ -51,7 +63,7 @@ ButtonStyle _primaryGradientButtonStyle(ThemePalette palette) {
     ),
     shape: const WidgetStatePropertyAll(
       RoundedRectangleBorder(
-        borderRadius: BorderRadius.all(Radius.circular(10)),
+        borderRadius: BorderRadius.all(Radius.circular(12)),
       ),
     ),
   );
@@ -150,7 +162,16 @@ class EquinoxSuperWalletApp extends StatelessWidget {
         return MaterialApp(
           title: 'Equinox Wallet',
           debugShowCheckedModeBanner: false,
+          localizationsDelegates: FLocalizations.localizationsDelegates,
+          supportedLocales: FLocalizations.supportedLocales,
           theme: theme,
+          builder: (context, child) {
+            final isTouch = MediaQuery.sizeOf(context).width < 900;
+            return FTheme(
+              data: buildEqxForuiTheme(palette, touch: isTouch),
+              child: child ?? const SizedBox.shrink(),
+            );
+          },
           home: const _EqxRootGate(),
         );
       },
@@ -434,121 +455,162 @@ class _DappApprovalDialog extends StatelessWidget {
     final palette = ThemeController.paletteFor(ThemeController.currentSkin);
     final isConnection = request.method == 'eth_requestAccounts';
     final isSigning = request.method == 'personal_sign';
-    return AlertDialog(
-      backgroundColor: palette.surface,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
-        side: BorderSide(color: palette.border),
-      ),
-      title: Text(
-        isConnection
-            ? 'Connect to Equinox?'
-            : isSigning
-                ? 'Sign message?'
-                : 'Switch network?',
-        style: const TextStyle(color: Colors.white, fontSize: 18),
-      ),
-      content: SizedBox(
-        width: 420,
-        child: SingleChildScrollView(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text(
-                'Requesting site',
-                style: TextStyle(color: Colors.white60, fontSize: 11),
-              ),
-              const SizedBox(height: 4),
-              SelectableText(
-                request.origin,
-                style: TextStyle(
-                  color: palette.primary,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 14),
-              Text(
-                isConnection
-                    ? 'This site wants to view your EVM account and request signatures.'
-                    : isSigning
-                        ? 'Only sign messages you understand and trust. Message signing can authorize actions on this site.'
-                        : 'This site wants to switch the active EVM network.',
-                style: const TextStyle(color: Colors.white70, fontSize: 12),
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'Wallet account',
-                style: TextStyle(color: Colors.white60, fontSize: 11),
-              ),
-              const SizedBox(height: 4),
-              SelectableText(
-                walletAddress,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 11,
-                  fontFamily: 'monospace',
-                ),
-              ),
-              if (isSigning && messageHex != null) ...[
-                const SizedBox(height: 14),
-                const Text(
-                  'Message',
-                  style: TextStyle(color: Colors.white60, fontSize: 11),
-                ),
-                const SizedBox(height: 4),
-                SelectableText(
-                  _decodePersonalSignMessage(messageHex!),
-                  style: const TextStyle(color: Colors.white, fontSize: 12),
-                ),
-                const SizedBox(height: 10),
-                const Text(
-                  'Exact hex payload',
-                  style: TextStyle(color: Colors.white60, fontSize: 11),
-                ),
-                const SizedBox(height: 4),
-                SelectableText(
-                  messageHex!,
-                  style: const TextStyle(
-                    color: Colors.white70,
-                    fontSize: 10,
-                    fontFamily: 'monospace',
-                  ),
-                ),
-                if (requestedAddress != null) ...[
-                  const SizedBox(height: 10),
-                  Text(
-                    'Requested signer: $requestedAddress',
-                    style: const TextStyle(color: Colors.white60, fontSize: 10),
-                  ),
-                ],
-              ],
-              if (requestedChainId != null) ...[
-                const SizedBox(height: 14),
-                Text(
-                  '${_dappChainNames[requestedChainId]} ($requestedChainId)',
-                  style: TextStyle(
-                    color: palette.primary,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
+    return FDialog(
+      constraints: const BoxConstraints(minWidth: 300, maxWidth: 460),
+      builder: (context, style) => Padding(
+        padding: const EdgeInsets.all(22),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                FBadge(
+                  variant: FBadgeVariant.outline,
+                  child: Text(
+                    isConnection
+                        ? 'DAPP CONNECT'
+                        : isSigning
+                            ? 'SIGNATURE'
+                            : 'NETWORK',
+                    style: TextStyle(
+                      color: palette.primary,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.7,
+                    ),
                   ),
                 ),
               ],
-            ],
-          ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              isConnection
+                  ? 'Connect to Equinox?'
+                  : isSigning
+                      ? 'Sign message?'
+                      : 'Switch network?',
+              style: style.titleTextStyle.copyWith(fontSize: 18),
+            ),
+            const SizedBox(height: 12),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 340),
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      'Requesting site',
+                      style: TextStyle(color: Colors.white60, fontSize: 11),
+                    ),
+                    const SizedBox(height: 4),
+                    SelectableText(
+                      request.origin,
+                      style: TextStyle(
+                        color: palette.primary,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      isConnection
+                          ? 'This site wants to view your EVM account and request signatures.'
+                          : isSigning
+                              ? 'Only sign messages you understand and trust. Message signing can authorize actions on this site.'
+                              : 'This site wants to switch the active EVM network.',
+                      style: const TextStyle(color: Colors.white70, fontSize: 12),
+                    ),
+                    const SizedBox(height: 12),
+                    const Text(
+                      'Wallet account',
+                      style: TextStyle(color: Colors.white60, fontSize: 11),
+                    ),
+                    const SizedBox(height: 4),
+                    SelectableText(
+                      walletAddress,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
+                    if (isSigning && messageHex != null) ...[
+                      const SizedBox(height: 14),
+                      const Text(
+                        'Message',
+                        style: TextStyle(color: Colors.white60, fontSize: 11),
+                      ),
+                      const SizedBox(height: 4),
+                      SelectableText(
+                        _decodePersonalSignMessage(messageHex!),
+                        style:
+                            const TextStyle(color: Colors.white, fontSize: 12),
+                      ),
+                      const SizedBox(height: 10),
+                      const Text(
+                        'Exact hex payload',
+                        style: TextStyle(color: Colors.white60, fontSize: 11),
+                      ),
+                      const SizedBox(height: 4),
+                      SelectableText(
+                        messageHex!,
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 10,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                      if (requestedAddress != null) ...[
+                        const SizedBox(height: 10),
+                        Text(
+                          'Requested signer: $requestedAddress',
+                          style: const TextStyle(
+                              color: Colors.white60, fontSize: 10),
+                        ),
+                      ],
+                    ],
+                    if (requestedChainId != null) ...[
+                      const SizedBox(height: 14),
+                      Text(
+                        '${_dappChainNames[requestedChainId]} ($requestedChainId)',
+                        style: TextStyle(
+                          color: palette.primary,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 18),
+            Wrap(
+              alignment: WrapAlignment.end,
+              spacing: 10,
+              runSpacing: 8,
+              children: [
+                FButton(
+                  variant: FButtonVariant.outline,
+                  size: FButtonSizeVariant.sm,
+                  mainAxisSize: MainAxisSize.min,
+                  onPress: () => Navigator.of(context).pop(false),
+                  child: const Text('Reject'),
+                ),
+                FButton(
+                  variant: FButtonVariant.primary,
+                  size: FButtonSizeVariant.sm,
+                  mainAxisSize: MainAxisSize.min,
+                  onPress: () => Navigator.of(context).pop(true),
+                  child: const Text('Approve'),
+                ),
+              ],
+            ),
+          ],
         ),
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(false),
-          child: const Text('Reject'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(context).pop(true),
-          child: const Text('Approve'),
-        ),
-      ],
     );
   }
 }
@@ -577,17 +639,43 @@ class EquinoxCleanShell extends StatefulWidget {
 
 class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
   static const double _sidebarWidth = 236;
+  static const double _desktopPinnedBreakpoint = 1024;
 
   late int _index;
+  bool _hasInitializedSidebar = false;
+  bool _userUnpinnedDesktop = false;
+  bool _sidebarOpen = false;
+  bool _sidebarPinned = false;
+  Timer? _hoverCloseTimer;
 
   @override
   void initState() {
     super.initState();
     _index = widget.initialIndex.clamp(0, _pages.length - 1);
   }
-  bool _sidebarOpen = false;
-  bool _sidebarPinned = false;
-  Timer? _hoverCloseTimer;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final width = MediaQuery.sizeOf(context).width;
+    if (!_hasInitializedSidebar) {
+      _hasInitializedSidebar = true;
+      if (width >= _desktopPinnedBreakpoint) {
+        _sidebarPinned = true;
+        _sidebarOpen = true;
+      }
+      return;
+    }
+    if (width < _desktopPinnedBreakpoint && _sidebarPinned) {
+      _sidebarPinned = false;
+      _sidebarOpen = false;
+    } else if (width >= _desktopPinnedBreakpoint &&
+        !_sidebarPinned &&
+        !_userUnpinnedDesktop) {
+      _sidebarPinned = true;
+      _sidebarOpen = true;
+    }
+  }
 
   static const List<Widget> _pages = [
     EqxCleanWalletTab(),
@@ -757,14 +845,21 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
     return ValueListenableBuilder<String>(
       valueListenable: EqxI18n.localeNotifier,
       builder: (context, _, __) {
-        final theme = Theme.of(context);
-        final palette = ThemeController.paletteFor(ThemeController.currentSkin);
-        final isDesktop = MediaQuery.of(context).size.width >= 900;
+        return ValueListenableBuilder<PremiumSkin>(
+          valueListenable: ThemeController.skin,
+          builder: (context, skin, _) {
+            final theme = Theme.of(context);
+            final palette = ThemeController.paletteFor(skin);
+            final isDesktop = MediaQuery.of(context).size.width >= 900;
 
-        if (isDesktop) {
-          return _buildDesktopSlideShell(palette);
-        }
-        return _buildMobileShell(theme, palette);
+            return FTheme(
+              data: buildEqxForuiTheme(palette, touch: !isDesktop),
+              child: isDesktop
+                  ? _buildDesktopSlideShell(palette)
+                  : _buildMobileShell(theme, palette),
+            );
+          },
+        );
       },
     );
   }
@@ -773,113 +868,120 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
   Widget _buildDesktopSlideShell(ThemePalette palette) {
     final mainContent = Column(
       children: [
-        // Slim Top Header Bar
+        // Slim Pro Exchange Top Header Bar
         Container(
-          height: 54,
+          height: 56,
           padding: const EdgeInsets.symmetric(horizontal: 14),
           decoration: BoxDecoration(
             color: palette.background,
-            border: Border(bottom: BorderSide(color: palette.border)),
+            border: Border(
+              bottom: BorderSide(
+                color: Colors.white.withValues(alpha: 0.08),
+              ),
+            ),
           ),
           child: Row(
             children: [
               // Slide Sidebar Toggle Button
-              Tooltip(
-                message: _sidebarOpen ? 'Close Menu' : 'Slide Menu',
-                child: InkWell(
-                  onTap: () {
-                    setState(() {
-                      if (_sidebarPinned) {
-                        _sidebarPinned = false;
-                        _sidebarOpen = false;
-                      } else {
-                        _sidebarOpen = !_sidebarOpen;
-                      }
-                    });
-                  },
-                  borderRadius: BorderRadius.circular(9),
-                  child: Container(
-                    width: 34,
-                    height: 34,
-                    decoration: BoxDecoration(
-                      color: palette.surface,
-                      borderRadius: BorderRadius.circular(9),
-                      border: Border.all(
-                        color: _sidebarOpen
-                            ? palette.primary.withValues(alpha: 0.55)
-                            : palette.border,
-                      ),
-                    ),
-                    child: Icon(
-                      _sidebarOpen ? Icons.menu_open_rounded : Icons.menu_rounded,
-                      color: _sidebarOpen ? palette.primary : Colors.white70,
-                      size: 18,
-                    ),
-                  ),
+              FButton.icon(
+                variant: _sidebarOpen
+                    ? FButtonVariant.secondary
+                    : FButtonVariant.outline,
+                size: FButtonSizeVariant.sm,
+                semanticsTooltip: _sidebarOpen ? 'Close Menu' : 'Slide Menu',
+                semanticsLabel: _sidebarOpen ? 'Close Menu' : 'Slide Menu',
+                onPress: () {
+                  setState(() {
+                    if (_sidebarPinned) {
+                      _sidebarPinned = false;
+                      _sidebarOpen = false;
+                      _userUnpinnedDesktop = true;
+                    } else {
+                      _sidebarOpen = !_sidebarOpen;
+                    }
+                  });
+                },
+                child: Icon(
+                  _sidebarOpen ? Icons.menu_open_rounded : Icons.menu_rounded,
+                  color: _sidebarOpen ? palette.primary : Colors.white70,
+                  size: 17,
                 ),
               ),
               const SizedBox(width: 10),
               // Quick Brand Badge
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                decoration: BoxDecoration(
-                  color: palette.primary.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(7),
-                  border: Border.all(
-                    color: palette.primary.withValues(alpha: 0.4),
+              FBadge(
+                variant: FBadgeVariant.secondary,
+                style: FBadgeStyleDelta.delta(
+                  decoration: DecorationDelta.value(
+                    BoxDecoration(
+                      color: palette.primary.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(7),
+                      border: Border.all(
+                        color: palette.primary.withValues(alpha: 0.45),
+                      ),
+                    ),
                   ),
-                ),
-                child: Text(
-                  'EQX',
-                  style: TextStyle(
+                  labelTextStyle: TextStyleDelta.delta(
                     color: palette.primary,
                     fontSize: 10.5,
                     fontWeight: FontWeight.w900,
                     letterSpacing: 0.6,
                   ),
                 ),
+                child: const Text('EQX'),
               ),
               const SizedBox(width: 10),
               Text(
                 _pageTitles[_index],
                 style: const TextStyle(
                   color: Colors.white,
-                  fontSize: 16,
+                  fontSize: 15.5,
                   fontWeight: FontWeight.w700,
                   letterSpacing: -0.2,
+                ),
+              ),
+              const SizedBox(width: 8),
+              FBadge(
+                variant: FBadgeVariant.outline,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: palette.primary,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    const Text(
+                      'PRO',
+                      style: TextStyle(
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.6,
+                      ),
+                    ),
+                  ],
                 ),
               ),
               const Spacer(),
               const NetworkSwitcherPill(compact: true),
               const SizedBox(width: 8),
-              InkWell(
-                onTap: _openMerchantPos,
-                borderRadius: BorderRadius.circular(9),
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: palette.surface,
-                    borderRadius: BorderRadius.circular(9),
-                    border: Border.all(color: palette.border),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.storefront_rounded,
-                          color: palette.primary, size: 14),
-                      const SizedBox(width: 5),
-                      const Text(
-                        'POS',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ),
+              FButton(
+                variant: FButtonVariant.outline,
+                size: FButtonSizeVariant.sm,
+                mainAxisSize: MainAxisSize.min,
+                onPress: _openMerchantPos,
+                prefix: Icon(
+                  Icons.storefront_rounded,
+                  color: palette.primary,
+                  size: 14,
+                ),
+                child: const Text(
+                  'POS',
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
                 ),
               ),
               const SizedBox(width: 8),
@@ -918,7 +1020,7 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
           // Left-Edge Invisible Hover + Swipe-Right Trigger Strip
           Positioned(
             left: 0,
-            top: 54,
+            top: 56,
             bottom: 0,
             width: 16,
             child: MouseRegion(
@@ -1017,25 +1119,169 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
     );
   }
 
+  Widget _buildExchangeSidebarItem({
+    required ThemePalette palette,
+    required IconData icon,
+    required String label,
+    required VoidCallback onPress,
+    bool selected = false,
+  }) {
+    final item = FSidebarItem(
+      icon: Icon(icon),
+      label: Text(label),
+      selected: selected,
+      onPress: onPress,
+    );
+    if (!selected) return item;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.centerLeft,
+          end: Alignment.centerRight,
+          colors: [
+            palette.primary.withValues(alpha: 0.18),
+            palette.primary.withValues(alpha: 0.04),
+          ],
+        ),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: palette.primary.withValues(alpha: 0.34)),
+      ),
+      child: Stack(
+        alignment: Alignment.centerLeft,
+        children: [
+          Positioned(
+            left: 3,
+            top: 9,
+            bottom: 9,
+            child: Container(
+              width: 3,
+              decoration: BoxDecoration(
+                color: palette.primary,
+                borderRadius: BorderRadius.circular(4),
+                boxShadow: [
+                  BoxShadow(
+                    color: palette.primary.withValues(alpha: 0.75),
+                    blurRadius: 8,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(left: 4),
+            child: item,
+          ),
+        ],
+      ),
+    );
+  }
 
   Widget _buildSidebarPanel(ThemePalette palette) {
-    return Container(
-      decoration: BoxDecoration(
-        color: palette.surface,
-        border: Border(right: BorderSide(color: palette.border)),
+    final itemStyle = FSidebarItemStyleDelta.delta(
+      padding: const EdgeInsetsGeometryDelta.value(
+        EdgeInsets.symmetric(horizontal: 11, vertical: 10),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      borderRadius: BorderRadius.circular(10),
+      backgroundColor: FVariants<FTappableVariantConstraint, FTappableVariant, Color, Delta>(
+        Colors.transparent,
+        variants: {
+          [FTappableVariant.selected]: Colors.transparent,
+          [FTappableVariant.hovered, FTappableVariant.pressed]:
+              palette.raisedSurface.withValues(alpha: 0.85),
+        },
+      ),
+      textStyle: FVariants<FTappableVariantConstraint, FTappableVariant, TextStyle, TextStyleDelta>.from(
+        const TextStyle(
+          color: Color(0xFFA1A1AA),
+          fontSize: 13,
+          fontWeight: FontWeight.w500,
+          overflow: TextOverflow.ellipsis,
+          height: 1.1,
+        ),
+        variants: {
+          [FTappableVariant.selected]: const TextStyleDelta.delta(
+            color: Colors.white,
+            fontWeight: FontWeight.w700,
+          ),
+          [FTappableVariant.hovered]: const TextStyleDelta.delta(
+            color: Colors.white,
+          ),
+        },
+      ),
+      iconStyle: FVariants<FTappableVariantConstraint, FTappableVariant, IconThemeData, IconThemeDataDelta>.from(
+        const IconThemeData(color: Color(0xFFA1A1AA), size: 17),
+        variants: {
+          [FTappableVariant.selected]: IconThemeDataDelta.delta(
+            color: palette.primary,
+          ),
+          [FTappableVariant.hovered]: const IconThemeDataDelta.delta(
+            color: Colors.white,
+          ),
+        },
+      ),
+    );
+
+    return FSidebar(
+      style: FSidebarStyleDelta.delta(
+        constraints: const BoxConstraints.tightFor(width: _sidebarWidth),
+        decoration: DecorationDelta.value(
+          BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                palette.cardGradientTop,
+                palette.background,
+              ],
+            ),
+            border: Border(
+              right: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
+            ),
+          ),
+        ),
+        headerPadding: const EdgeInsetsGeometryDelta.value(EdgeInsets.zero),
+        contentPadding: const EdgeInsetsGeometryDelta.value(
+          EdgeInsets.symmetric(vertical: 10),
+        ),
+        footerPadding: const EdgeInsetsGeometryDelta.value(
+          EdgeInsets.fromLTRB(12, 8, 12, 14),
+        ),
+        groupStyle: FSidebarGroupStyleDelta.delta(
+          padding: const EdgeInsetsDelta.value(
+            EdgeInsets.symmetric(horizontal: 10),
+          ),
+          labelStyle: const TextStyleDelta.delta(
+            color: Color(0xFF71717A),
+            fontSize: 10,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 1.0,
+          ),
+          childrenSpacing: 4,
+          childrenPadding: const EdgeInsetsGeometryDelta.value(
+            EdgeInsets.only(bottom: 14),
+          ),
+          itemStyle: itemStyle,
+        ),
+      ),
+      header: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 10, 14),
+            padding: const EdgeInsets.fromLTRB(14, 14, 10, 14),
             child: Row(
               children: [
                 Container(
-                  width: 32,
-                  height: 32,
+                  width: 34,
+                  height: 34,
                   decoration: BoxDecoration(
-                    color: palette.primary.withValues(alpha: 0.14),
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        palette.primary.withValues(alpha: 0.24),
+                        palette.raisedSurface,
+                      ],
+                    ),
                     borderRadius: BorderRadius.circular(9),
                     border: Border.all(
                       color: palette.primary.withValues(alpha: 0.5),
@@ -1068,7 +1314,7 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                         ),
                       ),
                       Text(
-                        'SUPER-WALLET',
+                        'PRO TERMINAL',
                         style: TextStyle(
                           color: Color(0xFF71717A),
                           fontSize: 8.5,
@@ -1079,218 +1325,124 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                     ],
                   ),
                 ),
-                IconButton(
-                  tooltip: _sidebarPinned ? 'Switch to Auto-Slide' : 'Pin Sidebar',
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () {
+                FButton.icon(
+                  variant: _sidebarPinned
+                      ? FButtonVariant.secondary
+                      : FButtonVariant.ghost,
+                  size: FButtonSizeVariant.xs,
+                  semanticsTooltip:
+                      _sidebarPinned ? 'Switch to Auto-Slide' : 'Pin Sidebar',
+                  semanticsLabel:
+                      _sidebarPinned ? 'Switch to Auto-Slide' : 'Pin Sidebar',
+                  onPress: () {
                     setState(() {
                       _sidebarPinned = !_sidebarPinned;
+                      _userUnpinnedDesktop = !_sidebarPinned;
                       if (_sidebarPinned) _sidebarOpen = true;
                     });
                   },
-                  icon: Icon(
+                  child: Icon(
                     _sidebarPinned
                         ? Icons.push_pin_rounded
                         : Icons.push_pin_outlined,
                     color: _sidebarPinned
                         ? palette.primary
                         : const Color(0xFF71717A),
-                    size: 16,
+                    size: 15,
                   ),
                 ),
               ],
             ),
           ),
-          Divider(height: 1, color: palette.border),
-          Expanded(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(12, 14, 12, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Padding(
-                    padding: EdgeInsets.only(left: 10, bottom: 7),
-                    child: Text(
-                      'OVERVIEW',
-                      style: TextStyle(
-                        color: Color(0xFF71717A),
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 1.0,
-                      ),
-                    ),
-                  ),
-                  _sidebarNavItem(
-                    palette: palette,
-                    icon: Icons.grid_view_rounded,
-                    label: 'Dashboard',
-                    active: _index == 0,
-                    onTap: () => _selectPage(0),
-                  ),
-                  _sidebarNavItem(
-                    palette: palette,
-                    icon: Icons.candlestick_chart_rounded,
-                    label: 'Markets',
-                    active: _index == 2,
-                    onTap: () => _selectPage(2),
-                  ),
-                  _sidebarNavItem(
-                    palette: palette,
-                    icon: Icons.swap_horiz_rounded,
-                    label: 'Swap',
-                    active: _index == 1,
-                    onTap: () => _selectPage(1),
-                  ),
-                  _sidebarNavItem(
-                    palette: palette,
-                    icon: Icons.rocket_launch_rounded,
-                    label: 'Launchpad',
-                    active: _index == 3,
-                    onTap: () => _selectPage(3),
-                  ),
-                  _sidebarNavItem(
-                    palette: palette,
-                    icon: Icons.storefront_rounded,
-                    label: 'Merchant POS',
-                    active: false,
-                    onTap: _openMerchantPos,
-                  ),
-                  const SizedBox(height: 16),
-                  const Padding(
-                    padding: EdgeInsets.only(left: 10, bottom: 7),
-                    child: Text(
-                      'ACCOUNT',
-                      style: TextStyle(
-                        color: Color(0xFF71717A),
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 1.0,
-                      ),
-                    ),
-                  ),
-                  _sidebarNavItem(
-                    palette: palette,
-                    icon: Icons.hub_outlined,
-                    label: 'Network & RPC',
-                    active: false,
-                    onTap: _openNetworkRpcConsole,
-                  ),
-                  _sidebarNavItem(
-                    palette: palette,
-                    icon: Icons.palette_outlined,
-                    label: 'Appearance',
-                    active: false,
-                    onTap: _openAppearance,
-                  ),
-                  _sidebarNavItem(
-                    palette: palette,
-                    icon: Icons.security_rounded,
-                    label: 'Security & Seed',
-                    active: false,
-                    onTap: _openSettings,
-                  ),
-                ],
-              ),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _buildSidebarSkinToggle(palette),
-                const SizedBox(height: 10),
-                InkWell(
-                  onTap: widget.onSignOut,
-                  borderRadius: BorderRadius.circular(10),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 12, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFF43F5E).withValues(alpha: 0.08),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: const Color(0xFFF43F5E).withValues(alpha: 0.25),
-                      ),
-                    ),
-                    child: const Row(
-                      children: [
-                        Icon(Icons.logout_rounded,
-                            color: Color(0xFFF43F5E), size: 17),
-                        SizedBox(width: 9),
-                        Text(
-                          'Lock Vault',
-                          style: TextStyle(
-                            color: Color(0xFFF43F5E),
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
+          const FDivider(
+            style: FDividerStyleDelta.delta(
+              padding: EdgeInsetsGeometryDelta.value(EdgeInsets.zero),
             ),
           ),
         ],
       ),
-    );
-  }
-
-  Widget _sidebarNavItem({
-    required ThemePalette palette,
-    required IconData icon,
-    required String label,
-    required bool active,
-    required VoidCallback onTap,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 4),
-      child: Material(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(10),
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(10),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
-            decoration: BoxDecoration(
-              color: active
-                  ? palette.primary.withValues(alpha: 0.14)
-                  : Colors.transparent,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: active
-                    ? palette.primary.withValues(alpha: 0.45)
-                    : Colors.transparent,
-              ),
-            ),
-            child: Row(
-              children: [
-                Icon(
-                  icon,
-                  color: active ? palette.primary : const Color(0xFFA1A1AA),
-                  size: 18,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: active ? Colors.white : const Color(0xFFA1A1AA),
-                      fontSize: 13,
-                      fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                    ),
-                  ),
-                ),
-              ],
+      footer: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _buildSidebarSkinToggle(palette),
+          const SizedBox(height: 10),
+          FButton(
+            variant: FButtonVariant.destructive,
+            size: FButtonSizeVariant.sm,
+            onPress: widget.onSignOut,
+            prefix: const Icon(Icons.logout_rounded, size: 16),
+            child: const Text(
+              'Lock Vault',
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
             ),
           ),
-        ),
+        ],
       ),
+      children: [
+        FSidebarGroup(
+          label: const Text('OVERVIEW'),
+          children: [
+            _buildExchangeSidebarItem(
+              palette: palette,
+              icon: Icons.grid_view_rounded,
+              label: 'Dashboard',
+              selected: _index == 0,
+              onPress: () => _selectPage(0),
+            ),
+            _buildExchangeSidebarItem(
+              palette: palette,
+              icon: Icons.candlestick_chart_rounded,
+              label: 'Markets',
+              selected: _index == 2,
+              onPress: () => _selectPage(2),
+            ),
+            _buildExchangeSidebarItem(
+              palette: palette,
+              icon: Icons.swap_horiz_rounded,
+              label: 'Swap',
+              selected: _index == 1,
+              onPress: () => _selectPage(1),
+            ),
+            _buildExchangeSidebarItem(
+              palette: palette,
+              icon: Icons.rocket_launch_rounded,
+              label: 'Launchpad',
+              selected: _index == 3,
+              onPress: () => _selectPage(3),
+            ),
+            _buildExchangeSidebarItem(
+              palette: palette,
+              icon: Icons.storefront_rounded,
+              label: 'Merchant POS',
+              onPress: _openMerchantPos,
+            ),
+          ],
+        ),
+        FSidebarGroup(
+          label: const Text('ACCOUNT'),
+          children: [
+            _buildExchangeSidebarItem(
+              palette: palette,
+              icon: Icons.hub_outlined,
+              label: 'Network & RPC',
+              onPress: _openNetworkRpcConsole,
+            ),
+            _buildExchangeSidebarItem(
+              palette: palette,
+              icon: Icons.palette_outlined,
+              label: 'Appearance',
+              onPress: _openAppearance,
+            ),
+            _buildExchangeSidebarItem(
+              palette: palette,
+              icon: Icons.security_rounded,
+              label: 'Security & Seed',
+              onPress: _openSettings,
+            ),
+          ],
+        ),
+      ],
     );
   }
 
@@ -1305,7 +1457,9 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
       child: Row(
         children: [
           _skinChip(palette, PremiumSkin.obsidianEmerald, 'Obsidian'),
+          const SizedBox(width: 2),
           _skinChip(palette, PremiumSkin.royalGoldVip, 'Gold'),
+          const SizedBox(width: 2),
           _skinChip(palette, PremiumSkin.pureOledStealth, 'OLED'),
         ],
       ),
@@ -1315,30 +1469,26 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
   Widget _skinChip(ThemePalette palette, PremiumSkin skin, String label) {
     final active = ThemeController.currentSkin == skin;
     return Expanded(
-      child: InkWell(
-        onTap: () => ThemeController.setSkin(skin),
-        borderRadius: BorderRadius.circular(7),
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          decoration: BoxDecoration(
-            color: active ? palette.raisedSurface : Colors.transparent,
-            borderRadius: BorderRadius.circular(7),
-            border: Border.all(
-              color: active
-                  ? palette.primary.withValues(alpha: 0.5)
-                  : Colors.transparent,
+      child: FButton(
+        variant: active ? FButtonVariant.secondary : FButtonVariant.ghost,
+        size: FButtonSizeVariant.xs,
+        selected: active,
+        style: FButtonStyleDelta.delta(
+          contentStyle: FButtonContentStyleDelta.delta(
+            padding: const EdgeInsetsGeometryDelta.value(
+              EdgeInsets.symmetric(horizontal: 4, vertical: 6),
             ),
           ),
-          alignment: Alignment.center,
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              color: active ? Colors.white : const Color(0xFF71717A),
-              fontSize: 10,
-              fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-            ),
+        ),
+        onPress: () => ThemeController.setSkin(skin),
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: active ? Colors.white : const Color(0xFF71717A),
+            fontSize: 10,
+            fontWeight: active ? FontWeight.w700 : FontWeight.w500,
           ),
         ),
       ),
@@ -1355,19 +1505,26 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
         elevation: 0,
         toolbarHeight: 60,
         titleSpacing: 12,
-        title: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-          decoration: BoxDecoration(
-            color: palette.surface,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(color: palette.border),
+        title: FBadge(
+          variant: FBadgeVariant.outline,
+          style: FBadgeStyleDelta.delta(
+            decoration: DecorationDelta.value(
+              BoxDecoration(
+                color: palette.surface,
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(color: palette.border),
+              ),
+            ),
+            padding: const EdgeInsetsGeometryDelta.value(
+              EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+            ),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               Container(
-                width: 24,
-                height: 24,
+                width: 22,
+                height: 22,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   color: palette.primary.withValues(alpha: 0.16),
@@ -1380,7 +1537,7 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                   style: TextStyle(
                     color: palette.primary,
                     fontWeight: FontWeight.w900,
-                    fontSize: 12,
+                    fontSize: 11,
                   ),
                 ),
               ),
@@ -1397,9 +1554,6 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
                   ),
                 ),
               ),
-              const SizedBox(width: 2),
-              const Icon(Icons.keyboard_arrow_down_rounded,
-                  color: Colors.white54, size: 15),
             ],
           ),
         ),
@@ -1412,272 +1566,213 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
           ),
           Padding(
             padding: const EdgeInsets.only(right: 6),
-            child: InkWell(
-              onTap: _openMerchantPos,
-              borderRadius: BorderRadius.circular(20),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
-                decoration: BoxDecoration(
-                  color: palette.surface,
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(color: palette.border),
+            child: Center(
+              child: FButton(
+                variant: FButtonVariant.outline,
+                size: FButtonSizeVariant.xs,
+                mainAxisSize: MainAxisSize.min,
+                onPress: _openMerchantPos,
+                prefix: Icon(
+                  Icons.storefront_rounded,
+                  color: palette.primary,
+                  size: 13,
                 ),
-                child: Row(
-                  children: [
-                    Icon(Icons.storefront_rounded,
-                        color: palette.primary, size: 14),
-                    const SizedBox(width: 4),
-                    const Text('POS',
-                        style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700)),
-                  ],
+                child: const Text(
+                  'POS',
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
                 ),
               ),
             ),
           ),
           Padding(
             padding: const EdgeInsets.only(right: 6),
-            child: Tooltip(
-              message: 'Expand View',
-              child: InkWell(
-                onTap: openFullTab,
-                borderRadius: BorderRadius.circular(18),
-                child: Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    color: palette.surface,
-                    shape: BoxShape.circle,
-                    border: Border.all(color: palette.border),
-                  ),
-                  child: const Icon(Icons.open_in_full_rounded,
-                      color: Colors.white70, size: 15),
+            child: Center(
+              child: FButton.icon(
+                variant: FButtonVariant.outline,
+                size: FButtonSizeVariant.xs,
+                semanticsTooltip: 'Expand View',
+                semanticsLabel: 'Expand View',
+                onPress: openFullTab,
+                child: const Icon(
+                  Icons.open_in_full_rounded,
+                  color: Colors.white70,
+                  size: 14,
                 ),
               ),
             ),
           ),
-          _buildAccountMenuButton(palette, showName: false),
+          Center(child: _buildAccountMenuButton(palette, showName: false)),
           const SizedBox(width: 8),
         ],
       ),
       body: IndexedStack(index: _index, children: _pages),
-      bottomNavigationBar: Container(
-        decoration: BoxDecoration(
-          color: palette.surface,
-          border: Border(top: BorderSide(color: palette.border)),
-        ),
-        child: BottomNavigationBar(
-          currentIndex: _index,
-          onTap: (i) => setState(() => _index = i),
-          backgroundColor: Colors.transparent,
-          elevation: 0,
-          selectedItemColor: theme.colorScheme.primary,
-          unselectedItemColor: const Color(0xFF71717A),
-          selectedFontSize: 11,
-          unselectedFontSize: 11,
-          type: BottomNavigationBarType.fixed,
-          items: const [
-            BottomNavigationBarItem(
-              icon: Padding(
-                  padding: EdgeInsets.only(bottom: 3),
-                  child: Icon(Icons.account_balance_wallet_outlined, size: 22)),
-              activeIcon: Padding(
-                  padding: EdgeInsets.only(bottom: 3),
-                  child: Icon(Icons.account_balance_wallet_rounded, size: 22)),
-              label: 'Wallet',
-            ),
-            BottomNavigationBarItem(
-              icon: Padding(
-                  padding: EdgeInsets.only(bottom: 3),
-                  child: Icon(Icons.swap_horiz_outlined, size: 22)),
-              activeIcon: Padding(
-                  padding: EdgeInsets.only(bottom: 3),
-                  child: Icon(Icons.swap_horiz_rounded, size: 22)),
-              label: 'Swap',
-            ),
-            BottomNavigationBarItem(
-              icon: Padding(
-                  padding: EdgeInsets.only(bottom: 3),
-                  child: Icon(Icons.candlestick_chart_outlined, size: 22)),
-              activeIcon: Padding(
-                  padding: EdgeInsets.only(bottom: 3),
-                  child: Icon(Icons.candlestick_chart_rounded, size: 22)),
-              label: 'Markets',
-            ),
-            BottomNavigationBarItem(
-              icon: Padding(
-                  padding: EdgeInsets.only(bottom: 3),
-                  child: Icon(Icons.rocket_launch_outlined, size: 22)),
-              activeIcon: Padding(
-                  padding: EdgeInsets.only(bottom: 3),
-                  child: Icon(Icons.rocket_launch_rounded, size: 22)),
-              label: 'Launchpad',
-            ),
-          ],
-        ),
+      bottomNavigationBar: FBottomNavigationBar(
+        index: _index,
+        onChange: (i) => setState(() => _index = i),
+        children: const [
+          FBottomNavigationBarItem(
+            icon: Icon(Icons.account_balance_wallet_rounded, size: 21),
+            label: Text('Wallet'),
+          ),
+          FBottomNavigationBarItem(
+            icon: Icon(Icons.swap_horiz_rounded, size: 21),
+            label: Text('Swap'),
+          ),
+          FBottomNavigationBarItem(
+            icon: Icon(Icons.candlestick_chart_rounded, size: 21),
+            label: Text('Markets'),
+          ),
+          FBottomNavigationBarItem(
+            icon: Icon(Icons.rocket_launch_rounded, size: 21),
+            label: Text('Launchpad'),
+          ),
+        ],
       ),
     );
   }
 
   Widget _buildAccountMenuButton(ThemePalette palette,
       {required bool showName}) {
-    return PopupMenuButton<String>(
-      tooltip: 'Account',
-      color: palette.surface,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(color: palette.border),
-      ),
-      onSelected: (val) {
-        if (val == 'signout') {
-          widget.onSignOut();
-        } else if (val == 'switch') {
-          if (widget.onSwitchVault != null) {
-            widget.onSwitchVault!();
-          } else {
-            widget.onSignOut();
-          }
-        } else if (val == 'appearance') {
-          _openAppearance();
-        } else if (val == 'network_rpc') {
-          _openNetworkRpcConsole();
-        } else if (val == 'settings') {
-          _openSettings();
-        }
-      },
-      itemBuilder: (_) => [
-        PopupMenuItem<String>(
-          enabled: false,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(widget.vaultName,
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w600,
-                      fontSize: 13)),
-              const SizedBox(height: 2),
-              Text('Self-Custody Vault',
-                  style: TextStyle(color: palette.primary, fontSize: 11)),
-            ],
-          ),
+    return FPopoverMenu(
+      menuAnchor: Alignment.topRight,
+      childAnchor: Alignment.bottomRight,
+      spacing: const FPortalSpacing(6),
+      menuBuilder: (context, controller, _) => [
+        FItemGroup(
+          children: [
+            FItem(
+              enabled: false,
+              title: Text(
+                widget.vaultName,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 13,
+                ),
+              ),
+              subtitle: Text(
+                'Self-Custody Vault',
+                style: TextStyle(color: palette.primary, fontSize: 11),
+              ),
+            ),
+          ],
         ),
-        const PopupMenuDivider(),
-        PopupMenuItem<String>(
-          value: 'network_rpc',
-          child: Row(
-            children: [
-              Icon(Icons.hub_outlined,
-                  color: NetworkColors.forNetwork(
-                    NetworkController.instance.activeNetwork,
-                  ),
-                  size: 18),
-              const SizedBox(width: 10),
-              const Text('Network & RPC Settings',
-                  style: TextStyle(color: Colors.white, fontSize: 13)),
-            ],
-          ),
+        FItemGroup(
+          children: [
+            FItem(
+              prefix: Icon(
+                Icons.hub_outlined,
+                color: NetworkColors.forNetwork(
+                  NetworkController.instance.activeNetwork,
+                ),
+                size: 17,
+              ),
+              title: const Text('Network & RPC Settings'),
+              onPress: () {
+                controller.hide();
+                _openNetworkRpcConsole();
+              },
+            ),
+            FItem(
+              prefix:
+                  Icon(Icons.palette_outlined, color: palette.primary, size: 17),
+              title: const Text('Appearance / Theme'),
+              onPress: () {
+                controller.hide();
+                _openAppearance();
+              },
+            ),
+            FItem(
+              prefix:
+                  Icon(Icons.security_rounded, color: palette.primary, size: 17),
+              title: const Text('Settings & Recovery Phrase'),
+              onPress: () {
+                controller.hide();
+                _openSettings();
+              },
+            ),
+          ],
         ),
-        PopupMenuItem<String>(
-          value: 'appearance',
-          child: Row(
-            children: [
-              Icon(Icons.palette_outlined, color: palette.primary, size: 18),
-              const SizedBox(width: 10),
-              const Text('Appearance / Theme',
-                  style: TextStyle(color: Colors.white, fontSize: 13)),
-            ],
-          ),
-        ),
-        PopupMenuItem<String>(
-          value: 'settings',
-          child: Row(
-            children: [
-              Icon(Icons.security_rounded, color: palette.primary, size: 18),
-              const SizedBox(width: 10),
-              const Text('Settings & Recovery Phrase',
-                  style: TextStyle(color: Colors.white, fontSize: 13)),
-            ],
-          ),
-        ),
-        const PopupMenuItem<String>(
-          value: 'switch',
-          child: Row(
-            children: [
-              Icon(Icons.switch_account_rounded,
-                  color: Colors.white70, size: 18),
-              SizedBox(width: 10),
-              Text('Switch / Create Vault',
-                  style: TextStyle(color: Colors.white, fontSize: 13)),
-            ],
-          ),
-        ),
-        const PopupMenuItem<String>(
-          value: 'signout',
-          child: Row(
-            children: [
-              Icon(Icons.logout_rounded, color: Color(0xFFF43F5E), size: 18),
-              SizedBox(width: 10),
-              Text('Lock & Sign Out',
-                  style: TextStyle(color: Color(0xFFF43F5E), fontSize: 13)),
-            ],
-          ),
+        FItemGroup(
+          children: [
+            FItem(
+              prefix: const Icon(
+                Icons.switch_account_rounded,
+                color: Colors.white70,
+                size: 17,
+              ),
+              title: const Text('Switch / Create Vault'),
+              onPress: () {
+                controller.hide();
+                if (widget.onSwitchVault != null) {
+                  widget.onSwitchVault!();
+                } else {
+                  widget.onSignOut();
+                }
+              },
+            ),
+            FItem(
+              variant: FItemVariant.destructive,
+              prefix: const Icon(Icons.logout_rounded, size: 17),
+              title: const Text('Lock & Sign Out'),
+              onPress: () {
+                controller.hide();
+                widget.onSignOut();
+              },
+            ),
+          ],
         ),
       ],
-      child: showName
-          ? Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              decoration: BoxDecoration(
-                color: palette.surface,
-                borderRadius: BorderRadius.circular(9),
-                border: Border.all(color: palette.border),
+      builder: (context, controller, _) => showName
+          ? FButton(
+              variant: FButtonVariant.outline,
+              size: FButtonSizeVariant.sm,
+              mainAxisSize: MainAxisSize.min,
+              semanticsTooltip: 'Account',
+              onPress: controller.toggle,
+              prefix: Container(
+                width: 20,
+                height: 20,
+                decoration: BoxDecoration(
+                  color: palette.primary.withValues(alpha: 0.18),
+                  shape: BoxShape.circle,
+                ),
+                alignment: Alignment.center,
+                child: Icon(
+                  Icons.person_outline_rounded,
+                  color: palette.primary,
+                  size: 13,
+                ),
               ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 22,
-                    height: 22,
-                    decoration: BoxDecoration(
-                      color: palette.primary.withValues(alpha: 0.18),
-                      shape: BoxShape.circle,
-                    ),
-                    alignment: Alignment.center,
-                    child: Icon(Icons.person_outline_rounded,
-                        color: palette.primary, size: 14),
+              suffix: const Icon(
+                Icons.keyboard_arrow_down_rounded,
+                color: Colors.white54,
+                size: 15,
+              ),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 120),
+                child: Text(
+                  widget.vaultName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
                   ),
-                  const SizedBox(width: 7),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 130),
-                    child: Text(
-                      widget.vaultName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 3),
-                  const Icon(Icons.keyboard_arrow_down_rounded,
-                      color: Colors.white54, size: 16),
-                ],
+                ),
               ),
             )
-          : Container(
-              width: 34,
-              height: 34,
-              decoration: BoxDecoration(
-                color: palette.surface,
-                shape: BoxShape.circle,
-                border: Border.all(color: palette.border),
+          : FButton.icon(
+              variant: FButtonVariant.outline,
+              size: FButtonSizeVariant.xs,
+              semanticsTooltip: 'Account',
+              semanticsLabel: 'Account',
+              onPress: controller.toggle,
+              child: const Icon(
+                Icons.person_outline_rounded,
+                color: Colors.white70,
+                size: 16,
               ),
-              child: const Icon(Icons.person_outline_rounded,
-                  color: Colors.white70, size: 17),
             ),
     );
   }
@@ -1732,45 +1827,73 @@ class _SettingsSheetState extends State<_SettingsSheet> {
     }
   }
 
-  Future<String?> _promptVaultPassword(ThemePalette palette) async {
+  Future<String?> _promptVaultPassword(
+    BuildContext dialogContext,
+    ThemePalette palette,
+  ) async {
     final controller = TextEditingController();
-    final result = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: palette.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-          side: BorderSide(color: palette.border),
-        ),
-        title: const Text('Verify Vault Password',
-            style: TextStyle(color: Colors.white, fontSize: 16)),
-        content: TextField(
-          controller: controller,
-          obscureText: true,
-          autofocus: true,
-          style: const TextStyle(color: Colors.white),
-          decoration: const InputDecoration(
-            hintText: 'Enter your vault password',
-            prefixIcon: Icon(Icons.lock_outline, color: Colors.white54),
+    final result = await showFDialog<String>(
+      context: dialogContext,
+      builder: (ctx, style, animation) => FDialog(
+        animation: animation,
+        constraints: const BoxConstraints(minWidth: 280, maxWidth: 400),
+        builder: (ctx, style) => Padding(
+          padding: const EdgeInsets.all(22),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Verify Vault Password',
+                style: style.titleTextStyle.copyWith(fontSize: 16),
+              ),
+              const SizedBox(height: 12),
+              FTextField.password(
+                control: FTextFieldControl.managed(controller: controller),
+                autofocus: true,
+                label: null,
+                hint: 'Enter your vault password',
+                onSubmit: (_) => Navigator.of(ctx).pop(controller.text),
+                prefixBuilder: (context, fieldStyle, _, variants) =>
+                    FTextField.prefixIconBuilder(
+                  context,
+                  fieldStyle,
+                  variants,
+                  const Icon(Icons.lock_outline, size: 17),
+                ),
+              ),
+              const SizedBox(height: 18),
+              Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 10,
+                runSpacing: 8,
+                children: [
+                  FButton(
+                    variant: FButtonVariant.outline,
+                    size: FButtonSizeVariant.sm,
+                    mainAxisSize: MainAxisSize.min,
+                    onPress: () => Navigator.of(ctx).pop(),
+                    child: const Text('Cancel'),
+                  ),
+                  FButton(
+                    variant: FButtonVariant.primary,
+                    size: FButtonSizeVariant.sm,
+                    mainAxisSize: MainAxisSize.min,
+                    onPress: () => Navigator.of(ctx).pop(controller.text),
+                    child: const Text('Reveal Phrase'),
+                  ),
+                ],
+              ),
+            ],
           ),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(controller.text),
-            child: const Text('Reveal Phrase'),
-          ),
-        ],
       ),
     );
     controller.dispose();
     return result;
   }
 
-  Future<void> _viewRecoveryPhrase() async {
+  Future<void> _viewRecoveryPhrase(BuildContext dialogContext) async {
     final palette = ThemeController.paletteFor(ThemeController.currentSkin);
     try {
       String? phrase;
@@ -1781,8 +1904,13 @@ class _SettingsSheetState extends State<_SettingsSheet> {
         if (!authenticated) return;
         phrase = await EqxMultiChainVault.loadUnlockedSeed();
       } else {
-        final password = await _promptVaultPassword(palette);
-        if (password == null || password.isEmpty || !mounted) return;
+        final password = await _promptVaultPassword(dialogContext, palette);
+        if (password == null ||
+            password.isEmpty ||
+            !mounted ||
+            !dialogContext.mounted) {
+          return;
+        }
         phrase = await EqxMultiChainVault.unlockVault(password);
       }
 
@@ -1791,23 +1919,23 @@ class _SettingsSheetState extends State<_SettingsSheet> {
       }
       final words =
           phrase.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
-      if (!mounted) return;
-      await showDialog<void>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          backgroundColor: palette.surface,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-            side: BorderSide(color: palette.border),
-          ),
-          title: const Text('12-Word Recovery Phrase',
-              style: TextStyle(color: Colors.white, fontSize: 17)),
-          content: SizedBox(
-            width: 360,
+      if (!mounted || !dialogContext.mounted) return;
+      await showFDialog<void>(
+        context: dialogContext,
+        builder: (dialogContext, _, animation) => FDialog(
+          animation: animation,
+          constraints: const BoxConstraints(minWidth: 280, maxWidth: 400),
+          builder: (dialogContext, style) => Padding(
+            padding: const EdgeInsets.all(22),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                Text(
+                  '12-Word Recovery Phrase',
+                  style: style.titleTextStyle.copyWith(fontSize: 17),
+                ),
+                const SizedBox(height: 8),
                 const Text(
                   'Never share these words with anyone. Store them offline.',
                   style: TextStyle(color: Color(0xFFF59E0B), fontSize: 11.5),
@@ -1838,26 +1966,39 @@ class _SettingsSheetState extends State<_SettingsSheet> {
                     );
                   }),
                 ),
+                const SizedBox(height: 18),
+                Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    FButton(
+                      variant: FButtonVariant.outline,
+                      size: FButtonSizeVariant.sm,
+                      mainAxisSize: MainAxisSize.min,
+                      onPress: () async {
+                        await Clipboard.setData(ClipboardData(text: phrase!));
+                        if (!mounted || !dialogContext.mounted) return;
+                        Navigator.of(dialogContext).pop();
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                              content: Text('Recovery phrase copied.')),
+                        );
+                      },
+                      child: const Text('Copy / Export'),
+                    ),
+                    FButton(
+                      variant: FButtonVariant.primary,
+                      size: FButtonSizeVariant.sm,
+                      mainAxisSize: MainAxisSize.min,
+                      onPress: () => Navigator.of(dialogContext).pop(),
+                      child: const Text('Done'),
+                    ),
+                  ],
+                ),
               ],
             ),
           ),
-          actions: [
-            TextButton(
-              onPressed: () async {
-                await Clipboard.setData(ClipboardData(text: phrase!));
-                if (!mounted || !dialogContext.mounted) return;
-                Navigator.of(dialogContext).pop();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Recovery phrase copied.')),
-                );
-              },
-              child: const Text('Copy / Export'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('Done'),
-            ),
-          ],
         ),
       );
     } on WalletUnlockException {
@@ -1880,73 +2021,81 @@ class _SettingsSheetState extends State<_SettingsSheet> {
   @override
   Widget build(BuildContext context) {
     final palette = ThemeController.paletteFor(ThemeController.currentSkin);
-    return Container(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-      decoration: BoxDecoration(
-        color: palette.background,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-        border: Border.all(color: palette.border),
-      ),
-      child: SafeArea(
-        top: false,
-        child: Material(
-          type: MaterialType.transparency,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Center(
-                child: Container(
-                  width: 42,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: Colors.white24,
-                    borderRadius: BorderRadius.circular(4),
+    final isTouch = MediaQuery.sizeOf(context).width < 900;
+    return FTheme(
+      data: buildEqxForuiTheme(palette, touch: isTouch),
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+        decoration: BoxDecoration(
+          color: palette.background,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+          border: Border.all(color: palette.border),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Material(
+            type: MaterialType.transparency,
+            child: Builder(
+              builder: (innerContext) => Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 42,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: Colors.white24,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
                   ),
-                ),
+                  const SizedBox(height: 18),
+                  const Text(
+                    'Security & Settings',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    value: _enabled,
+                    onChanged: _loading ? null : _setEnabled,
+                    title: const Text(
+                      'Biometric Security',
+                      style: TextStyle(color: Colors.white),
+                    ),
+                    subtitle: const Text(
+                      'Fingerprint or Face ID, with device PIN/password fallback.',
+                      style: TextStyle(color: Colors.white60, fontSize: 12),
+                    ),
+                    secondary: Icon(Icons.fingerprint, color: palette.primary),
+                  ),
+                  if (_loading) const LinearProgressIndicator(),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    enabled: !_loading,
+                    leading: Icon(Icons.key_rounded, color: palette.primary),
+                    title: const Text(
+                      'View / Export Recovery Phrase',
+                      style: TextStyle(color: Colors.white),
+                    ),
+                    subtitle: Text(
+                      _enabled
+                          ? 'Requires Biometric Security verification.'
+                          : 'Protected by your Vault Password.',
+                      style:
+                          const TextStyle(color: Colors.white60, fontSize: 12),
+                    ),
+                    onTap:
+                        _loading ? null : () => _viewRecoveryPhrase(innerContext),
+                  ),
+                ],
               ),
-              const SizedBox(height: 18),
-              const Text(
-                'Security & Settings',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 18,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 12),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                value: _enabled,
-                onChanged: _loading ? null : _setEnabled,
-                title: const Text(
-                  'Biometric Security',
-                  style: TextStyle(color: Colors.white),
-                ),
-                subtitle: const Text(
-                  'Fingerprint or Face ID, with device PIN/password fallback.',
-                  style: TextStyle(color: Colors.white60, fontSize: 12),
-                ),
-                secondary: Icon(Icons.fingerprint, color: palette.primary),
-              ),
-              if (_loading) const LinearProgressIndicator(),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                enabled: !_loading,
-                leading: Icon(Icons.key_rounded, color: palette.primary),
-                title: const Text(
-                  'View / Export Recovery Phrase',
-                  style: TextStyle(color: Colors.white),
-                ),
-                subtitle: Text(
-                  _enabled
-                      ? 'Requires Biometric Security verification.'
-                      : 'Protected by your Vault Password.',
-                  style: const TextStyle(color: Colors.white60, fontSize: 12),
-                ),
-                onTap: _loading ? null : _viewRecoveryPhrase,
-              ),
-            ],
+            ),
           ),
         ),
       ),
@@ -2190,17 +2339,23 @@ class _EqxPostAuthWelcomeScreen extends StatelessWidget {
                       },
                       child: ConstrainedBox(
                         constraints: const BoxConstraints(maxWidth: 440),
-                        child: Container(
-                          padding: const EdgeInsets.all(28),
-                          decoration: BoxDecoration(
-                            color: palette.surface,
-                            borderRadius: BorderRadius.circular(20),
-                            border: Border.all(color: palette.border),
+                        child: FCard(
+                          clipBehavior: Clip.antiAlias,
+                          style: FCardStyleDelta.delta(
+                            decoration: DecorationDelta.value(
+                              BoxDecoration(
+                                color: palette.surface,
+                                borderRadius: BorderRadius.circular(20),
+                                border: Border.all(color: palette.border),
+                              ),
+                            ),
                           ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
+                          child: Padding(
+                            padding: const EdgeInsets.all(28),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
                               Center(
                                 child: Stack(
                                   clipBehavior: Clip.none,
@@ -2261,14 +2416,19 @@ class _EqxPostAuthWelcomeScreen extends StatelessWidget {
                               ),
                               const SizedBox(height: 18),
                               Center(
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 10, vertical: 4),
-                                  decoration: BoxDecoration(
-                                    color: netColor.withValues(alpha: 0.12),
-                                    borderRadius: BorderRadius.circular(999),
-                                    border: Border.all(
-                                      color: netColor.withValues(alpha: 0.38),
+                                child: FBadge(
+                                  variant: FBadgeVariant.outline,
+                                  style: FBadgeStyleDelta.delta(
+                                    decoration: DecorationDelta.value(
+                                      BoxDecoration(
+                                        color: netColor.withValues(alpha: 0.12),
+                                        borderRadius:
+                                            BorderRadius.circular(999),
+                                        border: Border.all(
+                                          color:
+                                              netColor.withValues(alpha: 0.38),
+                                        ),
+                                      ),
                                     ),
                                   ),
                                   child: Row(
@@ -2356,29 +2516,39 @@ class _EqxPostAuthWelcomeScreen extends StatelessWidget {
                                 ],
                               ),
                               const SizedBox(height: 24),
-                              FilledButton.icon(
-                                onPressed: () => onContinue(0),
-                                icon: const Icon(Icons.arrow_forward_rounded,
+                              FButton(
+                                variant: FButtonVariant.primary,
+                                size: FButtonSizeVariant.lg,
+                                onPress: () => onContinue(0),
+                                prefix: const Icon(Icons.arrow_forward_rounded,
                                     size: 18),
-                                label: const Text(
-                                  'Enter Dashboard',
-                                  style: TextStyle(
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w700,
+                                child: const Flexible(
+                                  child: Text(
+                                    'Enter Dashboard',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w700,
+                                    ),
                                   ),
                                 ),
                               ),
                               const SizedBox(height: 10),
-                              OutlinedButton.icon(
-                                onPressed: () => onContinue(2),
-                                icon: const Icon(
+                              FButton(
+                                variant: FButtonVariant.outline,
+                                size: FButtonSizeVariant.lg,
+                                onPress: () => onContinue(2),
+                                prefix: const Icon(
                                     Icons.candlestick_chart_rounded,
                                     size: 18),
-                                label: const Text(
-                                  'Open Markets Terminal',
-                                  style: TextStyle(
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w600,
+                                child: const Flexible(
+                                  child: Text(
+                                    'Open Markets Terminal',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
                                   ),
                                 ),
                               ),
@@ -2395,6 +2565,7 @@ class _EqxPostAuthWelcomeScreen extends StatelessWidget {
                           ),
                         ),
                       ),
+                    ),
                     ),
                   ),
                 ),

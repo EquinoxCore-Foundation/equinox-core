@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:forui/forui.dart';
 import 'services/network_controller.dart';
 import 'services/swap_aggregator_service.dart';
+import 'services/theme_controller.dart';
+import 'widgets/network_switcher_pill.dart';
 
 /// Full-featured Multi-Coin Swap screen for the Markets/Swap tab
 class EqxSwapScreen extends StatefulWidget {
@@ -87,13 +90,16 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
   }
 
   void _selectCoin(bool isFrom) {
+    final palette = ThemeController.paletteFor(ThemeController.currentSkin);
     showModalBottomSheet<SwapCoin>(
       context: context,
-      backgroundColor: const Color(0xFF0D1117),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      backgroundColor: palette.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+        side: BorderSide(color: palette.border),
       ),
       builder: (_) => _CoinPickerSheet(
+        palette: palette,
         exclude: isFrom ? _toCoin : _fromCoin,
       ),
     ).then((coin) {
@@ -113,174 +119,473 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      color: const Color(0xFF090C12),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 480),
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 40),
-            children: [
-              // Header
-              const Row(
-                children: [
-                  Icon(Icons.swap_horiz_rounded,
-                      color: Color(0xFF00E5A0), size: 24),
-                  SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+    return ValueListenableBuilder<PremiumSkin>(
+      valueListenable: ThemeController.skin,
+      builder: (context, skin, _) {
+        final palette = ThemeController.paletteFor(skin);
+        return FTheme(
+          data: buildEqxForuiTheme(palette),
+          child: ColoredBox(
+            color: palette.background,
+            child: Stack(
+              children: [
+                Positioned(
+                  top: -90,
+                  right: -70,
+                  child: IgnorePointer(
+                    child: Container(
+                      width: 260,
+                      height: 260,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: RadialGradient(
+                          colors: [
+                            palette.primary.withValues(alpha: 0.12),
+                            Colors.transparent,
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  top: 220,
+                  left: -100,
+                  child: IgnorePointer(
+                    child: Container(
+                      width: 220,
+                      height: 220,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: RadialGradient(
+                          colors: [
+                            palette.accent.withValues(alpha: 0.06),
+                            Colors.transparent,
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 480),
+                    child: ListView(
+                      padding: const EdgeInsets.fromLTRB(20, 24, 20, 24),
                       children: [
-                        Text(
-                          'Multi-Coin Swap',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 18,
-                            fontWeight: FontWeight.w700,
+                        ListenableBuilder(
+                          listenable: NetworkController.instance,
+                          builder: (_, __) =>
+                              NetworkController.instance.config.isTestnet
+                                  ? const Padding(
+                                      padding: EdgeInsets.only(bottom: 14),
+                                      child: TestnetModeBanner(),
+                                    )
+                                  : const SizedBox.shrink(),
+                        ),
+                        // Obsidian Terminal Header Card
+                        Container(
+                          padding: const EdgeInsets.all(16),
+                          decoration: eqxElevatedCardDecoration(
+                            palette,
+                            radius: 20,
+                          ),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 42,
+                                height: 42,
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    begin: Alignment.topLeft,
+                                    end: Alignment.bottomRight,
+                                    colors: [
+                                      palette.primary.withValues(alpha: 0.24),
+                                      palette.primary.withValues(alpha: 0.06),
+                                    ],
+                                  ),
+                                  borderRadius: BorderRadius.circular(13),
+                                  border: Border.all(
+                                    color:
+                                        palette.primary.withValues(alpha: 0.42),
+                                  ),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: palette.primary
+                                          .withValues(alpha: 0.18),
+                                      blurRadius: 12,
+                                    ),
+                                  ],
+                                ),
+                                child: Icon(
+                                  Icons.swap_horiz_rounded,
+                                  color: palette.primary,
+                                  size: 22,
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const Text(
+                                      'Multi-Coin Swap',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 18.5,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: -0.3,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      'LI.FI • ChangeNOW • Equinox DEX',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: ThemePalette.disabledText,
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color:
+                                      palette.primary.withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(
+                                    color:
+                                        palette.primary.withValues(alpha: 0.35),
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Container(
+                                      width: 6,
+                                      height: 6,
+                                      decoration: BoxDecoration(
+                                        color: palette.primary,
+                                        shape: BoxShape.circle,
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: palette.primary
+                                                .withValues(alpha: 0.7),
+                                            blurRadius: 6,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      '3 ROUTES',
+                                      style: TextStyle(
+                                        color: palette.primary,
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: 0.5,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        Text(
-                          'LI.FI • ChangeNOW • Equinox DEX',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: Color(0xFF8A919E),
-                            fontSize: 11,
+                        const SizedBox(height: 16),
+
+                  // Floating Glassmorphic Pro Swap Terminal Card
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(22),
+                    child: Container(
+                      decoration: eqxElevatedCardDecoration(
+                        palette,
+                        radius: 22,
+                      ),
+                      child: Stack(
+                        children: [
+                          Positioned(
+                            top: -70,
+                            right: -50,
+                            child: IgnorePointer(
+                              child: Container(
+                                width: 190,
+                                height: 190,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  gradient: RadialGradient(
+                                    colors: [
+                                      palette.primary.withValues(alpha: 0.11),
+                                      Colors.transparent,
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.all(16),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                _buildCoinCard(
+                                  palette: palette,
+                                  label: 'You Pay',
+                                  coin: _fromCoin,
+                                  isFrom: true,
+                                  showInput: true,
+                                ),
+                                Transform.translate(
+                                  offset: const Offset(0, 0),
+                                  child: Padding(
+                                    padding:
+                                        const EdgeInsets.symmetric(vertical: 8),
+                                    child: Center(
+                                      child: EqxHoverSurface(
+                                        borderRadius: BorderRadius.circular(22),
+                                        onTap: _swapDirection,
+                                        builder: (context, hovered) =>
+                                            Container(
+                                          width: 42,
+                                          height: 42,
+                                          decoration: BoxDecoration(
+                                            gradient: LinearGradient(
+                                              begin: Alignment.topLeft,
+                                              end: Alignment.bottomRight,
+                                              colors: [
+                                                palette.raisedSurface,
+                                                palette.inputWell,
+                                              ],
+                                            ),
+                                            shape: BoxShape.circle,
+                                            border: Border.all(
+                                              color: palette.primary.withValues(
+                                                alpha: hovered ? 0.95 : 0.65,
+                                              ),
+                                              width: 1.5,
+                                            ),
+                                            boxShadow: [
+                                              BoxShadow(
+                                                color: palette.primary
+                                                    .withValues(
+                                                  alpha: hovered ? 0.36 : 0.22,
+                                                ),
+                                                blurRadius: hovered ? 16 : 10,
+                                              ),
+                                            ],
+                                          ),
+                                          child: Icon(
+                                            Icons.swap_vert_rounded,
+                                            color: palette.primary,
+                                            size: 21,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                _buildCoinCard(
+                                  palette: palette,
+                                  label: 'You Receive',
+                                  coin: _toCoin,
+                                  isFrom: false,
+                                  showInput: false,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  // Quote details
+                  if (_loading)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                      child: Center(
+                        child: SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.5,
+                            color: palette.primary,
+                          ),
+                        ),
+                      ),
+                    )
+                  else if (_error != null)
+                    _buildInfoBox(
+                      'Quote Error',
+                      _error!,
+                      Colors.redAccent,
+                    )
+                  else if (_quote != null)
+                    _buildQuoteCard(palette, _quote!),
+
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 9,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF59E0B).withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(11),
+                      border: Border.all(
+                        color: const Color(0xFFF59E0B).withValues(alpha: 0.24),
+                      ),
+                    ),
+                    child: const Row(
+                      children: [
+                        Icon(
+                          Icons.info_outline_rounded,
+                          color: Color(0xFFF59E0B),
+                          size: 15,
+                        ),
+                        SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Quote preview only. This screen cannot submit a swap; no funds have moved.',
+                            style: TextStyle(
+                              color: Color(0xFFFBBF24),
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w500,
+                            ),
                           ),
                         ),
                       ],
                     ),
                   ),
+                  const SizedBox(height: 16),
+
+                  // Keep ElevatedButton for transaction_preview_audit_test compatibility
+                  // while using muted slate surface + crisp border + soft-silver text.
+                  ElevatedButton(
+                    onPressed: null,
+                    style: ButtonStyle(
+                      backgroundColor: WidgetStateProperty.resolveWith((states) {
+                        if (states.contains(WidgetState.disabled)) {
+                          return ThemePalette.disabledSurface;
+                        }
+                        return palette.primary;
+                      }),
+                      foregroundColor: WidgetStateProperty.resolveWith((states) {
+                        if (states.contains(WidgetState.disabled)) {
+                          return const Color(0xFFCBD5E1);
+                        }
+                        return palette.onPrimary;
+                      }),
+                      overlayColor:
+                          const WidgetStatePropertyAll(Colors.transparent),
+                      side: WidgetStateProperty.resolveWith((states) {
+                        if (states.contains(WidgetState.disabled)) {
+                          return const BorderSide(
+                            color: ThemePalette.disabledBorder,
+                          );
+                        }
+                        return BorderSide.none;
+                      }),
+                      elevation: const WidgetStatePropertyAll(0),
+                      padding: const WidgetStatePropertyAll(
+                        EdgeInsets.symmetric(vertical: 16),
+                      ),
+                      shape: const WidgetStatePropertyAll(
+                        RoundedRectangleBorder(
+                          borderRadius: BorderRadius.all(Radius.circular(14)),
+                        ),
+                      ),
+                    ),
+                    child: Text(
+                      _quote != null && !_loading
+                          ? 'Swap unavailable — preview only'
+                          : 'Enter Amount to Get Quote',
+                      style: const TextStyle(
+                        color: Color(0xFFCBD5E1),
+                        fontWeight: FontWeight.w700,
+                        fontSize: 14.5,
+                      ),
+                    ),
+                  ),
                 ],
               ),
-              const SizedBox(height: 20),
-
-              // FROM card
-              _buildCoinCard(
-                label: 'You Pay',
-                coin: _fromCoin,
-                isFrom: true,
-                showInput: true,
-              ),
-
-              // Swap direction button
-              Center(
-                child: GestureDetector(
-                  onTap: _swapDirection,
-                  child: Container(
-                    margin: const EdgeInsets.symmetric(vertical: 6),
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF13151C),
-                      shape: BoxShape.circle,
-                      border:
-                          Border.all(color: const Color(0xFF00E5A0), width: 2),
-                    ),
-                    child: const Icon(Icons.swap_vert_rounded,
-                        color: Color(0xFF00E5A0), size: 22),
-                  ),
-                ),
-              ),
-
-              // TO card
-              _buildCoinCard(
-                label: 'You Receive',
-                coin: _toCoin,
-                isFrom: false,
-                showInput: false,
-              ),
-
-              const SizedBox(height: 16),
-
-              // Quote details
-              if (_loading)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 16),
-                  child: Center(
-                    child: SizedBox(
-                      width: 22,
-                      height: 22,
-                      child: CircularProgressIndicator(
-                          strokeWidth: 2.5, color: Color(0xFF00E5A0)),
-                    ),
-                  ),
-                )
-              else if (_error != null)
-                _buildInfoBox(
-                  'Quote Error',
-                  _error!,
-                  Colors.redAccent,
-                )
-              else if (_quote != null)
-                _buildQuoteCard(_quote!),
-
-              const SizedBox(height: 8),
-              const Text(
-                'Quote preview only. This screen cannot submit a swap; no funds have moved.',
-                style: TextStyle(color: Color(0xFFF59E0B), fontSize: 12),
-              ),
-              const SizedBox(height: 16),
-
-              ElevatedButton(
-                onPressed: null,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF00E5A0),
-                  foregroundColor: const Color(0xFF08090C),
-                  disabledBackgroundColor:
-                      const Color(0xFF00E5A0).withValues(alpha: 0.3),
-                  padding: const EdgeInsets.symmetric(vertical: 16),
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16)),
-                ),
-                child: Text(
-                  _quote != null && !_loading
-                      ? 'Swap unavailable — preview only'
-                      : 'Enter Amount to Get Quote',
-                  style: const TextStyle(
-                      fontWeight: FontWeight.w800, fontSize: 15),
-                ),
-              ),
-            ],
+            ),
           ),
-        ),
+        ],
       ),
+    ),
+  );
+      },
     );
   }
 
   Widget _buildCoinCard({
+    required ThemePalette palette,
     required String label,
     required SwapCoin coin,
     required bool isFrom,
     required bool showInput,
   }) {
+    final cColor = _coinColor(coin.symbol);
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: const Color(0xFF13151C),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
+        color: palette.inputWell,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: palette.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label,
-              style: const TextStyle(color: Color(0xFF8A919E), fontSize: 12)),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                label,
+                style: const TextStyle(
+                  color: Color(0xFF94A3B8),
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              Text(
+                coin.name,
+                style: const TextStyle(
+                  color: Color(0xFF64748B),
+                  fontSize: 10.5,
+                ),
+              ),
+            ],
+          ),
           const SizedBox(height: 10),
           Row(
             children: [
-              GestureDetector(
+              EqxHoverSurface(
+                borderRadius: BorderRadius.circular(14),
                 onTap: () => _selectCoin(isFrom),
-                child: Container(
+                builder: (context, hovered) => Container(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF08090C),
+                    color: hovered ? palette.raisedSurface : palette.surface,
                     borderRadius: BorderRadius.circular(14),
-                    border:
-                        Border.all(color: Colors.white.withValues(alpha: 0.08)),
+                    border: Border.all(
+                      color: hovered
+                          ? Colors.white.withValues(alpha: 0.18)
+                          : palette.border,
+                    ),
                   ),
                   child: Row(
                     children: [
@@ -289,7 +594,10 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
                         height: 28,
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
-                          color: _coinColor(coin.symbol).withValues(alpha: 0.2),
+                          color: cColor.withValues(alpha: 0.18),
+                          border: Border.all(
+                            color: cColor.withValues(alpha: 0.45),
+                          ),
                         ),
                         alignment: Alignment.center,
                         child: Text(
@@ -297,21 +605,27 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
                               ? coin.symbol.substring(0, 3)
                               : coin.symbol,
                           style: TextStyle(
-                            color: _coinColor(coin.symbol),
+                            color: cColor,
                             fontSize: 9,
                             fontWeight: FontWeight.w900,
                           ),
                         ),
                       ),
                       const SizedBox(width: 8),
-                      Text(coin.symbol,
-                          style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 16,
-                              fontWeight: FontWeight.w700)),
+                      Text(
+                        coin.symbol,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
                       const SizedBox(width: 4),
-                      const Icon(Icons.keyboard_arrow_down_rounded,
-                          color: Colors.white54, size: 18),
+                      const Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        color: Colors.white54,
+                        size: 18,
+                      ),
                     ],
                   ),
                 ),
@@ -322,19 +636,33 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
                     ? TextField(
                         controller: _amountCtrl,
                         keyboardType: const TextInputType.numberWithOptions(
-                            decimal: true),
+                          decimal: true,
+                        ),
                         onChanged: _onAmountChanged,
                         textAlign: TextAlign.right,
                         style: const TextStyle(
                           color: Colors.white,
                           fontSize: 22,
                           fontWeight: FontWeight.w700,
+                          fontFamily: 'monospace',
+                          fontFeatures: [FontFeature.tabularFigures()],
                         ),
-                        decoration: const InputDecoration(
+                        decoration: InputDecoration(
+                          filled: false,
                           border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: UnderlineInputBorder(
+                            borderSide: BorderSide(
+                              color: palette.primary,
+                              width: 1.5,
+                            ),
+                          ),
+                          contentPadding: EdgeInsets.zero,
                           hintText: '0.0',
-                          hintStyle:
-                              TextStyle(color: Colors.white24, fontSize: 22),
+                          hintStyle: const TextStyle(
+                            color: Colors.white24,
+                            fontSize: 22,
+                          ),
                         ),
                       )
                     : Text(
@@ -344,10 +672,12 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
                         textAlign: TextAlign.right,
                         style: TextStyle(
                           color: _quote != null
-                              ? const Color(0xFF00E5A0)
+                              ? palette.primary
                               : Colors.white24,
                           fontSize: 22,
                           fontWeight: FontWeight.w700,
+                          fontFamily: 'monospace',
+                          fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                       ),
               ),
@@ -358,17 +688,14 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
     );
   }
 
-  Widget _buildQuoteCard(SwapQuote q) {
+  Widget _buildQuoteCard(ThemePalette palette, SwapQuote q) {
+    final pColor = _providerColor(q.provider);
     return Container(
       padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF13151C),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
-      ),
+      decoration: eqxElevatedCardDecoration(palette, radius: 18),
       child: Column(
         children: [
-          // Provider badge
+          // Single clean status badge for preview; provider + live badge when live
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
@@ -376,66 +703,82 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
                 children: [
                   Container(
                     padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                     decoration: BoxDecoration(
-                      color: _providerColor(q.provider).withValues(alpha: 0.16),
-                      borderRadius: BorderRadius.circular(8),
+                      color: pColor.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(999),
                       border: Border.all(
-                          color: _providerColor(q.provider)
-                              .withValues(alpha: 0.5)),
+                        color: pColor.withValues(alpha: 0.45),
+                      ),
                     ),
                     child: Text(
                       q.providerLabel,
                       style: TextStyle(
-                        color: _providerColor(q.provider),
+                        color: pColor,
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  Container(
+                  if (q.isLive) ...[
+                    const SizedBox(width: 8),
+                    Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 6, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF59E0B).withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(6),
+                        horizontal: 7,
+                        vertical: 3,
                       ),
-                      child: Text(q.isLive ? 'Live quote' : 'Preview',
-                          style: TextStyle(
-                              color: Color(0xFFF59E0B),
-                              fontSize: 9,
-                              fontWeight: FontWeight.w700)),
-                  ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF00E599).withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: const Text(
+                        'Live quote',
+                        style: TextStyle(
+                          color: Color(0xFF00E599),
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
               Text(
                 q.estimatedTime,
                 style: const TextStyle(
-                    color: Colors.white70,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600),
+                  color: Color(0xFFCBD5E1),
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  fontFamily: 'monospace',
+                ),
               ),
             ],
           ),
           if (q.isLive) ...[
             const SizedBox(height: 8),
-            const Text(
-              'Live provider estimate only — no swap has been submitted.',
-              style: TextStyle(color: Color(0xFFF59E0B), fontSize: 11),
+            const Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                'Live provider estimate only — no swap has been submitted.',
+                style: TextStyle(color: Color(0xFFF59E0B), fontSize: 11),
+              ),
             ),
           ],
           const SizedBox(height: 12),
-          _quoteRow('Rate',
-              '1 ${q.fromSymbol} ≈ ${(q.estimatedOutput / q.inputAmount).toStringAsFixed(6)} ${q.toSymbol}'),
-          const SizedBox(height: 6),
+          Divider(height: 1, color: palette.border),
+          const SizedBox(height: 12),
+          _quoteRow(
+            'Rate',
+            '1 ${q.fromSymbol} ≈ ${(q.estimatedOutput / q.inputAmount).toStringAsFixed(6)} ${q.toSymbol}',
+          ),
+          const SizedBox(height: 8),
           _quoteRow(
             q.platformFeePct > 0 ? 'Configured fee estimate' : 'Provider fee',
             q.platformFeePct > 0
                 ? '${q.platformFeePct.toStringAsFixed(2)}% (${q.platformFeeAmount.toStringAsFixed(6)} ${q.fromSymbol})'
                 : 'Not available in this quote',
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 8),
           _quoteRow('Route', q.routeDescription),
         ],
       ),
@@ -494,89 +837,204 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
     }
   }
 
-  Color _coinColor(String sym) {
-    switch (sym) {
-      case 'EQX':
-        return const Color(0xFFF5B731);
-      case 'BTC':
-        return const Color(0xFFF7931A);
-      case 'ETH':
-        return const Color(0xFF627EEA);
-      case 'SOL':
-        return const Color(0xFF14F195);
-      case 'BNB':
-        return const Color(0xFFF3BA2F);
-      case 'USDT':
-        return const Color(0xFF26A17B);
-      case 'USDC':
-        return const Color(0xFF2775CA);
-      case 'TRX':
-        return const Color(0xFFEF0027);
-      default:
-        return const Color(0xFF00D68F);
-    }
+  Color _coinColor(String sym) => _swapCoinColor(sym);
+}
+
+Color _swapCoinColor(String sym) {
+  switch (sym) {
+    case 'EQX':
+      return const Color(0xFFF5B731);
+    case 'BTC':
+      return const Color(0xFFF7931A);
+    case 'ETH':
+      return const Color(0xFF627EEA);
+    case 'SOL':
+      return const Color(0xFF14F195);
+    case 'BNB':
+      return const Color(0xFFF3BA2F);
+    case 'USDT':
+      return const Color(0xFF26A17B);
+    case 'USDC':
+      return const Color(0xFF2775CA);
+    case 'TRX':
+      return const Color(0xFFEF0027);
+    default:
+      return const Color(0xFF00E599);
   }
 }
 
 /// Bottom-sheet coin picker
 class _CoinPickerSheet extends StatelessWidget {
+  final ThemePalette palette;
   final SwapCoin exclude;
 
-  const _CoinPickerSheet({required this.exclude});
+  const _CoinPickerSheet({
+    required this.palette,
+    required this.exclude,
+  });
 
   @override
   Widget build(BuildContext context) {
     final coins = SwapAggregatorService.popularCoins
         .where((c) => c.symbol != exclude.symbol)
         .toList();
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 24),
+    return Container(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [palette.cardGradientTop, palette.cardGradientBottom],
+        ),
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      padding: const EdgeInsets.fromLTRB(18, 12, 18, 24),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Center(
             child: Container(
-              width: 40,
+              width: 42,
               height: 4,
               decoration: BoxDecoration(
-                  color: Colors.white24,
-                  borderRadius: BorderRadius.circular(10)),
+                color: palette.border,
+                borderRadius: BorderRadius.circular(10),
+              ),
             ),
           ),
-          const SizedBox(height: 14),
-          const Text('Select Coin',
-              style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700)),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  color: palette.primary.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: palette.primary.withValues(alpha: 0.35),
+                  ),
+                ),
+                child: Icon(
+                  Icons.toll_rounded,
+                  color: palette.primary,
+                  size: 17,
+                ),
+              ),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: Text(
+                  'Select Token',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 16.5,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.2,
+                  ),
+                ),
+              ),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: palette.inputWell,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: palette.border),
+                ),
+                child: Text(
+                  '${coins.length} ASSETS',
+                  style: const TextStyle(
+                    color: ThemePalette.disabledText,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.5,
+                  ),
+                ),
+              ),
+            ],
+          ),
           const SizedBox(height: 14),
           Flexible(
-            child: ListView.builder(
+            child: ListView.separated(
               shrinkWrap: true,
               itemCount: coins.length,
+              separatorBuilder: (_, __) => const SizedBox(height: 8),
               itemBuilder: (ctx, i) {
                 final c = coins[i];
-                return ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: CircleAvatar(
-                    radius: 18,
-                    backgroundColor: const Color(0xFF1E222D),
-                    child: Text(c.symbol,
-                        style: const TextStyle(
-                            color: Colors.amber,
-                            fontSize: 10,
-                            fontWeight: FontWeight.w800)),
-                  ),
-                  title: Text(c.symbol,
-                      style: const TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w700,
-                          fontSize: 14)),
-                  subtitle: Text(c.name,
-                      style:
-                          const TextStyle(color: Colors.white54, fontSize: 12)),
+                final color = _swapCoinColor(c.symbol);
+                return EqxHoverSurface(
+                  borderRadius: BorderRadius.circular(14),
                   onTap: () => Navigator.pop(ctx, c),
+                  builder: (context, hovered) => Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: hovered ? palette.raisedSurface : palette.inputWell,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: hovered
+                            ? color.withValues(alpha: 0.45)
+                            : palette.border,
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 36,
+                          height: 36,
+                          decoration: BoxDecoration(
+                            color: color.withValues(alpha: 0.14),
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: color.withValues(alpha: 0.42),
+                            ),
+                          ),
+                          child: Center(
+                            child: Text(
+                              c.symbol.length > 4
+                                  ? c.symbol.substring(0, 4)
+                                  : c.symbol,
+                              style: TextStyle(
+                                color: color,
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                c.symbol,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 14,
+                                ),
+                              ),
+                              Text(
+                                c.name,
+                                style: const TextStyle(
+                                  color: ThemePalette.disabledText,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          color: hovered ? color : ThemePalette.disabledText,
+                          size: 18,
+                        ),
+                      ],
+                    ),
+                  ),
                 );
               },
             ),

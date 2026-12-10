@@ -5,11 +5,13 @@ use crate::config::{
     NetworkConfig, COIN, MAX_SUPPLY, MIN_RELAY_TX_FEE, SYMBOL, TOKEN_DECIMALS, TOKEN_NAME,
 };
 use crate::consensus::tokenomics::TokenomicsEngine;
-use crate::crypto::hash::{constant_time_eq, sha256d};
+use crate::consensus::validator::BlockUndoData;
+use crate::crypto::hash::{constant_time_eq, sha256d, Hash256};
 use crate::dex::LiquidityPool;
 use crate::evm_engine::EquinoxEvmEngine;
 use crate::mempool::fee_estimator::FeeEstimator;
 use crate::mempool::pool::Mempool;
+use crate::primitives::block::Block;
 use crate::primitives::transaction::{Transaction, TxOutput};
 use crate::state::outpoint::OutPoint;
 use crate::state::utxo_set::UtxoSet;
@@ -108,6 +110,8 @@ pub struct RpcSharedState {
     pub pending_p2p_relays: VecDeque<Transaction>,
     pub required_api_bearer_token: Option<String>,
     pub tx_height_index: HashMap<[u8; 32], u64>,
+    pub block_undo_data: HashMap<Hash256, BlockUndoData>,
+    pub known_blocks_by_hash: HashMap<Hash256, Block>,
     pub faucet_nonce: u64,
 }
 
@@ -192,6 +196,8 @@ impl RpcSharedState {
             pending_p2p_relays: VecDeque::new(),
             required_api_bearer_token: None,
             tx_height_index: initial_tx_index,
+            block_undo_data: HashMap::new(),
+            known_blocks_by_hash: HashMap::new(),
             faucet_nonce: 0,
         }
     }
@@ -623,10 +629,6 @@ Connection: close\r\n\r\n{}",
             return JsonRpcResponse::error(req_id, -32600, "Invalid Request: jsonrpc must be '2.0'");
         }
 
-        let Ok(mut state) = shared_state.lock() else {
-            return JsonRpcResponse::error(req_id, -32603, "Internal node state lock error");
-        };
-
         let normalized_method = match req.method.as_str() {
             "getblockcount" => "eqx_blockNumber",
             "getbalance" => "eqx_getBalance",
@@ -635,6 +637,17 @@ Connection: close\r\n\r\n{}",
             "sendrawtransaction" => "eqx_sendRawTransaction",
             "validateaddress" => "eqx_validateAddress",
             other => other,
+        };
+
+        if normalized_method == "eqx_getTransactionByHash" {
+            return Self::handle_get_transaction_by_hash_unlocked(req_id, &req.params, shared_state);
+        }
+        if normalized_method == "eqx_getBlockByHeight" {
+            return Self::handle_get_block_by_height_unlocked(req_id, &req.params, shared_state);
+        }
+
+        let Ok(mut state) = shared_state.lock() else {
+            return JsonRpcResponse::error(req_id, -32603, "Internal node state lock error");
         };
 
         // Security Hardening: Strictly enforce NetworkConfig.faucet_enabled for all faucet/test-mint endpoints.
@@ -903,100 +916,7 @@ Connection: close\r\n\r\n{}",
             }
 
             "eqx_getTransactionByHash" => {
-                let Some(tx_hex) = Self::extract_first_string_param(&req.params) else {
-                    return JsonRpcResponse::error(req_id, -32602, "Missing TxHash parameter");
-                };
-                let clean = tx_hex.trim().strip_prefix("0x").or_else(|| tx_hex.trim().strip_prefix("0X")).unwrap_or(tx_hex.trim());
-                let Ok(bytes) = hex::decode(clean) else {
-                    return JsonRpcResponse::error(req_id, -32602, "Invalid hex TxHash");
-                };
-                if bytes.len() != 32 {
-                    return JsonRpcResponse::error(req_id, -32602, "TxHash must be 32 bytes");
-                }
-                let mut target_txid = [0u8; 32];
-                target_txid.copy_from_slice(&bytes);
-
-                if let Some(mem_tx) = state.mempool.get_transaction(&target_txid) {
-                    let out_sum = mem_tx.total_output_amount().unwrap_or(0);
-                    return JsonRpcResponse::success(
-                        req_id,
-                        json!({
-                            "txid": hex::encode(target_txid),
-                            "status": "PENDING_MEMPOOL",
-                            "confirmations": 0,
-                            "block_height": Value::Null,
-                            "fee_atomic": mem_tx.fee,
-                            "total_output_atomic": out_sum,
-                            "timestamp": mem_tx.timestamp
-                        }),
-                    );
-                }
-
-                if let Some(&indexed_h) = state.tx_height_index.get(&target_txid) {
-                    if let Some(storage) = &state.storage {
-                        if let Ok(blk) = storage.read_block_by_height(indexed_h) {
-                            for tx in &blk.transactions {
-                                if tx.txid() == target_txid {
-                                    let confs = state.best_height.saturating_sub(indexed_h) + 1;
-                                    let out_sum = tx.total_output_amount().unwrap_or(0);
-                                    return JsonRpcResponse::success(
-                                        req_id,
-                                        json!({
-                                            "txid": hex::encode(target_txid),
-                                            "status": if indexed_h <= state.finalized_height { "FINALIZED" } else { "CONFIRMED" },
-                                            "lookup_mode": "O1_HASH_INDEX",
-                                            "confirmations": confs,
-                                            "block_height": indexed_h,
-                                            "block_hash": hex::encode(blk.hash()),
-                                            "fee_atomic": tx.fee,
-                                            "total_output_atomic": out_sum,
-                                            "timestamp": tx.timestamp
-                                        }),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let mut found_payload: Option<Value> = None;
-                let mut newly_indexed: Vec<([u8; 32], u64)> = Vec::new();
-                if let Some(storage) = &state.storage {
-                    for h in (0..=state.best_height).rev() {
-                        if let Ok(blk) = storage.read_block_by_height(h) {
-                            for tx in &blk.transactions {
-                                let tid = tx.txid();
-                                newly_indexed.push((tid, h));
-                                if tid == target_txid && found_payload.is_none() {
-                                    let confs = state.best_height.saturating_sub(h) + 1;
-                                    let out_sum = tx.total_output_amount().unwrap_or(0);
-                                    found_payload = Some(json!({
-                                        "txid": hex::encode(target_txid),
-                                        "status": if h <= state.finalized_height { "FINALIZED" } else { "CONFIRMED" },
-                                        "lookup_mode": "INDEXED_ON_DEMAND",
-                                        "confirmations": confs,
-                                        "block_height": h,
-                                        "block_hash": hex::encode(blk.hash()),
-                                        "fee_atomic": tx.fee,
-                                        "total_output_atomic": out_sum,
-                                        "timestamp": tx.timestamp
-                                    }));
-                                }
-                            }
-                            if found_payload.is_some() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                for (tid, height_val) in newly_indexed {
-                    state.tx_height_index.insert(tid, height_val);
-                }
-                if let Some(payload) = found_payload {
-                    return JsonRpcResponse::success(req_id, payload);
-                }
-
-                JsonRpcResponse::error(req_id, -32004, "Transaction not found")
+                JsonRpcResponse::error(req_id, -32603, "Unreachable unlocked tx handler")
             }
 
             "eqx_getSupplyInfo" | "eqx_getSupplyReport" => {
@@ -1156,32 +1076,7 @@ Connection: close\r\n\r\n{}",
             }
 
             "eqx_getBlockByHeight" => {
-                let height =
-                    Self::extract_first_u64_param(&req.params).unwrap_or(state.best_height);
-                let Some(storage) = &state.storage else {
-                    return JsonRpcResponse::error(req_id, -32001, "Block disk storage not attached");
-                };
-
-                match storage.read_block_by_height(height) {
-                    Ok(block) => JsonRpcResponse::success(
-                        req_id,
-                        json!({
-                            "height": block.header.height,
-                            "hash": hex::encode(block.hash()),
-                            "prev_block_hash": hex::encode(block.header.prev_block_hash),
-                            "merkle_root": hex::encode(block.header.merkle_root),
-                            "timestamp": block.header.timestamp,
-                            "difficulty_target": block.header.difficulty_target,
-                            "nonce": block.header.nonce,
-                            "tx_count": block.transactions.len()
-                        }),
-                    ),
-                    Err(e) => JsonRpcResponse::error(
-                        req_id,
-                        -32004,
-                        format!("Block #{} not found: {}", height, e),
-                    ),
-                }
+                JsonRpcResponse::error(req_id, -32603, "Unreachable unlocked block handler")
             }
 
             "eqx_sendRawTransaction" | "eth_sendRawTransaction" => {
@@ -1240,6 +1135,143 @@ Connection: close\r\n\r\n{}",
             other => {
                 JsonRpcResponse::error(req_id, -32601, format!("Method not found: '{}'", other))
             }
+        }
+    }
+
+    fn handle_get_transaction_by_hash_unlocked(
+        req_id: Value,
+        params: &Value,
+        shared_state: &Arc<Mutex<RpcSharedState>>,
+    ) -> JsonRpcResponse {
+        let Some(tx_hex) = Self::extract_first_string_param(params) else {
+            return JsonRpcResponse::error(req_id, -32602, "Missing TxHash parameter");
+        };
+        let clean = tx_hex
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| tx_hex.trim().strip_prefix("0X"))
+            .unwrap_or(tx_hex.trim());
+        let Ok(bytes) = hex::decode(clean) else {
+            return JsonRpcResponse::error(req_id, -32602, "Invalid hex TxHash");
+        };
+        if bytes.len() != 32 {
+            return JsonRpcResponse::error(req_id, -32602, "TxHash must be 32 bytes");
+        }
+        let mut target_txid = [0u8; 32];
+        target_txid.copy_from_slice(&bytes);
+
+        let disk_lookup = {
+            let Ok(state) = shared_state.lock() else {
+                return JsonRpcResponse::error(req_id, -32603, "Internal node state lock error");
+            };
+
+            if let Some(mem_tx) = state.mempool.get_transaction(&target_txid) {
+                let out_sum = mem_tx.total_output_amount().unwrap_or(0);
+                return JsonRpcResponse::success(
+                    req_id,
+                    json!({
+                        "txid": hex::encode(target_txid),
+                        "status": "PENDING_MEMPOOL",
+                        "confirmations": 0,
+                        "block_height": Value::Null,
+                        "fee_atomic": mem_tx.fee,
+                        "total_output_atomic": out_sum,
+                        "timestamp": mem_tx.timestamp
+                    }),
+                );
+            }
+
+            state.tx_height_index.get(&target_txid).and_then(|&indexed_h| {
+                let storage = state.storage.as_ref()?;
+                let loc = storage.get_block_location_by_height(indexed_h)?;
+                Some((
+                    indexed_h,
+                    state.best_height,
+                    state.finalized_height,
+                    loc,
+                    storage.data_dir().to_path_buf(),
+                    storage.magic_bytes(),
+                ))
+            })
+        };
+
+        if let Some((indexed_h, best_h, fin_h, loc, data_dir, magic_bytes)) = disk_lookup {
+            if let Ok(blk) = FlatFileStorage::read_block_from_dir(&data_dir, magic_bytes, &loc) {
+                for tx in &blk.transactions {
+                    if tx.txid() == target_txid {
+                        let confs = best_h.saturating_sub(indexed_h) + 1;
+                        let out_sum = tx.total_output_amount().unwrap_or(0);
+                        return JsonRpcResponse::success(
+                            req_id,
+                            json!({
+                                "txid": hex::encode(target_txid),
+                                "status": if indexed_h <= fin_h { "FINALIZED" } else { "CONFIRMED" },
+                                "lookup_mode": "O1_HASH_INDEX_LOCK_FREE_DISK",
+                                "confirmations": confs,
+                                "block_height": indexed_h,
+                                "block_hash": hex::encode(blk.hash()),
+                                "fee_atomic": tx.fee,
+                                "total_output_atomic": out_sum,
+                                "timestamp": tx.timestamp
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+
+        JsonRpcResponse::error(req_id, -32004, "Transaction not found")
+    }
+
+    fn handle_get_block_by_height_unlocked(
+        req_id: Value,
+        params: &Value,
+        shared_state: &Arc<Mutex<RpcSharedState>>,
+    ) -> JsonRpcResponse {
+        let lookup = {
+            let Ok(state) = shared_state.lock() else {
+                return JsonRpcResponse::error(req_id, -32603, "Internal node state lock error");
+            };
+            let height = Self::extract_first_u64_param(params).unwrap_or(state.best_height);
+            let Some(storage) = &state.storage else {
+                return JsonRpcResponse::error(req_id, -32001, "Block disk storage not attached");
+            };
+            (
+                height,
+                storage.get_block_location_by_height(height),
+                storage.data_dir().to_path_buf(),
+                storage.magic_bytes(),
+            )
+        };
+
+        let (height, loc_opt, data_dir, magic_bytes) = lookup;
+        let Some(loc) = loc_opt else {
+            return JsonRpcResponse::error(
+                req_id,
+                -32004,
+                format!("Block #{} not found: block index missing", height),
+            );
+        };
+
+        match FlatFileStorage::read_block_from_dir(&data_dir, magic_bytes, &loc) {
+            Ok(block) => JsonRpcResponse::success(
+                req_id,
+                json!({
+                    "height": block.header.height,
+                    "hash": hex::encode(block.hash()),
+                    "prev_block_hash": hex::encode(block.header.prev_block_hash),
+                    "merkle_root": hex::encode(block.header.merkle_root),
+                    "timestamp": block.header.timestamp,
+                    "difficulty_target": block.header.difficulty_target,
+                    "nonce": block.header.nonce,
+                    "tx_count": block.transactions.len()
+                }),
+            ),
+            Err(e) => JsonRpcResponse::error(
+                req_id,
+                -32004,
+                format!("Block #{} not found: {}", height, e),
+            ),
         }
     }
 
@@ -1418,6 +1450,57 @@ mod tests {
         let resp = RpcServer::process_json_rpc_payload(req, &shared);
         // It correctly parsed hex (returns -32004 Transaction not found, rather than -32602 Invalid hex)
         assert_eq!(resp.error.unwrap().code, -32004);
+    }
+
+    #[test]
+    fn test_send_raw_transaction_accepts_super_wallet_bincode_tx() {
+        use crate::crypto::keys::KeyPair;
+        use crate::primitives::transaction::TxInput;
+        use crate::wallet::address::pubkey_to_address;
+
+        let mainnet_cfg = NetworkConfig::mainnet();
+        let sender_kp = KeyPair::from_secret_bytes([0x24u8; 32]);
+        let recipient_kp = KeyPair::from_secret_bytes([0x55u8; 32]);
+        let sender_addr = pubkey_to_address(&sender_kp.public_key());
+        let recipient_addr = pubkey_to_address(&recipient_kp.public_key());
+
+        let op = OutPoint::new([0xABu8; 32], 0);
+        let mut utxo_set = UtxoSet::new();
+        utxo_set.add_utxo(op.clone(), TxOutput::new(50_0000_0000, sender_addr.clone()));
+
+        let mut tx = Transaction::new_for_chain(
+            vec![TxInput::new(op, sender_kp.public_key())],
+            vec![
+                TxOutput::new(12_5000_0000, recipient_addr),
+                TxOutput::new(50_0000_0000 - 12_5000_0000 - 10_000, sender_addr),
+            ],
+            1_763_000_000,
+            10_000,
+            mainnet_cfg.chain_id,
+        );
+        tx.sign_input_for_chain(0, &sender_kp, mainnet_cfg.chain_id).unwrap();
+
+        let raw_bytes = bincode::serialize(&tx).unwrap();
+        let raw_hex = format!("0x{}", hex::encode(&raw_bytes));
+
+        let shared = Arc::new(Mutex::new(RpcSharedState::new_with_network(
+            utxo_set,
+            Mempool::with_network(&mainnet_cfg),
+            None,
+            10,
+            0,
+            1,
+            mainnet_cfg,
+            std::env::temp_dir().join("eqx_rpc_super_wallet_compat"),
+        )));
+
+        let rpc_req = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"eqx_sendRawTransaction","params":["{}"]}}"#,
+            raw_hex
+        );
+        let resp = RpcServer::process_json_rpc_payload(&rpc_req, &shared);
+        assert!(resp.error.is_none(), "eqx_sendRawTransaction error: {:?}", resp.error);
+        assert_eq!(resp.result.unwrap(), json!(hex::encode(tx.txid())));
     }
 }
 

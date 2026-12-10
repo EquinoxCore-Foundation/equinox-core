@@ -6,8 +6,11 @@
 // 2. Phantom SDK: 2-Step Pre-Sign Security Simulation (ExpectedChange + Severity 1..4 Warnings)
 // 3. BlueWallet / Sparrow: BIP-173 Bech32 polymod SegWit Address & UTXO Dust-Safe Coin Selection
 
+use sha2::{Digest, Sha256};
+
 pub const DUST_THRESHOLD_ATOMIC: u64 = 1_000;
 pub const MAX_SUPPLY_ATOMIC: u64 = 2_100_000_000_000_000; // 21M EQX
+pub const TX_SIGNING_DOMAIN: &[u8] = b"EQX_MAINNET_TX_SIGNING_V2";
 
 const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const BECH32_GENERATOR: [u32; 5] = [
@@ -173,40 +176,77 @@ impl WalletEngine {
         })
     }
 
-    /// Trust Wallet Core style `preImageHashes` (SigningMode_HashOnly)
-    pub fn compute_pre_image_digest(plan: &TransactionPlan, chain_id: u64) -> [u8; 32] {
-        let mut state = [
-            0x6a09e667bb67ae85u64 ^ chain_id,
-            0x3c6ef372a54ff53au64 ^ plan.send_amount_atomic,
-            0x510e527f9b05688cu64 ^ plan.fee_atomic,
-            0x1f83d9ab5be0cd19u64 ^ plan.change_amount_atomic,
-        ];
-
-        for u in &plan.selected_utxos {
-            for (i, b) in u.txid.bytes().enumerate() {
-                state[i % 4] = state[i % 4]
-                    .wrapping_add(b as u64)
-                    .wrapping_mul(0x100000001b3)
-                    .rotate_left(11);
+    fn parse_txid_32(txid_str: &str) -> [u8; 32] {
+        let clean = txid_str
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| txid_str.trim().strip_prefix("0X"))
+            .unwrap_or(txid_str.trim());
+        if clean.len() == 64 {
+            let mut out = [0u8; 32];
+            let bytes = clean.as_bytes();
+            let mut ok = true;
+            for i in 0..32 {
+                let hi = (bytes[i * 2] as char).to_digit(16);
+                let lo = (bytes[i * 2 + 1] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => out[i] = ((h << 4) | l) as u8,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
             }
-            state[0] ^= (u.vout as u64).wrapping_mul(0x9e3779b97f4a7c15);
-            state[1] ^= u.amount_atomic;
+            if ok {
+                return out;
+            }
+        }
+        Sha256::digest(clean.as_bytes()).into()
+    }
+
+    #[inline]
+    fn sha256d(data: &[u8]) -> [u8; 32] {
+        let first = Sha256::digest(data);
+        Sha256::digest(first).into()
+    }
+
+    /// Canonical `EQX_MAINNET_TX_SIGNING_V2` pre-image builder + `sha256d` double-SHA256 digest
+    pub fn compute_pre_image_digest(plan: &TransactionPlan, chain_id: u64) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(280);
+        buf.extend_from_slice(TX_SIGNING_DOMAIN);
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes()); // Transaction::version = 1
+        buf.push(0u8); // Transaction::block_height = None
+        buf.extend_from_slice(&plan.fee_atomic.to_le_bytes());
+
+        buf.extend_from_slice(&(plan.selected_utxos.len() as u32).to_le_bytes());
+        for u in &plan.selected_utxos {
+            let txid_32 = Self::parse_txid_32(&u.txid);
+            buf.extend_from_slice(&txid_32);
+            buf.extend_from_slice(&u.vout.to_le_bytes());
+            buf.extend_from_slice(&u.amount_atomic.to_le_bytes());
         }
 
-        for (i, b) in plan
-            .recipient_address
-            .bytes()
-            .chain(plan.change_address.bytes())
-            .enumerate()
-        {
-            state[i % 4] = (state[i % 4] ^ (b as u64)).wrapping_mul(0x100000001b3);
+        let output_count: u32 = if plan.change_amount_atomic > 0 { 2 } else { 1 };
+        buf.extend_from_slice(&output_count.to_le_bytes());
+
+        // Output 0: recipient
+        buf.extend_from_slice(&plan.send_amount_atomic.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // unlock_height = 0
+        let to_bytes = plan.recipient_address.as_bytes();
+        buf.extend_from_slice(&(to_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(to_bytes);
+
+        // Output 1 (optional): change
+        if plan.change_amount_atomic > 0 {
+            buf.extend_from_slice(&plan.change_amount_atomic.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes()); // unlock_height = 0
+            let change_bytes = plan.change_address.as_bytes();
+            buf.extend_from_slice(&(change_bytes.len() as u32).to_le_bytes());
+            buf.extend_from_slice(change_bytes);
         }
 
-        let mut out = [0u8; 32];
-        for i in 0..4 {
-            out[i * 8..(i + 1) * 8].copy_from_slice(&state[i].to_le_bytes());
-        }
-        out
+        Self::sha256d(&buf)
     }
 
     /// Phantom SDK + Rabby style 2-Step Pre-Sign Security Simulation
@@ -469,5 +509,51 @@ mod tests {
         corrupted.pop();
         corrupted.push('z');
         assert!(!WalletEngine::verify_segwit_bech32_address("bc", &corrupted));
+    }
+
+    #[test]
+    fn test_compute_pre_image_digest_uses_sha256d_and_canonical_domain() {
+        let plan = TransactionPlan {
+            selected_utxos: vec![UtxoNote {
+                txid: "11".repeat(32),
+                vout: 0,
+                amount_atomic: 1_000_000_000,
+            }],
+            total_input_atomic: 1_000_000_000,
+            send_amount_atomic: 250_000_000,
+            fee_atomic: 10_000,
+            change_amount_atomic: 749_990_000,
+            recipient_address: "EEScV6oAqbKaSDgfpSNRVSk7fTLHHDvg1aP".to_string(),
+            change_address: "Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx".to_string(),
+        };
+
+        let digest_mainnet = WalletEngine::compute_pre_image_digest(&plan, 9333);
+        let digest_testnet = WalletEngine::compute_pre_image_digest(&plan, 19333);
+        assert_ne!(digest_mainnet, digest_testnet);
+
+        // Independently verify sha256d over canonical TX_SIGNING_DOMAIN pre-image
+        let mut expected_buf = Vec::new();
+        expected_buf.extend_from_slice(b"EQX_MAINNET_TX_SIGNING_V2");
+        expected_buf.extend_from_slice(&9333u64.to_le_bytes());
+        expected_buf.extend_from_slice(&1u32.to_le_bytes());
+        expected_buf.push(0u8);
+        expected_buf.extend_from_slice(&10_000u64.to_le_bytes());
+        expected_buf.extend_from_slice(&1u32.to_le_bytes());
+        expected_buf.extend_from_slice(&[0x11u8; 32]);
+        expected_buf.extend_from_slice(&0u32.to_le_bytes());
+        expected_buf.extend_from_slice(&1_000_000_000u64.to_le_bytes());
+        expected_buf.extend_from_slice(&2u32.to_le_bytes());
+        expected_buf.extend_from_slice(&250_000_000u64.to_le_bytes());
+        expected_buf.extend_from_slice(&0u64.to_le_bytes());
+        expected_buf.extend_from_slice(&(plan.recipient_address.len() as u32).to_le_bytes());
+        expected_buf.extend_from_slice(plan.recipient_address.as_bytes());
+        expected_buf.extend_from_slice(&749_990_000u64.to_le_bytes());
+        expected_buf.extend_from_slice(&0u64.to_le_bytes());
+        expected_buf.extend_from_slice(&(plan.change_address.len() as u32).to_le_bytes());
+        expected_buf.extend_from_slice(plan.change_address.as_bytes());
+
+        let expected_digest: [u8; 32] =
+            Sha256::digest(Sha256::digest(&expected_buf)).into();
+        assert_eq!(digest_mainnet, expected_digest);
     }
 }

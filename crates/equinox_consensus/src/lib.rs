@@ -10,6 +10,46 @@ pub const MINEABLE_SUPPLY_ATOMIC: u128 = 19_000_000 * ATOMIC_UNITS_PER_EQX;
 pub const TARGET_BLOCK_SPACING_SECS: i128 = 15;
 pub const ASERT_HALF_LIFE_SECS: i128 = 14_400; // 4 hours (960 blocks)
 pub const EMISSION_SPEED_FACTOR: u128 = 13_345_740; // ~4.4-year smooth half-life -> ~120-year full tail
+pub const MEDIAN_TIME_PAST_WINDOW: usize = 11;
+pub const MAX_FUTURE_BLOCK_TIME_SECS: u64 = 120;
+
+/// Computes Median-Time-Past (MTP-11) over the most recent up to 11 block timestamps.
+pub fn compute_median_time_past(recent_timestamps: &[u64]) -> u64 {
+    if recent_timestamps.is_empty() {
+        return 0;
+    }
+    let take_count = recent_timestamps.len().min(MEDIAN_TIME_PAST_WINDOW);
+    let mut window: Vec<u64> = recent_timestamps.iter().rev().take(take_count).copied().collect();
+    window.sort_unstable();
+    window[window.len() / 2]
+}
+
+/// Validates a candidate block timestamp against MTP-11 lower bound and future-drift upper bound.
+pub fn validate_block_timestamp(
+    new_block_timestamp: u64,
+    recent_timestamps: &[u64],
+    current_network_time: u64,
+) -> Result<(), String> {
+    let max_allowed_future = current_network_time
+        .checked_add(MAX_FUTURE_BLOCK_TIME_SECS)
+        .unwrap_or(u64::MAX);
+    if new_block_timestamp > max_allowed_future {
+        return Err(format!(
+            "Block timestamp ({}) exceeds maximum future drift ({})",
+            new_block_timestamp, max_allowed_future
+        ));
+    }
+    if !recent_timestamps.is_empty() {
+        let mtp = compute_median_time_past(recent_timestamps);
+        if new_block_timestamp <= mtp {
+            return Err(format!(
+                "Time-warp attack rejected: timestamp ({}) must be strictly > MTP-11 ({})",
+                new_block_timestamp, mtp
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsensusError {

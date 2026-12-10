@@ -29,10 +29,10 @@ use crate::config::{
     TOKEN_NAME,
 };
 use crate::consensus::fork_choice::ForkResolver;
-use crate::consensus::pow::ProofOfWorkEngine;
+use crate::consensus::pow::{ProofOfWorkEngine, MEDIAN_TIME_PAST_WINDOW};
 use crate::consensus::royalty::ProtocolRoyaltyEngine;
 use crate::consensus::tokenomics::TokenomicsEngine;
-use crate::consensus::validator::ConsensusValidator;
+use crate::consensus::validator::{BlockUndoData, ConsensusValidator};
 use crate::crypto::hash::{constant_time_eq, sha256d, Hash256};
 use crate::dex::LiquidityPool;
 use crate::gui_wallet::GuiWalletApp;
@@ -52,7 +52,7 @@ use crate::storage::flatfile::FlatFileStorage;
 use crate::wallet::address::is_valid_address_for_network;
 use crate::wallet::manager::WalletManager;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -62,6 +62,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
 
 static ACTIVE_P2P_THREADS: AtomicUsize = AtomicUsize::new(0);
 const MAX_CONCURRENT_P2P_THREADS: usize = 64;
@@ -119,7 +120,7 @@ impl EquinoxNodeEngine {
         }
 
         let wallet_path = base_dir.join("wallet.dat");
-        let (mut manager, mnemonic_phrase) =
+        let (mut manager, mut mnemonic_phrase) =
             WalletManager::create_new_24_words(&wallet_path, password)?;
 
         let owner_addr = manager.get_address_for_network(0, 0, config)?;
@@ -128,6 +129,7 @@ impl EquinoxNodeEngine {
         let reserve_addr = manager.get_address_for_network(0, 3, config)?;
 
         manager.scrub_mnemonic_from_ram();
+        mnemonic_phrase.zeroize();
 
         let addr_file = base_dir.join("genesis_owner_address.txt");
         fs::write(&addr_file, &owner_addr)
@@ -141,8 +143,8 @@ impl EquinoxNodeEngine {
         println!("\n================================================================");
         println!("   নতুন ২৪-শব্দের মাস্টার ওনার ওয়ালেট সফলভাবে তৈরি হয়েছে!");
         println!("================================================================");
-        println!("  [গুরুত্বপূর্ণ] নিচের ২৪টি শব্দ খাতায় লিখে নিরাপদে লকারে রাখুন:");
-        println!("  SEED PHRASE : {}\n", mnemonic_phrase);
+        println!("  [নিরাপত্তা] রিকভারি সিড ফ্রেজ ডিফল্টভাবে stdout-এ প্রিন্ট করা হয়নি;");
+        println!("              এটি আপনার পাসওয়ার্ডে এনক্রিপ্ট হয়ে wallet.dat-এ সংরক্ষিত রয়েছে।");
         println!("  ১. Owner Vault Address (Index 0)     : {}", owner_addr);
         println!("  ২. Liquidity Vault Address (Index 1) : {}", liquidity_addr);
         println!("  ৩. Marketing Vault Address (Index 2) : {}", marketing_addr);
@@ -226,6 +228,8 @@ impl EquinoxNodeEngine {
         let mut utxo_set = UtxoSet::new();
         let mut spent_key_images: HashSet<Hash256> = HashSet::new();
         let mut current_total_supply = 0u64;
+        let mut initial_undo_data: HashMap<Hash256, BlockUndoData> = HashMap::new();
+        let mut initial_blocks_by_hash: HashMap<Hash256, Block> = HashMap::new();
         let fork_resolver: ForkResolver;
 
         if storage.total_stored_blocks() == 0 {
@@ -252,6 +256,8 @@ impl EquinoxNodeEngine {
             )?;
 
             current_total_supply = outcome.new_total_supply_atomic;
+            initial_undo_data.insert(genesis_block.hash(), outcome.undo_data);
+            initial_blocks_by_hash.insert(genesis_block.hash(), genesis_block.clone());
             storage
                 .append_block(&genesis_block)
                 .map_err(|e| format!("জেনেসিস ব্লক ডিস্কে সেভ ব্যর্থ: {}", e))?;
@@ -267,11 +273,13 @@ impl EquinoxNodeEngine {
             let genesis_block = storage
                 .read_block_by_height(0)
                 .map_err(|e| format!("ডিস্ক থেকে জেনেসিস ব্লক (#0) রিড ব্যর্থ: {}", e))?;
+            initial_blocks_by_hash.insert(genesis_block.hash(), genesis_block.clone());
 
             let mut resolver =
                 ForkResolver::new_for_network(genesis_block.header.clone(), &network_config);
             let latest_height = storage.latest_stored_height().unwrap_or(0);
             let mut snapshot_loaded = false;
+            let replay_now_ts = Self::current_unix_timestamp();
 
             if let Ok((snap_ledger, snap_ki, snap_height)) =
                 ChainstateSnapshot::load_full_state(&chainstate_path)
@@ -287,6 +295,7 @@ impl EquinoxNodeEngine {
                             for h in 1..=snap_height {
                                 match storage.read_block_by_height(h) {
                                     Ok(blk) => {
+                                        initial_blocks_by_hash.insert(blk.hash(), blk.clone());
                                         if resolver.append_to_main_chain(blk.header).is_err() {
                                             chain_ok = false;
                                             break;
@@ -305,16 +314,28 @@ impl EquinoxNodeEngine {
                                 for h in (snap_height + 1)..=latest_height {
                                     match storage.read_block_by_height(h) {
                                         Ok(blk) => {
-                                            match ConsensusValidator::validate_and_apply_block_for_network(
+                                            let anchor_h = h.saturating_sub(DAA_AVERAGING_WINDOW);
+                                            let anchor_hdr =
+                                                resolver.headers_by_height.get(&anchor_h).cloned();
+                                            let recent_hdrs =
+                                                resolver.recent_headers(MEDIAN_TIME_PAST_WINDOW);
+                                            match ConsensusValidator::validate_and_apply_block_with_context(
                                                 &blk,
                                                 prev_hdr.as_ref(),
+                                                anchor_hdr.as_ref(),
+                                                &recent_hdrs,
+                                                replay_now_ts,
                                                 &mut temp_utxo,
                                                 &mut temp_ki,
                                                 temp_supply,
-                                                &network_config,
+                                                Some(&network_config),
                                             ) {
                                                 Ok(outcome) => {
                                                     temp_supply = outcome.new_total_supply_atomic;
+                                                    initial_undo_data
+                                                        .insert(blk.hash(), outcome.undo_data);
+                                                    initial_blocks_by_hash
+                                                        .insert(blk.hash(), blk.clone());
                                                     if resolver
                                                         .append_to_main_chain(blk.header.clone())
                                                         .is_err()
@@ -353,6 +374,7 @@ impl EquinoxNodeEngine {
                 utxo_set = UtxoSet::new();
                 spent_key_images.clear();
                 current_total_supply = 0;
+                initial_undo_data.clear();
                 resolver = ForkResolver::new_for_network(
                     genesis_block.header.clone(),
                     &network_config,
@@ -364,16 +386,32 @@ impl EquinoxNodeEngine {
                         .read_block_by_height(h)
                         .map_err(|e| format!("ব্লক #{} ডিস্ক থেকে রিড ব্যর্থ: {}", h, e))?;
 
-                    let outcome = ConsensusValidator::validate_and_apply_block_for_network(
+                    let anchor_hdr = if h == 0 {
+                        None
+                    } else {
+                        let anchor_h = h.saturating_sub(DAA_AVERAGING_WINDOW);
+                        resolver.headers_by_height.get(&anchor_h).cloned()
+                    };
+                    let recent_hdrs = if h == 0 {
+                        Vec::new()
+                    } else {
+                        resolver.recent_headers(MEDIAN_TIME_PAST_WINDOW)
+                    };
+                    let outcome = ConsensusValidator::validate_and_apply_block_with_context(
                         &blk,
                         prev_header.as_ref(),
+                        anchor_hdr.as_ref(),
+                        &recent_hdrs,
+                        replay_now_ts,
                         &mut utxo_set,
                         &mut spent_key_images,
                         current_total_supply,
-                        &network_config,
+                        Some(&network_config),
                     )?;
 
                     current_total_supply = outcome.new_total_supply_atomic;
+                    initial_undo_data.insert(blk.hash(), outcome.undo_data);
+                    initial_blocks_by_hash.insert(blk.hash(), blk.clone());
                     if h > 0 {
                         resolver.append_to_main_chain(blk.header.clone())?;
                     }
@@ -401,6 +439,8 @@ impl EquinoxNodeEngine {
             network_config.clone(),
             base_dir.clone(),
         );
+        rpc_state.block_undo_data = initial_undo_data;
+        rpc_state.known_blocks_by_hash = initial_blocks_by_hash;
 
         if let Ok(loaded_dex) = LiquidityPool::load_from_file(&dex_state_path) {
             rpc_state.dex_pool = loaded_dex;
@@ -513,6 +553,10 @@ impl EquinoxNodeEngine {
             st.storage = Some(fresh_storage);
             st.best_height = 0;
             st.finalized_height = 0;
+            st.block_undo_data.clear();
+            st.block_undo_data.insert(genesis_block.hash(), outcome.undo_data);
+            st.known_blocks_by_hash.clear();
+            st.known_blocks_by_hash.insert(genesis_block.hash(), genesis_block.clone());
             *fr = ForkResolver::new_for_network(genesis_block.header, &self.network_config);
             *ki = new_ki;
             self.current_total_supply = outcome.new_total_supply_atomic;
@@ -584,42 +628,511 @@ impl EquinoxNodeEngine {
         // ২. ব্যাকগ্রাউন্ড RPC-to-P2P রিলে ও অ্যাক্টিভ সিঙ্ক ওয়ার্কার থ্রেড
         let ss_worker = Arc::clone(&self.shared_state);
         let pm_worker = Arc::clone(&self.peer_manager);
-        let relay_magic = self.network_config.magic_bytes;
-        thread::spawn(move || loop {
-            thread::sleep(Duration::from_secs(2));
-            let pending_txs: Vec<Transaction> = {
-                if let Ok(mut st) = ss_worker.lock() {
-                    st.pending_p2p_relays.drain(..).collect()
-                } else {
-                    Vec::new()
-                }
-            };
+        let pd_worker = Arc::clone(&self.peer_discovery);
+        let fr_worker = Arc::clone(&self.fork_resolver);
+        let ki_worker = Arc::clone(&self.spent_key_images);
+        let se_worker = Arc::clone(&self.sync_engine);
+        let cs_worker = self.chainstate_path.clone();
+        let cfg_worker = self.network_config.clone();
+        let node_id_worker = self.local_node_id;
+        thread::spawn(move || {
+            let mut tick: u64 = 0;
+            loop {
+                thread::sleep(Duration::from_secs(2));
+                tick = tick.wrapping_add(1);
 
-            if !pending_txs.is_empty() {
-                let targets = pm_worker
-                    .lock()
-                    .map(|pm| pm.broadcast_targets())
-                    .unwrap_or_default();
+                let pending_txs: Vec<Transaction> = {
+                    if let Ok(mut st) = ss_worker.lock() {
+                        st.pending_p2p_relays.drain(..).collect()
+                    } else {
+                        Vec::new()
+                    }
+                };
 
-                for tx in pending_txs {
-                    if let Ok(frame) = PeerManager::encode_wire_frame_with_magic(
-                        &P2PMessage::RelayTransaction(tx),
-                        relay_magic,
-                    ) {
-                        for addr in &targets {
-                            if let Ok(sock) = addr.parse::<SocketAddr>() {
-                                if let Ok(mut s) = TcpStream::connect_timeout(&sock, Duration::from_secs(2)) {
-                                    let _ = s.write_all(&frame);
-                                    let _ = s.flush();
+                if !pending_txs.is_empty() {
+                    let targets = pm_worker
+                        .lock()
+                        .map(|pm| pm.broadcast_targets())
+                        .unwrap_or_default();
+
+                    for tx in pending_txs {
+                        if let Ok(frame) = PeerManager::encode_wire_frame_with_magic(
+                            &P2PMessage::RelayTransaction(tx),
+                            cfg_worker.magic_bytes,
+                        ) {
+                            for addr in &targets {
+                                if let Ok(sock) = addr.parse::<SocketAddr>() {
+                                    if let Ok(mut s) =
+                                        TcpStream::connect_timeout(&sock, Duration::from_secs(2))
+                                    {
+                                        let _ = s.write_all(&frame);
+                                        let _ = s.flush();
+                                    }
                                 }
                             }
                         }
+                    }
+                }
+
+                // প্রতি ১০ সেকেন্ডে অ্যাক্টিভ/ডিসকভার্ড পিয়ার থেকে হেডার-ফার্স্ট সিঙ্ক চেষ্টা
+                if tick % 5 == 0 {
+                    let mut candidates = pm_worker
+                        .lock()
+                        .map(|pm| pm.broadcast_targets())
+                        .unwrap_or_default();
+                    if let Ok(pd) = pd_worker.lock() {
+                        for p in pd.select_best_sync_peers(4) {
+                            if !candidates.contains(&p.socket_addr) {
+                                candidates.push(p.socket_addr);
+                            }
+                        }
+                    }
+                    let local_port_suffix = format!(":{}", cfg_worker.p2p_port);
+                    for addr in candidates.into_iter().take(4) {
+                        if addr.ends_with(&local_port_suffix)
+                            && (addr.starts_with("127.0.0.1:") || addr.starts_with("0.0.0.0:"))
+                        {
+                            continue;
+                        }
+                        let _ = Self::sync_with_peer_once(
+                            &addr,
+                            node_id_worker,
+                            &cs_worker,
+                            &cfg_worker,
+                            &pm_worker,
+                            &ss_worker,
+                            &fr_worker,
+                            &ki_worker,
+                            &se_worker,
+                        );
                     }
                 }
             }
         });
 
         Ok(bound_addr)
+    }
+
+    fn read_wire_frame_from_stream(
+        stream: &mut TcpStream,
+        expected_magic: [u8; 4],
+        peer_addr: &str,
+        peer_manager: &Arc<Mutex<PeerManager>>,
+        now: u64,
+    ) -> Result<Option<P2PMessage>, String> {
+        let mut header_buf = [0u8; WIRE_HEADER_BYTES];
+        match stream.read_exact(&mut header_buf) {
+            Ok(()) => {}
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::UnexpectedEof
+                    || e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+
+        if !constant_time_eq(&header_buf[0..4], &expected_magic) {
+            if let Ok(mut pm) = peer_manager.lock() {
+                pm.penalize_peer(
+                    peer_addr,
+                    crate::network::banman::MisbehaviorReason::InvalidMagicBytes,
+                    now,
+                );
+            }
+            return Err("Invalid network magic bytes (peer penalized)".to_string());
+        }
+
+        let mut len_bytes = [0u8; 4];
+        len_bytes.copy_from_slice(&header_buf[4..8]);
+        let payload_len = u32::from_le_bytes(len_bytes) as usize;
+
+        if payload_len == 0 || payload_len > MAX_P2P_MESSAGE_BYTES {
+            if let Ok(mut pm) = peer_manager.lock() {
+                pm.penalize_peer(
+                    peer_addr,
+                    crate::network::banman::MisbehaviorReason::MalformedMessage,
+                    now,
+                );
+            }
+            return Err("P2P পেলোড সাইজ সীমার বাইরে".to_string());
+        }
+
+        let mut full_frame = Vec::with_capacity(WIRE_HEADER_BYTES + payload_len);
+        full_frame.extend_from_slice(&header_buf);
+        let mut payload_buf = vec![0u8; payload_len];
+
+        let p2p_deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut total_read = 0usize;
+        while total_read < payload_len {
+            if std::time::Instant::now() > p2p_deadline {
+                if let Ok(mut pm) = peer_manager.lock() {
+                    pm.penalize_peer(
+                        peer_addr,
+                        crate::network::banman::MisbehaviorReason::SpammingOrRateLimit,
+                        now,
+                    );
+                }
+                return Err("P2P read timeout: Slowloris payload starvation prevented".to_string());
+            }
+            let n = match stream.read(&mut payload_buf[total_read..]) {
+                Ok(0) => return Err("Unexpected EOF reading P2P payload".to_string()),
+                Ok(bytes) => bytes,
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            total_read += n;
+        }
+        full_frame.extend_from_slice(&payload_buf);
+
+        match PeerManager::decode_wire_frame_with_magic(&full_frame, expected_magic) {
+            Ok(msg) => Ok(Some(msg)),
+            Err(e) => {
+                if let Ok(mut pm) = peer_manager.lock() {
+                    pm.penalize_peer(
+                        peer_addr,
+                        crate::network::banman::MisbehaviorReason::MalformedMessage,
+                        now,
+                    );
+                }
+                Err(e.to_string())
+            }
+        }
+    }
+
+    fn lookup_known_block(st: &RpcSharedState, block_hash: &Hash256) -> Result<Block, String> {
+        if let Some(blk) = st.known_blocks_by_hash.get(block_hash) {
+            return Ok(blk.clone());
+        }
+        if let Some(storage) = &st.storage {
+            if let Ok(blk) = storage.read_block_by_hash(block_hash) {
+                return Ok(blk);
+            }
+        }
+        Err(format!(
+            "Missing block body for hash {}",
+            hex::encode(block_hash)
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_synced_block_atomically(
+        block: Block,
+        chainstate_path: &Path,
+        network_config: &NetworkConfig,
+        st: &mut RpcSharedState,
+        fr: &mut ForkResolver,
+        ki: &mut HashSet<Hash256>,
+    ) -> Result<(), String> {
+        block.verify_structural_integrity()?;
+        let block_hash = block.hash();
+        if fr.blocks_by_hash.contains_key(&block_hash) {
+            return Ok(());
+        }
+
+        let mut staged_fr = fr.clone();
+        let Some(plan) = staged_fr.stage_candidate_header(block.header.clone())? else {
+            // Side-fork block with <= cumulative work: keep staged in ForkResolver & block cache without altering canonical UTXO tip
+            *fr = staged_fr;
+            st.known_blocks_by_hash.insert(block_hash, block);
+            return Ok(());
+        };
+
+        let now_ts = Self::current_unix_timestamp();
+
+        if plan.disconnected_hashes.is_empty() {
+            let parent_hash = block.header.prev_block_hash;
+            let parent_hdr = staged_fr
+                .blocks_by_hash
+                .get(&parent_hash)
+                .map(|n| n.header.clone())
+                .ok_or_else(|| "Canonical UTXO parent header is missing".to_string())?;
+            let anchor_h = block.header.height.saturating_sub(DAA_AVERAGING_WINDOW);
+            let anchor_hdr = staged_fr.ancestor_at_height(parent_hash, anchor_h)?;
+            let recent_hdrs = staged_fr.recent_headers_for_parent(parent_hash, MEDIAN_TIME_PAST_WINDOW);
+
+            let mut staged_utxos = st.utxo_set.clone();
+            let mut staged_ki = ki.clone();
+            let current_supply = staged_utxos.verify_supply_invariant()?;
+
+            let outcome = ConsensusValidator::validate_and_apply_block_with_context(
+                &block,
+                Some(&parent_hdr),
+                Some(&anchor_hdr),
+                &recent_hdrs,
+                now_ts,
+                &mut staged_utxos,
+                &mut staged_ki,
+                current_supply,
+                Some(network_config),
+            )?;
+
+            if let Some(storage) = &mut st.storage {
+                storage
+                    .append_block(&block)
+                    .map_err(|e| format!("Failed to persist accepted block: {}", e))?;
+                let _ = storage.set_canonical_block_at_height(block.header.height, &block_hash);
+            }
+            ChainstateSnapshot::save_full_state(
+                chainstate_path,
+                &staged_utxos.utxos,
+                &staged_ki,
+                block.header.height,
+            )?;
+
+            *fr = staged_fr;
+            st.utxo_set = staged_utxos;
+            *ki = staged_ki;
+            st.block_undo_data.insert(block_hash, outcome.undo_data);
+            st.known_blocks_by_hash.insert(block_hash, block.clone());
+            for tx in &block.transactions {
+                st.tx_height_index.insert(tx.txid(), block.header.height);
+            }
+            st.mempool.remove_confirmed_block_transactions(&block);
+            let new_tip = fr.current_state();
+            st.best_height = new_tip.height;
+            st.finalized_height = new_tip.finalized_height;
+            return Ok(());
+        }
+
+        // Live Chain Reorg: rollback old branch via BlockUndoData, then replay winning fork
+        let mut staged_utxos = st.utxo_set.clone();
+        let mut staged_ki = ki.clone();
+        let mut staged_undo = st.block_undo_data.clone();
+        let mut staged_supply = staged_utxos.verify_supply_invariant()?;
+        let mut disconnected_blocks: Vec<Block> =
+            Vec::with_capacity(plan.disconnected_hashes.len());
+
+        for disc_hash in &plan.disconnected_hashes {
+            let undo = staged_undo.get(disc_hash).ok_or_else(|| {
+                format!(
+                    "Missing BlockUndoData for reorg rollback of block {}",
+                    hex::encode(disc_hash)
+                )
+            })?;
+            staged_supply =
+                ConsensusValidator::rollback_block(undo, &mut staged_utxos, &mut staged_ki)?;
+            if let Ok(disc_blk) = Self::lookup_known_block(st, disc_hash) {
+                disconnected_blocks.push(disc_blk);
+            }
+        }
+
+        let mut replayed_blocks: Vec<Block> = Vec::with_capacity(plan.connected_hashes.len());
+        for conn_hash in &plan.connected_hashes {
+            let conn_blk = if *conn_hash == block_hash {
+                block.clone()
+            } else {
+                Self::lookup_known_block(st, conn_hash)?
+            };
+            let p_hash = conn_blk.header.prev_block_hash;
+            let p_hdr = staged_fr
+                .blocks_by_hash
+                .get(&p_hash)
+                .map(|n| n.header.clone())
+                .ok_or_else(|| "Missing parent header during reorg replay".to_string())?;
+            let anchor_h = conn_blk.header.height.saturating_sub(DAA_AVERAGING_WINDOW);
+            let anchor_hdr = staged_fr.ancestor_at_height(p_hash, anchor_h)?;
+            let recent_hdrs = staged_fr.recent_headers_for_parent(p_hash, MEDIAN_TIME_PAST_WINDOW);
+
+            let outcome = ConsensusValidator::validate_and_apply_block_with_context(
+                &conn_blk,
+                Some(&p_hdr),
+                Some(&anchor_hdr),
+                &recent_hdrs,
+                now_ts,
+                &mut staged_utxos,
+                &mut staged_ki,
+                staged_supply,
+                Some(network_config),
+            )?;
+            staged_supply = outcome.new_total_supply_atomic;
+            staged_undo.insert(*conn_hash, outcome.undo_data);
+            replayed_blocks.push(conn_blk);
+        }
+
+        staged_fr.commit_reorg_plan(&plan)?;
+        let new_tip = staged_fr.current_state();
+
+        if let Some(storage) = &mut st.storage {
+            for blk in &replayed_blocks {
+                storage
+                    .append_block(blk)
+                    .map_err(|e| format!("Failed to persist reorg block: {}", e))?;
+                let _ = storage.set_canonical_block_at_height(blk.header.height, &blk.hash());
+            }
+            storage.remove_canonical_heights_above(new_tip.height);
+        }
+        ChainstateSnapshot::save_full_state(
+            chainstate_path,
+            &staged_utxos.utxos,
+            &staged_ki,
+            new_tip.height,
+        )?;
+
+        *fr = staged_fr;
+        st.utxo_set = staged_utxos;
+        *ki = staged_ki;
+        st.block_undo_data = staged_undo;
+        st.known_blocks_by_hash.insert(block_hash, block);
+
+        for disc_blk in &disconnected_blocks {
+            for tx in &disc_blk.transactions {
+                st.tx_height_index.remove(&tx.txid());
+            }
+        }
+        for disc_blk in &disconnected_blocks {
+            for tx in disc_blk.transactions.iter().skip(1) {
+                let _ = st.mempool.add_transaction(tx.clone());
+            }
+        }
+        for conn_blk in &replayed_blocks {
+            for tx in &conn_blk.transactions {
+                st.tx_height_index.insert(tx.txid(), conn_blk.header.height);
+            }
+            st.mempool.remove_confirmed_block_transactions(conn_blk);
+        }
+
+        st.best_height = new_tip.height;
+        st.finalized_height = new_tip.finalized_height;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_with_peer_once(
+        peer_addr: &str,
+        local_node_id: Hash256,
+        chainstate_path: &Path,
+        network_config: &NetworkConfig,
+        peer_manager: &Arc<Mutex<PeerManager>>,
+        shared_state: &Arc<Mutex<RpcSharedState>>,
+        fork_resolver: &Arc<Mutex<ForkResolver>>,
+        spent_key_images: &Arc<Mutex<HashSet<Hash256>>>,
+        sync_engine: &Arc<Mutex<BlockSyncEngine>>,
+    ) -> Result<usize, String> {
+        let sock: SocketAddr = peer_addr
+            .parse()
+            .map_err(|_| "Invalid peer socket address".to_string())?;
+        let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(3))
+            .map_err(|e| format!("Sync connect failed: {}", e))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let now = Self::current_unix_timestamp();
+        let (local_h, local_fin) = {
+            let st = shared_state.lock().map_err(|_| "SS lock")?;
+            (st.best_height, st.finalized_height)
+        };
+
+        let ver = P2PMessage::Version {
+            protocol_version: PROTOCOL_VERSION,
+            chain_id: network_config.chain_id,
+            best_height: local_h,
+            finalized_checkpoint: local_fin,
+            node_id: local_node_id,
+            listen_port: network_config.p2p_port,
+        };
+        let ver_frame = PeerManager::encode_wire_frame_with_magic(&ver, network_config.magic_bytes)
+            .map_err(|e| e.to_string())?;
+        stream.write_all(&ver_frame).map_err(|e| e.to_string())?;
+        let _ = stream.flush();
+
+        let Some(P2PMessage::Version {
+            chain_id,
+            best_height: peer_h,
+            ..
+        }) = Self::read_wire_frame_from_stream(
+            &mut stream,
+            network_config.magic_bytes,
+            peer_addr,
+            peer_manager,
+            now,
+        )?
+        else {
+            return Err("Expected Version reply from sync peer".to_string());
+        };
+        if chain_id != network_config.chain_id {
+            return Err("Sync peer chain_id mismatch".to_string());
+        }
+        if peer_h <= local_h {
+            return Ok(0);
+        }
+
+        let get_hdrs = {
+            let mut se = sync_engine.lock().map_err(|_| "SE lock")?;
+            se.build_header_request(local_h)
+        };
+        let hdr_frame =
+            PeerManager::encode_wire_frame_with_magic(&get_hdrs, network_config.magic_bytes)
+                .map_err(|e| e.to_string())?;
+        stream.write_all(&hdr_frame).map_err(|e| e.to_string())?;
+        let _ = stream.flush();
+
+        let Some(P2PMessage::Headers(headers)) = Self::read_wire_frame_from_stream(
+            &mut stream,
+            network_config.magic_bytes,
+            peer_addr,
+            peer_manager,
+            now,
+        )?
+        else {
+            return Err("Expected Headers reply from sync peer".to_string());
+        };
+
+        {
+            let fr = fork_resolver.lock().map_err(|_| "FR lock")?;
+            let mut staged_fr = fr.clone();
+            let mut se = sync_engine.lock().map_err(|_| "SE lock")?;
+            let mut pm = peer_manager.lock().map_err(|_| "PM lock")?;
+            se.process_incoming_headers(
+                peer_addr,
+                headers.clone(),
+                &mut staged_fr,
+                &mut pm,
+                now,
+            )?;
+        }
+
+        let mut applied = 0usize;
+        for hdr in headers {
+            let req_blk = P2PMessage::GetFullBlock(hdr.hash());
+            let blk_frame =
+                PeerManager::encode_wire_frame_with_magic(&req_blk, network_config.magic_bytes)
+                    .map_err(|e| e.to_string())?;
+            stream.write_all(&blk_frame).map_err(|e| e.to_string())?;
+            let _ = stream.flush();
+
+            let Some(P2PMessage::FullBlock(block)) = Self::read_wire_frame_from_stream(
+                &mut stream,
+                network_config.magic_bytes,
+                peer_addr,
+                peer_manager,
+                now,
+            )?
+            else {
+                break;
+            };
+
+            let mut st = shared_state.lock().map_err(|_| "SS lock")?;
+            let mut fr = fork_resolver.lock().map_err(|_| "FR lock")?;
+            let mut ki = spent_key_images.lock().map_err(|_| "KI lock")?;
+            Self::apply_synced_block_atomically(
+                block,
+                chainstate_path,
+                network_config,
+                &mut st,
+                &mut fr,
+                &mut ki,
+            )?;
+            applied += 1;
+        }
+
+        Ok(applied)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -651,254 +1164,293 @@ impl EquinoxNodeEngine {
                 .map_err(|e| e.to_string())?;
         }
 
-        let mut header_buf = [0u8; WIRE_HEADER_BYTES];
-        if stream.read_exact(&mut header_buf).is_err() {
-            return Ok(());
-        }
-
-        // 1. Immediately verify network magic bytes before allocating payload buffer to block cross-network or bogus packets
-        if !constant_time_eq(&header_buf[0..4], &network_config.magic_bytes) {
-            if let Ok(mut pm) = peer_manager.lock() {
-                pm.penalize_peer(&peer_addr, crate::network::banman::MisbehaviorReason::InvalidMagicBytes, now);
-            }
-            return Err("Invalid network magic bytes (peer penalized)".to_string());
-        }
-
-        let mut len_bytes = [0u8; 4];
-        len_bytes.copy_from_slice(&header_buf[4..8]);
-        let payload_len = u32::from_le_bytes(len_bytes) as usize;
-
-        if payload_len == 0 || payload_len > MAX_P2P_MESSAGE_BYTES {
-            if let Ok(mut pm) = peer_manager.lock() {
-                pm.penalize_peer(&peer_addr, crate::network::banman::MisbehaviorReason::MalformedMessage, now);
-            }
-            return Err("P2P পেলোড সাইজ সীমার বাইরে".to_string());
-        }
-
-        let mut full_frame = Vec::with_capacity(WIRE_HEADER_BYTES + payload_len);
-        full_frame.extend_from_slice(&header_buf);
-        let mut payload_buf = vec![0u8; payload_len];
-
-        // 2. Anti-Slowloris Guard: enforce strict 15-second overall wall-clock deadline on entire payload delivery
-        let p2p_deadline = std::time::Instant::now() + Duration::from_secs(15);
-        let mut total_read = 0usize;
-        while total_read < payload_len {
-            if std::time::Instant::now() > p2p_deadline {
-                if let Ok(mut pm) = peer_manager.lock() {
-                    pm.penalize_peer(&peer_addr, crate::network::banman::MisbehaviorReason::SpammingOrRateLimit, now);
-                }
-                return Err("P2P read timeout: Slowloris payload starvation prevented".to_string());
-            }
-            let n = match stream.read(&mut payload_buf[total_read..]) {
-                Ok(0) => return Err("Unexpected EOF reading P2P payload".to_string()),
-                Ok(bytes) => bytes,
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
-                    continue;
-                }
-                Err(e) => return Err(e.to_string()),
+        for _frame_idx in 0..64 {
+            let now = Self::current_unix_timestamp();
+            let Some(incoming_msg) = Self::read_wire_frame_from_stream(
+                &mut stream,
+                network_config.magic_bytes,
+                &peer_addr,
+                &peer_manager,
+                now,
+            )?
+            else {
+                return Ok(());
             };
-            total_read += n;
-        }
-        full_frame.extend_from_slice(&payload_buf);
 
-        let incoming_msg = match PeerManager::decode_wire_frame_with_magic(
-            &full_frame,
-            network_config.magic_bytes,
-        ) {
-            Ok(msg) => msg,
-            Err(e) => {
-                if let Ok(mut pm) = peer_manager.lock() {
-                    pm.penalize_peer(&peer_addr, crate::network::banman::MisbehaviorReason::MalformedMessage, now);
-                }
-                return Err(e.to_string());
-            }
-        };
-
-        let response_opt: Option<P2PMessage> = match incoming_msg {
-            P2PMessage::Version {
-                chain_id,
-                best_height,
-                finalized_checkpoint,
-                listen_port,
-                ..
-            } => {
-                let active_count = {
-                    let mut pm = peer_manager.lock().map_err(|_| "PM lock error")?;
-                    pm.validate_handshake_version(
-                        &peer_addr,
-                        chain_id,
-                        best_height,
-                        finalized_checkpoint,
-                        now,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    // Anti-Reflection: Do not directly register unverified listen_port as an outbound broadcast target; route through discovery instead
-                    if listen_port > 0 {
-                        let listen_sock = format!("{}:{}", peer_ip, listen_port);
-                        if listen_sock != peer_addr {
-                            if let Ok(mut pd) = peer_discovery.lock() {
-                                pd.add_or_update_peer(crate::network::discovery::PeerNodeInfo {
-                                    node_id: sha256d(listen_sock.as_bytes()),
-                                    socket_addr: listen_sock,
-                                    last_seen: now,
-                                    best_height,
-                                    is_seed: false,
-                                });
+            let response_opt: Option<P2PMessage> = match incoming_msg {
+                P2PMessage::Version {
+                    chain_id,
+                    best_height,
+                    finalized_checkpoint,
+                    listen_port,
+                    ..
+                } => {
+                    let active_count = {
+                        let mut pm = peer_manager.lock().map_err(|_| "PM lock error")?;
+                        pm.validate_handshake_version(
+                            &peer_addr,
+                            chain_id,
+                            best_height,
+                            finalized_checkpoint,
+                            now,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if listen_port > 0 {
+                            let listen_sock = format!("{}:{}", peer_ip, listen_port);
+                            if listen_sock != peer_addr {
+                                if let Ok(mut pd) = peer_discovery.lock() {
+                                    pd.add_or_update_peer(crate::network::discovery::PeerNodeInfo {
+                                        node_id: sha256d(listen_sock.as_bytes()),
+                                        socket_addr: listen_sock,
+                                        last_seen: now,
+                                        best_height,
+                                        is_seed: false,
+                                    });
+                                }
                             }
                         }
+                        pm.active_peer_count()
+                    };
+
+                    if let Ok(mut st) = shared_state.lock() {
+                        st.peer_count = active_count;
                     }
-                    pm.active_peer_count()
-                };
 
-                if let Ok(mut st) = shared_state.lock() {
-                    st.peer_count = active_count;
+                    let tip = fork_resolver
+                        .lock()
+                        .map_err(|_| "ForkResolver lock error")?
+                        .current_state();
+
+                    Some(P2PMessage::Version {
+                        protocol_version: PROTOCOL_VERSION,
+                        chain_id: network_config.chain_id,
+                        best_height: tip.height,
+                        finalized_checkpoint: tip.finalized_height,
+                        node_id: local_node_id,
+                        listen_port: network_config.p2p_port,
+                    })
                 }
+                P2PMessage::VerAck => None,
+                P2PMessage::Ping(nonce) => Some(P2PMessage::Pong(nonce)),
+                P2PMessage::Pong(_) => None,
+                P2PMessage::GetPeers => {
+                    let peers = peer_discovery
+                        .lock()
+                        .map(|pd| pd.find_closest_peers(&local_node_id, 16))
+                        .unwrap_or_default();
+                    Some(P2PMessage::Peers(peers))
+                }
+                P2PMessage::Peers(peer_list) => {
+                    if let Ok(mut pd) = peer_discovery.lock() {
+                        for mut info in peer_list.into_iter().take(64) {
+                            info.is_seed = false;
+                            pd.add_or_update_peer(info);
+                        }
+                    }
+                    None
+                }
+                P2PMessage::GetHeaders {
+                    start_height,
+                    max_count,
+                } => {
+                    let fr = fork_resolver.lock().map_err(|_| "FR lock")?;
+                    let mut headers = Vec::new();
+                    let limit = (max_count as u64).min(500);
+                    let end_height = start_height
+                        .checked_add(limit)
+                        .ok_or_else(|| "Requested header range overflow".to_string())?;
+                    for h in start_height..end_height {
+                        if let Some(hdr) = fr.headers_by_height.get(&h) {
+                            headers.push(hdr.clone());
+                        } else {
+                            break;
+                        }
+                    }
+                    Some(P2PMessage::Headers(headers))
+                }
+                P2PMessage::Headers(headers) => {
+                    let fr_clone = fork_resolver.lock().map_err(|_| "FR lock")?.clone();
+                    let mut staged_fr = fr_clone;
+                    let mut se = sync_engine.lock().map_err(|_| "SE lock")?;
+                    let mut pm = peer_manager.lock().map_err(|_| "PM lock")?;
+                    se.process_incoming_headers(
+                        &peer_addr,
+                        headers.clone(),
+                        &mut staged_fr,
+                        &mut pm,
+                        now,
+                    )?;
+                    let local_best = shared_state.lock().map_err(|_| "SS lock")?.best_height;
+                    headers
+                        .into_iter()
+                        .find(|h| h.height == local_best.saturating_add(1))
+                        .map(|next_hdr| P2PMessage::GetFullBlock(next_hdr.hash()))
+                }
+                P2PMessage::RelayTransaction(tx) => {
+                    if let Ok(mut st) = shared_state.lock() {
+                        let snapshot = st.utxo_set.clone();
+                        let h = st.best_height;
+                        let _ = st.mempool.add_transaction_verified(tx, &snapshot, h);
+                    }
+                    None
+                }
+                P2PMessage::NewCompactBlock(compact) => {
+                    let mut st = shared_state.lock().map_err(|_| "SS lock")?;
+                    let mut fr = fork_resolver.lock().map_err(|_| "FR lock")?;
+                    let mut ki = spent_key_images.lock().map_err(|_| "KI lock")?;
+                    let mut se = sync_engine.lock().map_err(|_| "SE lock")?;
+                    let mut pm = peer_manager.lock().map_err(|_| "PM lock")?;
 
-                let tip = fork_resolver
-                    .lock()
-                    .map_err(|_| "ForkResolver lock error")?
-                    .current_state();
-
-                Some(P2PMessage::Version {
-                    protocol_version: PROTOCOL_VERSION,
-                    chain_id: network_config.chain_id,
-                    best_height: tip.height,
-                    finalized_checkpoint: tip.finalized_height,
-                    node_id: local_node_id,
-                    listen_port: network_config.p2p_port,
-                })
-            }
-            P2PMessage::Ping(nonce) => Some(P2PMessage::Pong(nonce)),
-            P2PMessage::GetPeers => {
-                let peers = peer_discovery
-                    .lock()
-                    .map(|pd| pd.find_closest_peers(&local_node_id, 16))
-                    .unwrap_or_default();
-                Some(P2PMessage::Peers(peers))
-            }
-            P2PMessage::GetHeaders {
-                start_height,
-                max_count,
-            } => {
-                let fr = fork_resolver.lock().map_err(|_| "FR lock")?;
-                let mut headers = Vec::new();
-                let limit = (max_count as u64).min(500);
-                let end_height = start_height
-                    .checked_add(limit)
-                    .ok_or_else(|| "Requested header range overflow".to_string())?;
-                for h in start_height..end_height {
-                    if let Some(hdr) = fr.headers_by_height.get(&h) {
-                        headers.push(hdr.clone());
+                    match se.handle_incoming_compact_block(
+                        &peer_addr,
+                        compact,
+                        &st.mempool,
+                        &fr,
+                        &mut pm,
+                        now,
+                    ) {
+                        Ok(Some(reconstructed_block)) => {
+                            Self::apply_synced_block_atomically(
+                                reconstructed_block,
+                                &chainstate_path,
+                                &network_config,
+                                &mut st,
+                                &mut fr,
+                                &mut ki,
+                            )?;
+                            None
+                        }
+                        Ok(None) => None,
+                        Err(req_missing_msg) => Some(req_missing_msg),
+                    }
+                }
+                P2PMessage::GetBlockTransactions {
+                    block_hash,
+                    missing_indices,
+                } => {
+                    if missing_indices.len() > crate::network::sync::MAX_SHORT_IDS_PER_COMPACT_BLOCK
+                    {
+                        if let Ok(mut pm) = peer_manager.lock() {
+                            pm.penalize_peer(
+                                &peer_addr,
+                                crate::network::banman::MisbehaviorReason::MalformedMessage,
+                                now,
+                            );
+                        }
+                        return Err("Too many missing_indices requested".to_string());
+                    }
+                    let loc_info = {
+                        let st = shared_state.lock().map_err(|_| "SS lock")?;
+                        st.storage.as_ref().and_then(|s| {
+                            s.get_block_location_by_hash(&block_hash)
+                                .map(|loc| (loc, s.data_dir().to_path_buf(), s.magic_bytes()))
+                        })
+                    };
+                    if let Some((loc, dir, magic)) = loc_info {
+                        if let Ok(blk) = FlatFileStorage::read_block_from_dir(&dir, magic, &loc) {
+                            let mut txs = Vec::with_capacity(missing_indices.len());
+                            for slot_idx in missing_indices {
+                                let Some(tx_idx) = slot_idx.checked_add(1) else {
+                                    return Err("Missing tx index overflow".to_string());
+                                };
+                                let tx = blk
+                                    .transactions
+                                    .get(tx_idx)
+                                    .ok_or_else(|| "Requested tx index out of range".to_string())?
+                                    .clone();
+                                txs.push(tx);
+                            }
+                            Some(P2PMessage::BlockTransactions {
+                                block_hash,
+                                transactions: txs,
+                            })
+                        } else {
+                            None
+                        }
                     } else {
-                        break;
-                    }
-                }
-                Some(P2PMessage::Headers(headers))
-            }
-            P2PMessage::RelayTransaction(tx) => {
-                if let Ok(mut st) = shared_state.lock() {
-                    let snapshot = st.utxo_set.clone();
-                    let h = st.best_height;
-                    let _ = st.mempool.add_transaction_verified(tx, &snapshot, h);
-                }
-                None
-            }
-            P2PMessage::NewCompactBlock(compact) => {
-                let mut st = shared_state.lock().map_err(|_| "SS lock")?;
-                let mut fr = fork_resolver.lock().map_err(|_| "FR lock")?;
-                let mut ki = spent_key_images.lock().map_err(|_| "KI lock")?;
-                let mut se = sync_engine.lock().map_err(|_| "SE lock")?;
-                let mut pm = peer_manager.lock().map_err(|_| "PM lock")?;
-
-                match se.handle_incoming_compact_block(
-                    &peer_addr,
-                    compact,
-                    &st.mempool,
-                    &fr,
-                    &mut pm,
-                    now,
-                ) {
-                    Ok(Some(reconstructed_block)) => {
-                        let expected_height = st
-                            .best_height
-                            .checked_add(1)
-                            .ok_or_else(|| "Canonical block height overflow".to_string())?;
-                        if reconstructed_block.header.height != expected_height {
-                            return Err(
-                                "Refusing to apply a block that does not extend the UTXO state tip"
-                                    .to_string(),
-                            );
-                        }
-                        let parent_hdr = fr
-                            .headers_by_height
-                            .get(&st.best_height)
-                            .cloned()
-                            .ok_or_else(|| "Canonical UTXO parent header is missing".to_string())?;
-                        if reconstructed_block.header.prev_block_hash != parent_hdr.hash() {
-                            return Err(
-                                "Refusing to apply a block whose parent differs from the UTXO state tip"
-                                    .to_string(),
-                            );
-                        }
-
-                        let mut staged_utxos = st.utxo_set.clone();
-                        let mut staged_ki = ki.clone();
-                        let current_supply = staged_utxos.verify_supply_invariant()?;
-
-                        let _outcome = ConsensusValidator::validate_and_apply_block_for_network(
-                            &reconstructed_block,
-                            Some(&parent_hdr),
-                            &mut staged_utxos,
-                            &mut staged_ki,
-                            current_supply,
-                            &network_config,
-                        )?;
-                        let mut staged_fr = fr.clone();
-                        if staged_fr
-                            .append_to_main_chain(reconstructed_block.header.clone())
-                            .is_err()
-                        {
-                            return Err(
-                                "Refusing to change canonical headers without a valid UTXO transition"
-                                    .to_string(),
-                            );
-                        }
-
-                        if let Some(storage) = &mut st.storage {
-                            storage
-                                .append_block(&reconstructed_block)
-                                .map_err(|e| format!("Failed to persist accepted block: {}", e))?;
-                        }
-                        ChainstateSnapshot::save_full_state(
-                            &chainstate_path,
-                            &staged_utxos.utxos,
-                            &staged_ki,
-                            reconstructed_block.header.height,
-                        )?;
-                        *fr = staged_fr;
-                        st.utxo_set = staged_utxos;
-                        *ki = staged_ki;
-                        st.mempool
-                            .remove_confirmed_block_transactions(&reconstructed_block);
-                        let new_tip = fr.current_state();
-                        st.best_height = new_tip.height;
-                        st.finalized_height = new_tip.finalized_height;
                         None
                     }
-                    Ok(None) => None,
-                    Err(req_missing_msg) => Some(req_missing_msg),
                 }
-            }
-            _ => None,
-        };
+                P2PMessage::BlockTransactions {
+                    block_hash,
+                    transactions,
+                } => {
+                    let mut st = shared_state.lock().map_err(|_| "SS lock")?;
+                    let mut fr = fork_resolver.lock().map_err(|_| "FR lock")?;
+                    let mut ki = spent_key_images.lock().map_err(|_| "KI lock")?;
+                    let mut se = sync_engine.lock().map_err(|_| "SE lock")?;
+                    let mut pm = peer_manager.lock().map_err(|_| "PM lock")?;
 
-        if let Some(reply_msg) = response_opt {
-            if let Ok(encoded_reply) = PeerManager::encode_wire_frame_with_magic(
-                &reply_msg,
-                network_config.magic_bytes,
-            ) {
-                let _ = stream.write_all(&encoded_reply);
-                let _ = stream.flush();
+                    let completed = se.complete_compact_block(
+                        &peer_addr,
+                        block_hash,
+                        transactions,
+                        &st.mempool,
+                        &mut pm,
+                        now,
+                    )?;
+                    Self::apply_synced_block_atomically(
+                        completed,
+                        &chainstate_path,
+                        &network_config,
+                        &mut st,
+                        &mut fr,
+                        &mut ki,
+                    )?;
+                    None
+                }
+                P2PMessage::GetFullBlock(block_hash) => {
+                    let loc_info = {
+                        let st = shared_state.lock().map_err(|_| "SS lock")?;
+                        st.storage.as_ref().and_then(|s| {
+                            s.get_block_location_by_hash(&block_hash)
+                                .map(|loc| (loc, s.data_dir().to_path_buf(), s.magic_bytes()))
+                        })
+                    };
+                    if let Some((loc, dir, magic)) = loc_info {
+                        FlatFileStorage::read_block_from_dir(&dir, magic, &loc)
+                            .ok()
+                            .map(P2PMessage::FullBlock)
+                    } else {
+                        None
+                    }
+                }
+                P2PMessage::FullBlock(block) => {
+                    if let Err(e) = block.verify_structural_integrity() {
+                        if let Ok(mut pm) = peer_manager.lock() {
+                            pm.penalize_peer(
+                                &peer_addr,
+                                crate::network::banman::MisbehaviorReason::InvalidBlockHeaderOrPoW,
+                                now,
+                            );
+                        }
+                        return Err(e);
+                    }
+                    let mut st = shared_state.lock().map_err(|_| "SS lock")?;
+                    let mut fr = fork_resolver.lock().map_err(|_| "FR lock")?;
+                    let mut ki = spent_key_images.lock().map_err(|_| "KI lock")?;
+                    Self::apply_synced_block_atomically(
+                        block,
+                        &chainstate_path,
+                        &network_config,
+                        &mut st,
+                        &mut fr,
+                        &mut ki,
+                    )?;
+                    None
+                }
+            };
+
+            if let Some(reply_msg) = response_opt {
+                if let Ok(encoded_reply) = PeerManager::encode_wire_frame_with_magic(
+                    &reply_msg,
+                    network_config.magic_bytes,
+                ) {
+                    if stream.write_all(&encoded_reply).is_err() {
+                        return Ok(());
+                    }
+                    let _ = stream.flush();
+                }
             }
         }
 
@@ -950,7 +1502,7 @@ impl EquinoxNodeEngine {
             return Err(format!("অবৈধ মাইনার ওয়ালেট অ্যাড্রেস: {}", clean_miner));
         }
 
-        let (tip_state, parent_header, next_difficulty) = {
+        let (tip_state, parent_header, window_start, recent_headers, next_difficulty) = {
             let resolver = self
                 .fork_resolver
                 .lock()
@@ -970,12 +1522,14 @@ impl EquinoxNodeEngine {
                 resolver
                     .headers_by_height
                     .get(&(next_h - DAA_AVERAGING_WINDOW))
+                    .cloned()
             } else {
-                resolver.headers_by_height.get(&0)
+                resolver.headers_by_height.get(&0).cloned()
             };
 
-            let diff = ProofOfWorkEngine::calculate_next_difficulty(&parent, window_start);
-            (tip, parent, diff)
+            let recent = resolver.recent_headers_for_parent(parent.hash(), MEDIAN_TIME_PAST_WINDOW);
+            let diff = ProofOfWorkEngine::calculate_next_difficulty(&parent, window_start.as_ref());
+            (tip, parent, window_start, recent, diff)
         };
 
         let next_height = tip_state
@@ -1051,6 +1605,7 @@ impl EquinoxNodeEngine {
         let coinbase_tx = Transaction {
             version: 1,
             chain_id: self.network_config.chain_id,
+            block_height: Some(next_height),
             inputs: Vec::new(),
             outputs: coinbase_outputs,
             timestamp: now_ts,
@@ -1094,19 +1649,23 @@ impl EquinoxNodeEngine {
             let mut staged_utxos = state.utxo_set.clone();
             let mut staged_ki = ki_guard.clone();
 
-            let outcome = ConsensusValidator::validate_and_apply_block_for_network(
+            let outcome = ConsensusValidator::validate_and_apply_block_with_context(
                 &candidate_block,
                 Some(&parent_header),
+                window_start.as_ref(),
+                &recent_headers,
+                now_ts,
                 &mut staged_utxos,
                 &mut staged_ki,
                 self.current_total_supply,
-                &self.network_config,
+                Some(&self.network_config),
             )?;
 
             if let Some(storage) = &mut state.storage {
                 storage
                     .append_block(&candidate_block)
                     .map_err(|e| format!("মাইনকৃত ব্লক ডিস্কে সেভ ব্যর্থ: {}", e))?;
+                let _ = storage.set_canonical_block_at_height(next_height, &candidate_block.hash());
             }
 
             ChainstateSnapshot::save_full_state(
@@ -1120,6 +1679,15 @@ impl EquinoxNodeEngine {
 
             state.utxo_set = staged_utxos;
             *ki_guard = staged_ki;
+            state
+                .block_undo_data
+                .insert(candidate_block.hash(), outcome.undo_data);
+            state
+                .known_blocks_by_hash
+                .insert(candidate_block.hash(), candidate_block.clone());
+            for tx in &candidate_block.transactions {
+                state.tx_height_index.insert(tx.txid(), next_height);
+            }
             state
                 .mempool
                 .remove_confirmed_block_transactions(&candidate_block);
@@ -1208,6 +1776,18 @@ impl EquinoxNodeEngine {
     }
 }
 
+fn require_wallet_password(arg: Option<&str>) -> Result<&str, String> {
+    let pass = arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "ওয়ালেট পাসওয়ার্ড দেওয়া বাধ্যতামূলক (--new-wallet <password> বা 'new-wallet <password>')"
+                .to_string()
+        })?;
+    WalletManager::validate_password_policy(pass)?;
+    Ok(pass)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let network_config = match NetworkConfig::from_cli_args(&args) {
@@ -1222,10 +1802,13 @@ fn main() {
     let data_dir = env::var("EQX_DATA_DIR").unwrap_or_else(|_| network_config.data_dir.clone());
 
     if let Some(pos) = args.iter().position(|a| a == "--new-wallet") {
-        let pass = args
-            .get(pos + 1)
-            .map(|s| s.as_str())
-            .unwrap_or("Equinox#MasterVault2026");
+        let pass = match require_wallet_password(args.get(pos + 1).map(|s| s.as_str())) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[ERROR] {}", e);
+                std::process::exit(1);
+            }
+        };
         if let Err(e) = EquinoxNodeEngine::create_master_wallet_files_for_network(
             &data_dir,
             pass,
@@ -1234,10 +1817,10 @@ fn main() {
             eprintln!("[ERROR] নতুন ওয়ালেট তৈরি ব্যর্থ: {}", e);
             std::process::exit(1);
         }
-        if let Ok(mut eng) =
-            EquinoxNodeEngine::initialize_with_config(&data_dir, network_config.clone())
+        if let Err(e) = EquinoxNodeEngine::initialize_with_config(&data_dir, network_config.clone())
         {
-            let _ = eng.generate_fresh_master_wallet(pass);
+            eprintln!("[ERROR] নোড ইনিশিয়ালাইজেশন ব্যর্থ: {}", e);
+            std::process::exit(1);
         }
         return;
     }
@@ -1296,9 +1879,13 @@ fn main() {
 
         if trimmed.starts_with("new-wallet") {
             let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            let pass = parts.get(1).copied().unwrap_or("Equinox#MasterVault2026");
-            if let Err(e) = engine.generate_fresh_master_wallet(pass) {
-                println!("[ERROR] {}", e);
+            match require_wallet_password(parts.get(1).copied()) {
+                Ok(pass) => {
+                    if let Err(e) = engine.generate_fresh_master_wallet(pass) {
+                        println!("[ERROR] {}", e);
+                    }
+                }
+                Err(e) => println!("[ERROR] {}", e),
             }
             continue;
         }
@@ -1555,5 +2142,314 @@ mod tests {
         assert!(reject_magic_reverse.is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_unlocked_rpc_index_lookup_and_sync_block_commit() {
+        let base = temp_node_dir("rpc_index_and_sync_commit");
+        let dir_a = base.join("node_a");
+        let dir_b = base.join("node_b");
+        let cfg = NetworkConfig::mainnet();
+
+        let mut node_a =
+            EquinoxNodeEngine::initialize_with_config(&dir_a, cfg.clone()).expect("init a");
+        let node_b =
+            EquinoxNodeEngine::initialize_with_config(&dir_b, cfg).expect("init b");
+
+        let miner_addr = node_a.genesis_owner_address.clone();
+        let mined = node_a.mine_next_block(&miner_addr).expect("mine block 1");
+        let block_hash_hex = hex::encode(mined.header.hash());
+        let coinbase_txid_hex = hex::encode(mined.transactions[0].txid());
+
+        // RPC O(1) lookup by height and txid on miner node
+        let blk_req = r#"{"jsonrpc":"2.0","id":1,"method":"eqx_getBlockByHeight","params":[1]}"#;
+        let blk_resp = RpcServer::process_json_rpc_payload(blk_req, &node_a.shared_state);
+        assert!(blk_resp.error.is_none());
+        assert_eq!(blk_resp.result.unwrap()["hash"], block_hash_hex);
+
+        let tx_req = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"eqx_getTransactionByHash","params":["{}"]}}"#,
+            coinbase_txid_hex
+        );
+        let tx_resp = RpcServer::process_json_rpc_payload(&tx_req, &node_a.shared_state);
+        assert!(tx_resp.error.is_none());
+        let tx_val = tx_resp.result.unwrap();
+        assert_eq!(tx_val["block_height"], 1);
+        assert_eq!(tx_val["lookup_mode"], "O1_HASH_INDEX_LOCK_FREE_DISK");
+        assert_eq!(tx_val["txid"], coinbase_txid_hex);
+
+        // Apply synced block on peer node_b and verify both state height and O(1) RPC lookup update
+        {
+            let mut st = node_b.shared_state.lock().unwrap();
+            let mut fr = node_b.fork_resolver.lock().unwrap();
+            let mut ki = node_b.spent_key_images.lock().unwrap();
+            EquinoxNodeEngine::apply_synced_block_atomically(
+                mined.clone(),
+                &node_b.chainstate_path,
+                &node_b.network_config,
+                &mut st,
+                &mut fr,
+                &mut ki,
+            )
+            .expect("peer sync block commit");
+        }
+        assert_eq!(node_b.shared_state.lock().unwrap().best_height, 1);
+
+        let peer_tx_resp = RpcServer::process_json_rpc_payload(&tx_req, &node_b.shared_state);
+        assert!(peer_tx_resp.error.is_none());
+        assert_eq!(peer_tx_resp.result.unwrap()["block_height"], 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_live_chain_reorg_rollback_and_replay_with_undo_data() {
+        use crate::crypto::keys::KeyPair;
+        use crate::primitives::transaction::TxInput;
+        use crate::state::outpoint::OutPoint;
+        use crate::wallet::address::pubkey_to_address_for_network;
+
+        let base = temp_node_dir("live_chain_reorg");
+        let dir_node = base.join("node");
+        let cfg = NetworkConfig::testnet();
+
+        let kp_miner_a = KeyPair::generate();
+        let kp_miner_b = KeyPair::generate();
+        let kp_alice = KeyPair::generate();
+        let miner_a = pubkey_to_address_for_network(&kp_miner_a.public_key(), &cfg);
+        let miner_b = pubkey_to_address_for_network(&kp_miner_b.public_key(), &cfg);
+        let alice = pubkey_to_address_for_network(&kp_alice.public_key(), &cfg);
+
+        let node =
+            EquinoxNodeEngine::initialize_with_config(&dir_node, cfg.clone()).expect("init node");
+
+        let genesis_hdr = node
+            .fork_resolver
+            .lock()
+            .unwrap()
+            .headers_by_height
+            .get(&0)
+            .unwrap()
+            .clone();
+        let genesis_hash = genesis_hdr.hash();
+        let diff = genesis_hdr.difficulty_target;
+
+        // Branch A: Block A1 pays miner_a, plus a tx from miner_a -> alice in A2
+        let cb_a1 = Transaction::new_coinbase_for_chain(
+            1,
+            miner_a.clone(),
+            0,
+            genesis_hdr.timestamp + 15,
+            cfg.chain_id,
+        );
+        let cb_a1_txid = cb_a1.txid();
+        let cb_a1_amt = cb_a1.outputs[0].amount;
+        let mut blk_a1 = Block::new(
+            1,
+            genesis_hash,
+            vec![cb_a1],
+            diff,
+            genesis_hdr.timestamp + 15,
+        );
+        assert!(blk_a1.mine(Some(100_000)));
+
+        let mut spend_a1 = Transaction::new_for_chain(
+            vec![TxInput::new(
+                OutPoint::new(cb_a1_txid, 0),
+                kp_miner_a.public_key(),
+            )],
+            vec![TxOutput::new(cb_a1_amt - 10_000, alice.clone())],
+            genesis_hdr.timestamp + 30,
+            10_000,
+            cfg.chain_id,
+        );
+        spend_a1
+            .sign_input_for_chain(0, &kp_miner_a, cfg.chain_id)
+            .unwrap();
+        let spend_a1_ki = spend_a1.inputs[0].key_image();
+        let spend_a1_txid = spend_a1.txid();
+
+        let cb_a2 = Transaction::new_coinbase_for_chain(
+            2,
+            miner_a.clone(),
+            10_000,
+            genesis_hdr.timestamp + 30,
+            cfg.chain_id,
+        );
+        let diff_a2 = ProofOfWorkEngine::calculate_next_difficulty(&blk_a1.header, Some(&genesis_hdr));
+        let mut blk_a2 = Block::new(
+            2,
+            blk_a1.hash(),
+            vec![cb_a2, spend_a1],
+            diff_a2,
+            genesis_hdr.timestamp + 30,
+        );
+        assert!(blk_a2.mine(Some(100_000)));
+
+        // Branch B (fork from Genesis): B1 -> B2 -> B3 paying miner_b (strictly higher cumulative work!)
+        let cb_b1 = Transaction::new_coinbase_for_chain(
+            1,
+            miner_b.clone(),
+            0,
+            genesis_hdr.timestamp + 16,
+            cfg.chain_id,
+        );
+        let mut blk_b1 = Block::new(
+            1,
+            genesis_hash,
+            vec![cb_b1],
+            diff,
+            genesis_hdr.timestamp + 16,
+        );
+        assert!(blk_b1.mine(Some(100_000)));
+        // Ensure blk_b1 doesn't win tie-break at height 1 so we test multi-block overtaking fork
+        if blk_b1.hash() < blk_a1.hash() {
+            blk_b1.header.nonce = blk_b1.header.nonce.wrapping_add(1);
+            while !blk_b1.header.meets_difficulty() || blk_b1.hash() < blk_a1.hash() {
+                blk_b1.header.nonce = blk_b1.header.nonce.wrapping_add(1);
+            }
+        }
+
+        let cb_b2 = Transaction::new_coinbase_for_chain(
+            2,
+            miner_b.clone(),
+            0,
+            genesis_hdr.timestamp + 31,
+            cfg.chain_id,
+        );
+        let diff_b2 = ProofOfWorkEngine::calculate_next_difficulty(&blk_b1.header, Some(&genesis_hdr));
+        let mut blk_b2 = Block::new(
+            2,
+            blk_b1.hash(),
+            vec![cb_b2],
+            diff_b2,
+            genesis_hdr.timestamp + 31,
+        );
+        assert!(blk_b2.mine(Some(100_000)));
+        if blk_b2.hash() < blk_a2.hash() {
+            blk_b2.header.nonce = blk_b2.header.nonce.wrapping_add(1);
+            while !blk_b2.header.meets_difficulty() || blk_b2.hash() < blk_a2.hash() {
+                blk_b2.header.nonce = blk_b2.header.nonce.wrapping_add(1);
+            }
+        }
+
+        let cb_b3 = Transaction::new_coinbase_for_chain(
+            3,
+            miner_b.clone(),
+            0,
+            genesis_hdr.timestamp + 46,
+            cfg.chain_id,
+        );
+        let diff_b3 = ProofOfWorkEngine::calculate_next_difficulty(&blk_b2.header, Some(&genesis_hdr));
+        let mut blk_b3 = Block::new(
+            3,
+            blk_b2.hash(),
+            vec![cb_b3],
+            diff_b3,
+            genesis_hdr.timestamp + 46,
+        );
+        assert!(blk_b3.mine(Some(100_000)));
+
+        // 1. Apply A1 and A2 onto canonical chain
+        {
+            let mut st = node.shared_state.lock().unwrap();
+            let mut fr = node.fork_resolver.lock().unwrap();
+            let mut ki = node.spent_key_images.lock().unwrap();
+            EquinoxNodeEngine::apply_synced_block_atomically(
+                blk_a1.clone(),
+                &node.chainstate_path,
+                &node.network_config,
+                &mut st,
+                &mut fr,
+                &mut ki,
+            )
+            .expect("apply A1");
+            EquinoxNodeEngine::apply_synced_block_atomically(
+                blk_a2.clone(),
+                &node.chainstate_path,
+                &node.network_config,
+                &mut st,
+                &mut fr,
+                &mut ki,
+            )
+            .expect("apply A2");
+            assert_eq!(st.best_height, 2);
+            assert!(ki.contains(&spend_a1_ki));
+            assert!(st.utxo_set.get_balance(&alice, 2).0 > 0);
+            assert!(st.block_undo_data.contains_key(&blk_a1.hash()));
+            assert!(st.block_undo_data.contains_key(&blk_a2.hash()));
+        }
+
+        // 2. Stage B1 and B2 (lower/equal cumulative work -> must NOT reorg yet!)
+        {
+            let mut st = node.shared_state.lock().unwrap();
+            let mut fr = node.fork_resolver.lock().unwrap();
+            let mut ki = node.spent_key_images.lock().unwrap();
+            EquinoxNodeEngine::apply_synced_block_atomically(
+                blk_b1.clone(),
+                &node.chainstate_path,
+                &node.network_config,
+                &mut st,
+                &mut fr,
+                &mut ki,
+            )
+            .expect("stage B1");
+            EquinoxNodeEngine::apply_synced_block_atomically(
+                blk_b2.clone(),
+                &node.chainstate_path,
+                &node.network_config,
+                &mut st,
+                &mut fr,
+                &mut ki,
+            )
+            .expect("stage B2");
+            assert_eq!(fr.current_state().tip_hash, blk_a2.hash());
+            assert_eq!(st.best_height, 2);
+        }
+
+        // 3. Apply B3 (higher cumulative work -> triggers rollback of A2, A1 and replay of B1, B2, B3)
+        {
+            let mut st = node.shared_state.lock().unwrap();
+            let mut fr = node.fork_resolver.lock().unwrap();
+            let mut ki = node.spent_key_images.lock().unwrap();
+            EquinoxNodeEngine::apply_synced_block_atomically(
+                blk_b3.clone(),
+                &node.chainstate_path,
+                &node.network_config,
+                &mut st,
+                &mut fr,
+                &mut ki,
+            )
+            .expect("reorg to B3");
+
+            assert_eq!(fr.current_state().tip_hash, blk_b3.hash());
+            assert_eq!(st.best_height, 3);
+            assert_eq!(fr.headers_by_height.get(&1).unwrap().hash(), blk_b1.hash());
+            assert_eq!(fr.headers_by_height.get(&2).unwrap().hash(), blk_b2.hash());
+            assert_eq!(fr.headers_by_height.get(&3).unwrap().hash(), blk_b3.hash());
+
+            // A2's key image and Alice's UTXO from Branch A must be completely rolled back!
+            assert!(!ki.contains(&spend_a1_ki));
+            assert_eq!(st.utxo_set.get_balance(&alice, 3).0, 0);
+            assert_eq!(st.utxo_set.get_balance(&miner_a, 3).0, 0);
+            assert!(st.utxo_set.get_balance(&miner_b, 3).0 > 0);
+            assert!(!st.tx_height_index.contains_key(&spend_a1_txid));
+
+            // FlatFileStorage canonical height index must point to Branch B
+            let disk = st.storage.as_ref().unwrap();
+            assert_eq!(disk.read_block_by_height(1).unwrap().hash(), blk_b1.hash());
+            assert_eq!(disk.read_block_by_height(2).unwrap().hash(), blk_b2.hash());
+            assert_eq!(disk.read_block_by_height(3).unwrap().hash(), blk_b3.hash());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_wallet_password_required_without_hardcoded_fallback() {
+        assert!(require_wallet_password(None).is_err());
+        assert!(require_wallet_password(Some("")).is_err());
+        assert!(require_wallet_password(Some("short")).is_err());
+        assert!(require_wallet_password(Some("StrongPass#2026")).is_ok());
     }
 }

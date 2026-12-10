@@ -81,16 +81,23 @@ pub fn handle_evm_rpc_with_config(
             })))
         }
         "eqx_evmDeploy" => {
-            let caller_str = params
+            let Some(caller_str) = params
                 .get("from")
                 .and_then(|v| v.as_str())
-                .unwrap_or("0x1111111111111111111111111111111111111111");
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(Err((
+                    -32602,
+                    "Invalid params: 'from' address is required".to_string(),
+                )));
+            };
             let bytecode_str = params.get("bytecode").and_then(|v| v.as_str()).unwrap_or("");
             let gas_limit = params.get("gas_limit").and_then(|v| v.as_u64()).unwrap_or(1_000_000);
 
             let caller = match parse_address(caller_str) {
                 Ok(a) => a,
-                Err(e) => return Some(Ok(json!({"ok": false, "error": e}))),
+                Err(e) => return Some(Err((-32602, format!("Invalid params: {}", e)))),
             };
             let bytecode = match decode_hex(bytecode_str) {
                 Ok(b) if !b.is_empty() => b,
@@ -114,10 +121,6 @@ pub fn handle_evm_rpc_with_config(
                 params
             };
 
-            let caller_str = call_obj
-                .get("from")
-                .and_then(|v| v.as_str())
-                .unwrap_or("0x1111111111111111111111111111111111111111");
             let to_str = call_obj.get("to").and_then(|v| v.as_str()).unwrap_or("");
             let data_str = call_obj
                 .get("data")
@@ -125,9 +128,17 @@ pub fn handle_evm_rpc_with_config(
                 .and_then(|v| v.as_str())
                 .unwrap_or("0x");
 
-            let caller = match parse_address(caller_str) {
-                Ok(a) => a,
-                Err(e) => return Some(Ok(json!({"ok": false, "error": e}))),
+            let caller = match call_obj
+                .get("from")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(addr_str) => match parse_address(addr_str) {
+                    Ok(a) => a,
+                    Err(e) => return Some(Err((-32602, format!("Invalid params: {}", e)))),
+                },
+                None => Address::ZERO,
             };
             let contract = match parse_address(to_str) {
                 Ok(a) => a,
@@ -193,6 +204,33 @@ mod tests {
         .unwrap();
         let hex_out = call_res.as_str().expect("eth_call should return hex string");
         assert!(hex_out.ends_with("2a"));
+
+        // Omitting 'from' in eth_call defaults to Address::ZERO cleanly
+        let call_zero_from = handle_evm_rpc(
+            "eth_call",
+            &json!([{ "to": contract_addr, "data": "0x" }, "latest"]),
+        )
+        .unwrap();
+        assert!(call_zero_from
+            .as_str()
+            .expect("eth_call with omitted from should succeed")
+            .ends_with("2a"));
+    }
+
+    #[test]
+    fn test_evm_deploy_requires_from_param() {
+        let testnet = NetworkConfig::testnet();
+        let mut testnet_evm = EquinoxEvmEngine::new(testnet.chain_id);
+        let err = handle_evm_rpc_with_config(
+            "eqx_evmDeploy",
+            &json!({ "bytecode": "0x69602a60005260206000f3600052600a6016f3" }),
+            &testnet,
+            &mut testnet_evm,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.0, -32602);
+        assert!(err.1.contains("from"));
     }
 
     #[test]

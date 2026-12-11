@@ -14,7 +14,7 @@ use std::env;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -37,7 +37,7 @@ use crate::genesis::{
 use crate::miner::spawn_cpu_miner;
 use crate::p2p_tcp::{spawn_outbound_peer, spawn_p2p_listener};
 use crate::rpc_http::spawn_rpc_server;
-use crate::runtime::{NetworkMode, NodeState, PeerBroadcaster};
+use crate::runtime::{NetworkMode, NodeState, PeerBroadcaster, SharedNode};
 use crate::script::DataAnchor;
 use crate::tx::{SignedTransaction, TxOutput};
 
@@ -181,6 +181,68 @@ fn run_ceremony_preview() -> Result<(), String> {
     Ok(())
 }
 
+fn spawn_outbound_peer_with_retry(
+    target_peer: SocketAddr,
+    node: SharedNode,
+    broadcaster: Arc<PeerBroadcaster>,
+    shutdown: Arc<AtomicBool>,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut backoff = initial_backoff.max(Duration::from_millis(20));
+        let max_delay = max_backoff.max(backoff);
+
+        while !shutdown.load(Ordering::Relaxed) {
+            let already_connected = node
+                .lock()
+                .map(|st| st.slots.is_outbound_connected(&target_peer))
+                .unwrap_or(false);
+
+            if already_connected {
+                backoff = initial_backoff.max(Duration::from_millis(20));
+                let mut slept = Duration::ZERO;
+                while slept < Duration::from_secs(1) && !shutdown.load(Ordering::Relaxed) {
+                    let step = Duration::from_millis(50);
+                    thread::sleep(step);
+                    slept += step;
+                }
+                continue;
+            }
+
+            match spawn_outbound_peer(
+                target_peer,
+                Arc::clone(&node),
+                Arc::clone(&broadcaster),
+                Arc::clone(&shutdown),
+            ) {
+                Ok((pk, remote_h)) => {
+                    println!(
+                        "[P2P] Persistent Live Sync connected to {} | PubKey {}.. | Remote Height #{}",
+                        target_peer,
+                        &to_hex(&pk)[..12],
+                        remote_h
+                    );
+                    backoff = initial_backoff.max(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[P2P] Outbound dial {} failed: {} (retrying in {:?})",
+                        target_peer, e, backoff
+                    );
+                    let mut slept = Duration::ZERO;
+                    while slept < backoff && !shutdown.load(Ordering::Relaxed) {
+                        let step = Duration::from_millis(50).min(backoff - slept);
+                        thread::sleep(step);
+                        slept += step;
+                    }
+                    backoff = backoff.saturating_mul(2).min(max_delay);
+                }
+            }
+        }
+    })
+}
+
 fn run_live_node(args: &[String]) -> Result<(), String> {
     let mut mode = NetworkMode::Testnet;
     let mut enable_mine = false;
@@ -275,22 +337,19 @@ fn run_live_node(args: &[String]) -> Result<(), String> {
     println!("  Press Ctrl+C to stop cleanly.");
     println!("================================================================");
 
-    for target_peer in peers_to_dial {
-        match spawn_outbound_peer(
-            target_peer,
-            Arc::clone(&node),
-            Arc::clone(&broadcaster),
-            Arc::clone(&shutdown),
-        ) {
-            Ok((pk, remote_h)) => println!(
-                "[P2P] Persistent Live Sync connected to {} | PubKey {}.. | Remote Height #{}",
+    let _retry_handles: Vec<thread::JoinHandle<()>> = peers_to_dial
+        .into_iter()
+        .map(|target_peer| {
+            spawn_outbound_peer_with_retry(
                 target_peer,
-                &to_hex(&pk)[..12],
-                remote_h
-            ),
-            Err(e) => eprintln!("[P2P] Outbound dial {} failed: {}", target_peer, e),
-        }
-    }
+                Arc::clone(&node),
+                Arc::clone(&broadcaster),
+                Arc::clone(&shutdown),
+                Duration::from_secs(5),
+                Duration::from_secs(60),
+            )
+        })
+        .collect();
 
     if enable_mine {
         let _miner_handle = spawn_cpu_miner(
@@ -950,6 +1009,76 @@ mod tests {
 
         shutdown.store(true, Ordering::Relaxed);
         thread::sleep(Duration::from_millis(150));
+        cleanup_wal(&wal_a);
+        cleanup_wal(&wal_b);
+    }
+
+    #[test]
+    fn test_outbound_peer_retry_releases_failed_slot_and_syncs_when_peer_starts() {
+        let wal_a = temp_wal("retry_a");
+        let wal_b = temp_wal("retry_b");
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let state_a = NodeState::bootstrap(NetworkMode::Testnet, &wal_a, None).unwrap();
+        let node_a = Arc::new(Mutex::new(state_a));
+        let bc_a = PeerBroadcaster::new();
+        miner::mine_one_block(&node_a, &shutdown).unwrap().unwrap();
+        assert_eq!(node_a.lock().unwrap().storage.tip_height(), 1);
+
+        // Reserve an ephemeral loopback port then close it so initial --peer dials fail
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let state_b = NodeState::bootstrap(NetworkMode::Testnet, &wal_b, None).unwrap();
+        let node_b = Arc::new(Mutex::new(state_b));
+        let bc_b = PeerBroadcaster::new();
+
+        // Direct failed dial must not leak outbound slot
+        assert!(spawn_outbound_peer(
+            target_addr,
+            Arc::clone(&node_b),
+            Arc::clone(&bc_b),
+            Arc::clone(&shutdown),
+        )
+        .is_err());
+        assert_eq!(node_b.lock().unwrap().slots.outbound_count(), 0);
+
+        // Start background retry loop while peer A is still offline
+        let retry_handle = spawn_outbound_peer_with_retry(
+            target_addr,
+            Arc::clone(&node_b),
+            Arc::clone(&bc_b),
+            Arc::clone(&shutdown),
+            Duration::from_millis(80),
+            Duration::from_millis(240),
+        );
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(node_b.lock().unwrap().slots.outbound_count(), 0);
+
+        // Now bring Node A's listener online on target_addr; retry must connect & sync block #1
+        let _bound = spawn_p2p_listener(
+            &target_addr.to_string(),
+            Arc::clone(&node_a),
+            Arc::clone(&bc_a),
+            Arc::clone(&shutdown),
+        )
+        .unwrap();
+
+        let mut synced = false;
+        for _ in 0..40 {
+            if node_b.lock().unwrap().storage.tip_height() == 1
+                && node_b.lock().unwrap().slots.outbound_count() == 1
+            {
+                synced = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(synced, "Node B retry loop failed to connect and sync block #1");
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = retry_handle.join();
         cleanup_wal(&wal_a);
         cleanup_wal(&wal_b);
     }

@@ -1,7 +1,7 @@
 ﻿#![forbid(unsafe_code)]
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -18,6 +18,58 @@ use crate::block::FullBlock;
 use crate::genesis::to_hex;
 use crate::runtime::{now_millis, now_secs, PeerBroadcaster, SharedNode};
 use crate::tx::SignedTransaction;
+
+pub const P2P_VERSION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const P2P_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Returns `Some(reason)` when a peer exceeded the post-Noise Version handshake deadline
+/// or remained completely idle beyond `idle_timeout`.
+fn check_peer_timeouts(
+    version_received: bool,
+    handshake_elapsed: Duration,
+    idle_elapsed: Duration,
+    version_timeout: Duration,
+    idle_timeout: Duration,
+) -> Option<&'static str> {
+    if !version_received && handshake_elapsed >= version_timeout {
+        return Some("Version handshake timeout");
+    }
+    if idle_elapsed >= idle_timeout {
+        return Some("Idle timeout");
+    }
+    None
+}
+
+/// RAII guard that guarantees a reserved P2P slot is released on any early return or panic.
+struct SlotGuard {
+    node: SharedNode,
+    addr: SocketAddr,
+    armed: bool,
+}
+
+impl SlotGuard {
+    fn new(node: SharedNode, addr: SocketAddr) -> Self {
+        Self {
+            node,
+            addr,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut st) = self.node.lock() {
+                st.slots.disconnect(&self.addr);
+            }
+        }
+    }
+}
 
 fn write_framed(stream: &mut TcpStream, data: &[u8]) -> Result<(), String> {
     if data.len() > MAX_NOISE_PACKET_BYTES {
@@ -100,6 +152,32 @@ fn decode_encrypted(
 
 /// Shared persistent bidirectional live sync loop for both inbound and outbound Noise_XX peers.
 fn run_peer_sync_loop(
+    stream: TcpStream,
+    channel: EncryptedChannel,
+    peer_addr: SocketAddr,
+    node: SharedNode,
+    broadcaster: Arc<PeerBroadcaster>,
+    shutdown: Arc<AtomicBool>,
+    initial_peer_height: u64,
+    request_initial_sync: bool,
+) {
+    run_peer_sync_loop_with_timeouts(
+        stream,
+        channel,
+        peer_addr,
+        node,
+        broadcaster,
+        shutdown,
+        initial_peer_height,
+        request_initial_sync,
+        request_initial_sync,
+        P2P_VERSION_HANDSHAKE_TIMEOUT,
+        P2P_IDLE_TIMEOUT,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_peer_sync_loop_with_timeouts(
     mut stream: TcpStream,
     mut channel: EncryptedChannel,
     peer_addr: SocketAddr,
@@ -108,7 +186,11 @@ fn run_peer_sync_loop(
     shutdown: Arc<AtomicBool>,
     initial_peer_height: u64,
     request_initial_sync: bool,
+    initial_version_received: bool,
+    version_timeout: Duration,
+    idle_timeout: Duration,
 ) {
+    let _slot_guard = SlotGuard::new(Arc::clone(&node), peer_addr);
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -116,8 +198,13 @@ fn run_peer_sync_loop(
     let (peer_id, rx) = broadcaster.register();
     let mut rl = PeerRateLimiter::mainnet_default(now_millis());
     let mut peer_best_height = initial_peer_height;
-    let mut last_sync_req = Instant::now();
+    let handshake_complete_at = Instant::now();
+    let mut last_activity = handshake_complete_at;
+    let mut last_sync_req = handshake_complete_at;
+    let mut last_slot_check = handshake_complete_at;
+    let mut version_received = initial_version_received;
     let mut mempool_synced = false;
+    let is_outbound = request_initial_sync;
 
     let chain_id = node.lock().unwrap().mode.chain_id();
 
@@ -139,6 +226,25 @@ fn run_peer_sync_loop(
     }
 
     while !shutdown.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if check_peer_timeouts(
+            version_received,
+            now.duration_since(handshake_complete_at),
+            now.duration_since(last_activity),
+            version_timeout,
+            idle_timeout,
+        )
+        .is_some()
+        {
+            break;
+        }
+        if !is_outbound && now.duration_since(last_slot_check) >= Duration::from_millis(250) {
+            if !node.lock().unwrap().slots.is_inbound_connected(&peer_addr) {
+                break;
+            }
+            last_slot_check = now;
+        }
+
         // 1. Flush all live outbound broadcasts (new blocks & mempool transactions)
         let mut send_failed = false;
         while let Ok(out_msg) = rx.try_recv() {
@@ -152,7 +258,7 @@ fn run_peer_sync_loop(
         }
 
         // 2. Periodic catch-up sync after handshake settles (avoids colliding with Ping/Pong)
-        if last_sync_req.elapsed() >= Duration::from_millis(350) {
+        if version_received && last_sync_req.elapsed() >= Duration::from_millis(350) {
             let local_tip = node.lock().unwrap().storage.tip_height();
             if peer_best_height > local_tip {
                 if send_encrypted(
@@ -195,6 +301,11 @@ fn run_peer_sync_loop(
             }
         };
 
+        last_activity = Instant::now();
+        if !is_outbound {
+            node.lock().unwrap().slots.touch_inbound_activity(&peer_addr);
+        }
+
         match msg {
             WireMessage::Version {
                 chain_id: peer_chain,
@@ -203,6 +314,13 @@ fn run_peer_sync_loop(
             } => {
                 if peer_chain != chain_id {
                     break;
+                }
+                version_received = true;
+                if !is_outbound {
+                    node.lock()
+                        .unwrap()
+                        .slots
+                        .mark_inbound_authenticated(&peer_addr);
                 }
                 peer_best_height = peer_best_height.max(peer_h);
                 // Reply cleanly with ONLY VerAck so the initiator's Ping/Pong completes cleanly
@@ -324,16 +442,36 @@ fn run_peer_sync_loop(
         }
     }
 
+    let _ = stream.shutdown(Shutdown::Both);
     broadcaster.unregister(peer_id);
-    node.lock().unwrap().slots.disconnect(&peer_addr);
 }
 
 fn handle_inbound_peer(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    node: SharedNode,
+    broadcaster: Arc<PeerBroadcaster>,
+    shutdown: Arc<AtomicBool>,
+) {
+    handle_inbound_peer_with_timeouts(
+        stream,
+        peer_addr,
+        node,
+        broadcaster,
+        shutdown,
+        P2P_VERSION_HANDSHAKE_TIMEOUT,
+        P2P_IDLE_TIMEOUT,
+    );
+}
+
+fn handle_inbound_peer_with_timeouts(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     node: SharedNode,
     broadcaster: Arc<PeerBroadcaster>,
     shutdown: Arc<AtomicBool>,
+    version_timeout: Duration,
+    idle_timeout: Duration,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -351,13 +489,11 @@ fn handle_inbound_peer(
         let hs = NoiseHandshake::new_responder(&st.node_key, prologue);
         (st.mode.chain_id(), st.storage.tip_height(), hs)
     };
+    let mut slot_guard = SlotGuard::new(Arc::clone(&node), peer_addr);
 
     let mut hs = match hs_res {
         Ok(h) => h,
-        Err(_) => {
-            node.lock().unwrap().slots.disconnect(&peer_addr);
-            return;
-        }
+        Err(_) => return,
     };
 
     let handshake_ok = (|| -> Result<EncryptedChannel, String> {
@@ -382,7 +518,6 @@ fn handle_inbound_peer(
             let mut st = node.lock().unwrap();
             st.banlist
                 .record_offense(peer_addr.ip(), Misbehavior::HandshakeFailure, now_secs());
-            st.slots.disconnect(&peer_addr);
             return;
         }
     };
@@ -402,11 +537,11 @@ fn handle_inbound_peer(
         nonce: now_millis(),
     };
     if send_encrypted(&mut stream, &mut channel, &our_ver).is_err() {
-        node.lock().unwrap().slots.disconnect(&peer_addr);
         return;
     }
 
-    run_peer_sync_loop(
+    slot_guard.disarm();
+    run_peer_sync_loop_with_timeouts(
         stream,
         channel,
         peer_addr,
@@ -415,6 +550,9 @@ fn handle_inbound_peer(
         shutdown,
         0,
         false,
+        false,
+        version_timeout,
+        idle_timeout,
     );
 }
 
@@ -472,14 +610,11 @@ pub fn spawn_outbound_peer(
             st.storage.tip_height(),
         )
     };
+    // RAII guard ensures the outbound slot is always released if any dial/handshake step fails.
+    let mut slot_guard = SlotGuard::new(Arc::clone(&node), remote_addr);
 
-    let mut stream = match TcpStream::connect_timeout(&remote_addr, Duration::from_secs(5)) {
-        Ok(s) => s,
-        Err(e) => {
-            node.lock().unwrap().slots.disconnect(&remote_addr);
-            return Err(format!("TCP connect {} failed: {}", remote_addr, e));
-        }
-    };
+    let mut stream = TcpStream::connect_timeout(&remote_addr, Duration::from_secs(5))
+        .map_err(|e| format!("TCP connect {} failed: {}", remote_addr, e))?;
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -517,15 +652,11 @@ pub fn spawn_outbound_peer(
             ..
         } => {
             if peer_chain != chain_id {
-                node.lock().unwrap().slots.disconnect(&remote_addr);
                 return Err("Remote peer has different chain_id".to_string());
             }
             h
         }
-        _ => {
-            node.lock().unwrap().slots.disconnect(&remote_addr);
-            return Err("Expected Version message".to_string());
-        }
+        _ => return Err("Expected Version message".to_string()),
     };
 
     // Send our Version and verify VerAck + encrypted Ping/Pong
@@ -541,7 +672,6 @@ pub fn spawn_outbound_peer(
     )?;
     let ack_enc = read_framed_blocking(&mut stream)?;
     if decode_encrypted(&ack_enc, &mut ch, &mut rl)? != WireMessage::VerAck {
-        node.lock().unwrap().slots.disconnect(&remote_addr);
         return Err("Expected VerAck".to_string());
     }
 
@@ -561,11 +691,11 @@ pub fn spawn_outbound_peer(
         }
     }
     if !got_pong {
-        node.lock().unwrap().slots.disconnect(&remote_addr);
         return Err("Invalid Pong response".to_string());
     }
 
-    // Keep persistent Noise_XX connection alive in background for automatic Block & Mempool Sync
+    // Transfer slot ownership to the background sync loop thread
+    slot_guard.disarm();
     thread::spawn(move || {
         run_peer_sync_loop(
             stream,
@@ -580,4 +710,155 @@ pub fn spawn_outbound_peer(
     });
 
     Ok((remote_pk, peer_height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{NetworkMode, NodeState};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Mutex;
+
+    fn temp_wal(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("eqx_p2p_{}_{}.wal", label, nanos))
+    }
+
+    fn cleanup_wal(wal: &std::path::Path) {
+        let _ = std::fs::remove_file(wal);
+        let _ = std::fs::remove_file(wal.with_extension("blocks"));
+    }
+
+    #[test]
+    fn test_outbound_slot_guard_releases_slot_on_drop() {
+        let wal = temp_wal("slot_guard");
+        let state = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        let node = Arc::new(Mutex::new(state));
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 19333);
+
+        {
+            node.lock().unwrap().slots.add_outbound(peer, false).unwrap();
+            let _guard = SlotGuard::new(Arc::clone(&node), peer);
+            assert_eq!(node.lock().unwrap().slots.outbound_count(), 1);
+            // Dropped without disarm -> simulates dial/handshake early `?` failure
+        }
+        assert_eq!(node.lock().unwrap().slots.outbound_count(), 0);
+
+        {
+            node.lock().unwrap().slots.add_outbound(peer, false).unwrap();
+            let mut guard = SlotGuard::new(Arc::clone(&node), peer);
+            guard.disarm();
+        }
+        assert_eq!(node.lock().unwrap().slots.outbound_count(), 1);
+        node.lock().unwrap().slots.disconnect(&peer);
+        cleanup_wal(&wal);
+    }
+
+    #[test]
+    fn test_peer_timeout_policy_enforces_10s_version_and_60s_idle() {
+        assert_eq!(P2P_VERSION_HANDSHAKE_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(P2P_IDLE_TIMEOUT, Duration::from_secs(60));
+
+        // Before 10s without Version: allowed
+        assert_eq!(
+            check_peer_timeouts(
+                false,
+                Duration::from_secs(9),
+                Duration::from_secs(9),
+                P2P_VERSION_HANDSHAKE_TIMEOUT,
+                P2P_IDLE_TIMEOUT,
+            ),
+            None
+        );
+        // At/after 10s without Version (even if Ping kept idle_elapsed small): disconnected
+        assert_eq!(
+            check_peer_timeouts(
+                false,
+                Duration::from_secs(10),
+                Duration::from_secs(1),
+                P2P_VERSION_HANDSHAKE_TIMEOUT,
+                P2P_IDLE_TIMEOUT,
+            ),
+            Some("Version handshake timeout")
+        );
+        // After Version, active peer at 59s: allowed; at 60s idle: disconnected
+        assert_eq!(
+            check_peer_timeouts(
+                true,
+                Duration::from_secs(120),
+                Duration::from_secs(59),
+                P2P_VERSION_HANDSHAKE_TIMEOUT,
+                P2P_IDLE_TIMEOUT,
+            ),
+            None
+        );
+        assert_eq!(
+            check_peer_timeouts(
+                true,
+                Duration::from_secs(120),
+                Duration::from_secs(60),
+                P2P_VERSION_HANDSHAKE_TIMEOUT,
+                P2P_IDLE_TIMEOUT,
+            ),
+            Some("Idle timeout")
+        );
+    }
+
+    #[test]
+    fn test_inbound_version_timeout_drops_idle_peer_and_frees_slot() {
+        assert_eq!(P2P_VERSION_HANDSHAKE_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(P2P_IDLE_TIMEOUT, Duration::from_secs(60));
+
+        let wal = temp_wal("ver_timeout");
+        let state = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        let prologue = state.mode.noise_prologue();
+        let node = Arc::new(Mutex::new(state));
+        let bc = PeerBroadcaster::new();
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let n_srv = Arc::clone(&node);
+        let bc_srv = Arc::clone(&bc);
+        let sd_srv = Arc::clone(&shutdown);
+        let srv_handle = thread::spawn(move || {
+            let (stream, peer_addr) = listener.accept().unwrap();
+            handle_inbound_peer_with_timeouts(
+                stream,
+                peer_addr,
+                n_srv,
+                bc_srv,
+                sd_srv,
+                Duration::from_millis(250),
+                Duration::from_secs(5),
+            );
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let client_key = NodeStaticKey::generate().unwrap();
+        let mut hs = NoiseHandshake::new_initiator(&client_key, prologue).unwrap();
+        let m1 = hs.write_step(b"").unwrap();
+        write_framed(&mut client, &m1).unwrap();
+        let m2 = read_framed_blocking(&mut client).unwrap();
+        hs.read_step(&m2).unwrap();
+        let m3 = hs.write_step(b"EQX_INITIATOR_V1").unwrap();
+        write_framed(&mut client, &m3).unwrap();
+        let _ch = hs.into_transport().unwrap();
+
+        // Read server's Version, then remain idle without sending Version
+        let _srv_ver = read_framed_blocking(&mut client).unwrap();
+
+        srv_handle.join().unwrap();
+        assert_eq!(node.lock().unwrap().slots.inbound_count(), 0);
+        let mut buf = [0u8; 8];
+        let _ = client.set_read_timeout(Some(Duration::from_millis(250)));
+        assert_eq!(client.read(&mut buf).unwrap_or(0), 0);
+
+        shutdown.store(true, Ordering::Relaxed);
+        cleanup_wal(&wal);
+    }
 }

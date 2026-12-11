@@ -25,7 +25,9 @@ use equinox_storage::engine::UtxoStorageEngine;
 use equinox_storage::types::{OutPoint, UtxoEntry, WriteBatch};
 use sha2::{Digest, Sha256};
 
-use crate::block::{compute_tx_merkle_root, has_duplicate_txs, FullBlock};
+use crate::block::{
+    compute_tx_merkle_root, has_duplicate_txs, FullBlock, MAX_BLOCK_BYTES, MAX_SINGLE_TX_BYTES,
+};
 use crate::genesis::{
     build_mainnet_genesis_batch, public_testnet_genesis_vault_spec, to_hex,
     DEVELOPER_VAULT_ATOMIC, FOUNDER_VAULT_ATOMIC, LIQUIDITY_VAULT_ATOMIC, MARKETING_VAULT_ATOMIC,
@@ -515,6 +517,13 @@ impl NodeState {
             nonce,
             txs,
         };
+        let encoded_len = full_block.encode_bytes().len();
+        if encoded_len > MAX_BLOCK_BYTES {
+            return Err(format!(
+                "Mined block size {} bytes exceeds MAX_BLOCK_BYTES ({})",
+                encoded_len, MAX_BLOCK_BYTES
+            ));
+        }
         self.apply_verified_block(full_block)
     }
 
@@ -550,6 +559,13 @@ impl NodeState {
         }
         if block.state_root != self.storage.compute_state_root() {
             return Err("Block pre-state_root mismatch".to_string());
+        }
+        let encoded_len = block.encode_bytes().len();
+        if encoded_len > MAX_BLOCK_BYTES {
+            return Err(format!(
+                "Block size {} bytes exceeds MAX_BLOCK_BYTES ({})",
+                encoded_len, MAX_BLOCK_BYTES
+            ));
         }
         if !block.txs.is_empty() && has_duplicate_txs(&block.txs) {
             return Err("Block contains duplicate transactions".to_string());
@@ -588,6 +604,12 @@ impl NodeState {
         for tx in &block.txs {
             if tx.chain_id != chain_id {
                 return Err("Block contains transaction with wrong chain_id".to_string());
+            }
+            if tx.encode_bytes().len() > MAX_SINGLE_TX_BYTES {
+                return Err(format!(
+                    "Block transaction exceeds MAX_SINGLE_TX_BYTES ({})",
+                    MAX_SINGLE_TX_BYTES
+                ));
             }
             tx.verify_structure_and_outputs()?;
             let txid = tx.txid();
@@ -979,9 +1001,64 @@ mod tests {
             vec![TxOutput::p2pkh(send_val, recipient_h160)],
         )
         .unwrap();
-        node_miner.lock().unwrap().submit_transaction(tx).unwrap();
+        node_miner.lock().unwrap().submit_transaction(tx.clone()).unwrap();
 
-        let (_, block2, _) = mine_one_block(&node_miner, &shutdown).unwrap().unwrap();
+        // Mine block #2 deterministically at a nonce where the intact merkle_root passes PoW
+        // while the stripped-tx empty merkle_root fails PoW (avoids 25% test-target coincidence).
+        let block2 = {
+            let mut st = node_miner.lock().unwrap();
+            let height = st.storage.tip_height() + 1;
+            let prev_hash = st.storage.tip_hash();
+            let state_root = st.storage.compute_state_root();
+            let selected_txs: Vec<SignedTransaction> = st
+                .mempool
+                .select_for_block(50)
+                .into_iter()
+                .map(|e| e.tx)
+                .collect();
+            let merkle_root = compute_tx_merkle_root(&selected_txs);
+            let empty_merkle = compute_tx_merkle_root(&[]);
+            let ts_blk = now_secs().max(st.last_block_timestamp.saturating_add(1));
+            let mut nonce = 0u64;
+            loop {
+                let h_valid = crate::block::compute_header_pow_hash(
+                    height,
+                    &prev_hash,
+                    &state_root,
+                    &merkle_root,
+                    &st.miner_h160,
+                    ts_blk,
+                    nonce,
+                );
+                let h_stripped = crate::block::compute_header_pow_hash(
+                    height,
+                    &prev_hash,
+                    &state_root,
+                    &empty_merkle,
+                    &st.miner_h160,
+                    ts_blk,
+                    nonce,
+                );
+                if U256::meets_target(h_valid, st.current_target)
+                    && !U256::meets_target(h_stripped, st.current_target)
+                {
+                    break;
+                }
+                nonce = nonce.wrapping_add(1);
+            }
+            let (_, blk) = st
+                .commit_mined_block(
+                    height,
+                    prev_hash,
+                    state_root,
+                    merkle_root,
+                    nonce,
+                    ts_blk,
+                    selected_txs,
+                )
+                .unwrap();
+            blk
+        };
         assert_eq!(block2.txs.len(), 1);
         assert_eq!(block2.merkle_root, compute_tx_merkle_root(&block2.txs));
 
@@ -1019,5 +1096,76 @@ mod tests {
         let _ = std::fs::remove_file(wal_miner.with_extension("blocks"));
         let _ = std::fs::remove_file(&wal_peer);
         let _ = std::fs::remove_file(wal_peer.with_extension("blocks"));
+    }
+
+    #[test]
+    fn test_oversized_full_block_rejected_by_apply_verified_block_preventing_fork() {
+        use crate::script::LockCondition;
+        use crate::tx::TxOutput;
+        use equinox_crypto::address::hash160;
+
+        let ts = now_millis();
+        let wal = std::env::temp_dir().join(format!("eqx_oversized_blk_{}.wal", ts));
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(wal.with_extension("blocks"));
+
+        let mut state = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        let initial_root = state.storage.compute_state_root();
+
+        let signers: Vec<SecretSeed> = (0..7).map(|_| SecretSeed::generate()).collect();
+        let signer_refs: Vec<&SecretSeed> = signers.iter().collect();
+        let ms_cond = LockCondition::MultiSig {
+            threshold: 7,
+            signers: signers
+                .iter()
+                .map(|s| hash160(&s.public_key_bytes()))
+                .collect(),
+        };
+
+        // Construct 7 distinct ~10 KB transactions (~70 KB total > MAX_BLOCK_BYTES = 60,000)
+        let mut txs = Vec::new();
+        for idx in 0..7u32 {
+            let op = OutPoint {
+                txid: [0xAAu8; 32],
+                vout: idx,
+            };
+            let outs: Vec<TxOutput> = (0..60)
+                .map(|_| TxOutput::locked(1_000_000, ms_cond.clone()))
+                .collect();
+            let tx = SignedTransaction::sign_multisig_spend(
+                &signer_refs,
+                ms_cond.clone(),
+                NetworkMode::Testnet.chain_id(),
+                vec![op],
+                outs,
+            )
+            .unwrap();
+            txs.push(tx);
+        }
+
+        let merkle_root = compute_tx_merkle_root(&txs);
+        let mut oversized_blk = FullBlock {
+            height: 1,
+            prev_hash: state.storage.tip_hash(),
+            state_root: initial_root,
+            merkle_root,
+            miner_h160: state.miner_h160,
+            timestamp: state.last_block_timestamp + 15,
+            nonce: 0,
+            txs,
+        };
+        assert!(oversized_blk.encode_bytes().len() > MAX_BLOCK_BYTES);
+
+        // Even with valid PoW and valid merkle_root, apply_verified_block MUST reject oversized block
+        while !U256::meets_target(oversized_blk.pow_hash(), state.current_target) {
+            oversized_blk.nonce = oversized_blk.nonce.wrapping_add(1);
+        }
+        let err = state.apply_verified_block(oversized_blk).unwrap_err();
+        assert!(err.contains("MAX_BLOCK_BYTES"), "unexpected error: {}", err);
+        assert_eq!(state.storage.tip_height(), 0);
+        assert_eq!(state.storage.compute_state_root(), initial_root);
+
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(wal.with_extension("blocks"));
     }
 }

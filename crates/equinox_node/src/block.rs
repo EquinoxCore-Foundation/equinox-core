@@ -8,7 +8,12 @@ use sha2::{Digest, Sha256};
 use crate::tx::SignedTransaction;
 
 pub const MAX_BLOCK_TXS: usize = 500;
-pub const MAX_SINGLE_TX_BYTES: usize = 60_000;
+/// Canonical maximum encoded block size (60,000 bytes), matching `MAX_SYNC_PAYLOAD_BYTES`.
+pub const MAX_BLOCK_BYTES: usize = equinox_network::protocol::MAX_BLOCK_BYTES;
+/// Maximum size of a single transaction (58,000 bytes) so header + coinbase + tx never exceeds `MAX_BLOCK_BYTES`.
+pub const MAX_SINGLE_TX_BYTES: usize = 58_000;
+/// Fixed binary header size of an encoded `FullBlock` (before per-transaction records).
+pub const BLOCK_HEADER_OVERHEAD_BYTES: usize = 142;
 const MERKLE_INTERNAL_NODE_TAG: u8 = 0x01;
 
 #[inline]
@@ -154,8 +159,15 @@ impl FullBlock {
     }
 
     pub fn decode_bytes(raw: &[u8]) -> Result<Self, String> {
-        if raw.len() < 142 {
+        if raw.len() < BLOCK_HEADER_OVERHEAD_BYTES {
             return Err("Block payload too short".to_string());
+        }
+        if raw.len() > MAX_BLOCK_BYTES {
+            return Err(format!(
+                "Block payload size {} bytes exceeds MAX_BLOCK_BYTES ({})",
+                raw.len(),
+                MAX_BLOCK_BYTES
+            ));
         }
         let height = u64::from_le_bytes(raw[0..8].try_into().unwrap());
         let prev_hash: [u8; 32] = raw[8..40].try_into().unwrap();

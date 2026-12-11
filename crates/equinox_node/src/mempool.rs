@@ -5,16 +5,22 @@ use std::collections::{HashMap, HashSet};
 use equinox_storage::engine::UtxoStorageEngine;
 use equinox_storage::types::OutPoint;
 
+use crate::block::{BLOCK_HEADER_OVERHEAD_BYTES, MAX_BLOCK_BYTES, MAX_SINGLE_TX_BYTES};
 use crate::script::{DataAnchor, NameRecord, NAME_REGISTRATION_MIN_FEE_ATOMIC};
 use crate::tx::{OutputPayload, SignedTransaction};
 
 pub const DEFAULT_MIN_FEE_ATOMIC: u128 = 1_000; // 0.00001 EQX anti-spam fee floor
+pub const DEFAULT_MIN_FEE_PER_BYTE_ATOMIC: u128 = 1;
 pub const DEFAULT_MAX_MEMPOOL_TXS: usize = 5_000;
+/// Safety reserve for block header + coinbase commitment overhead so encoded blocks stay <= MAX_BLOCK_BYTES.
+pub const BLOCK_COINBASE_OVERHEAD_BYTES: usize = 256;
+pub const BLOCK_TX_RECORD_PREFIX_BYTES: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct MempoolEntry {
     pub txid: [u8; 32],
     pub tx: SignedTransaction,
+    pub encoded_bytes: usize,
     pub fee_atomic: u128,
     pub spends: Vec<OutPoint>,
     pub registered_names: Vec<String>,
@@ -23,6 +29,7 @@ pub struct MempoolEntry {
 pub struct Mempool {
     max_txs: usize,
     min_fee_atomic: u128,
+    min_fee_per_byte_atomic: u128,
     pending: HashMap<[u8; 32], MempoolEntry>,
     spent_outpoints: HashSet<OutPoint>,
     pending_names: HashSet<String>,
@@ -33,6 +40,7 @@ impl Mempool {
         Self {
             max_txs,
             min_fee_atomic,
+            min_fee_per_byte_atomic: DEFAULT_MIN_FEE_PER_BYTE_ATOMIC,
             pending: HashMap::new(),
             spent_outpoints: HashSet::new(),
             pending_names: HashSet::new(),
@@ -67,6 +75,14 @@ impl Mempool {
 
         tx.verify_structure_and_outputs()?;
 
+        let encoded_bytes = tx.encode_bytes().len();
+        if encoded_bytes > MAX_SINGLE_TX_BYTES {
+            return Err(format!(
+                "Transaction size {} bytes exceeds MAX_SINGLE_TX_BYTES ({})",
+                encoded_bytes, MAX_SINGLE_TX_BYTES
+            ));
+        }
+
         let txid = tx.txid();
         if self.pending.contains_key(&txid) {
             return Err("Transaction already in mempool".to_string());
@@ -99,7 +115,9 @@ impl Mempool {
         }
 
         let mut total_out: u128 = 0;
-        let mut required_fee = self.min_fee_atomic;
+        let mut required_fee = self
+            .min_fee_atomic
+            .max((encoded_bytes as u128).saturating_mul(self.min_fee_per_byte_atomic));
         let mut registered_names = Vec::new();
         let mut seen_names_in_tx = HashSet::new();
 
@@ -162,6 +180,7 @@ impl Mempool {
             MempoolEntry {
                 txid,
                 tx,
+                encoded_bytes,
                 fee_atomic,
                 spends,
                 registered_names,
@@ -171,10 +190,44 @@ impl Mempool {
     }
 
     pub fn select_for_block(&self, max_count: usize) -> Vec<MempoolEntry> {
-        let mut list: Vec<MempoolEntry> = self.pending.values().cloned().collect();
-        list.sort_by(|a, b| b.fee_atomic.cmp(&a.fee_atomic).then_with(|| a.txid.cmp(&b.txid)));
-        list.truncate(max_count);
-        list
+        let mut list: Vec<MempoolEntry> = self
+            .pending
+            .values()
+            .filter(|entry| {
+                entry.encoded_bytes <= MAX_SINGLE_TX_BYTES
+                    && entry.fee_atomic
+                        >= (entry.encoded_bytes as u128).saturating_mul(self.min_fee_per_byte_atomic)
+            })
+            .cloned()
+            .collect();
+
+        // Rank by fee-per-byte descending (exact cross-multiplication avoids integer truncation)
+        list.sort_by(|a, b| {
+            let a_rate = b.fee_atomic.saturating_mul(a.encoded_bytes.max(1) as u128);
+            let b_rate = a.fee_atomic.saturating_mul(b.encoded_bytes.max(1) as u128);
+            a_rate
+                .cmp(&b_rate)
+                .then_with(|| b.fee_atomic.cmp(&a.fee_atomic))
+                .then_with(|| a.txid.cmp(&b.txid))
+        });
+
+        let max_tx_payload_bytes =
+            MAX_BLOCK_BYTES.saturating_sub(BLOCK_HEADER_OVERHEAD_BYTES + BLOCK_COINBASE_OVERHEAD_BYTES);
+        let mut used_bytes = 0usize;
+        let mut selected = Vec::with_capacity(max_count.min(list.len()));
+
+        for entry in list {
+            if selected.len() >= max_count {
+                break;
+            }
+            let record_bytes = BLOCK_TX_RECORD_PREFIX_BYTES + entry.encoded_bytes;
+            if used_bytes.saturating_add(record_bytes) > max_tx_payload_bytes {
+                continue;
+            }
+            used_bytes += record_bytes;
+            selected.push(entry);
+        }
+        selected
     }
 
     pub fn all_transactions(&self, max_count: usize) -> Vec<SignedTransaction> {
@@ -228,5 +281,179 @@ impl Mempool {
             .map(|(txid, _)| *txid)
             .collect();
         self.remove_confirmed(&to_remove);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::script::{DataAnchor, LockCondition};
+    use crate::tx::TxOutput;
+    use equinox_consensus::CHAIN_ID_MAINNET;
+    use equinox_crypto::address::hash160;
+    use equinox_crypto::signer::SecretSeed;
+    use equinox_storage::types::{UtxoEntry, WriteBatch};
+
+    #[test]
+    fn test_mempool_rejects_59897_byte_tx_and_select_for_block_respects_max_block_bytes() {
+        let dir_wal = std::env::temp_dir().join(format!(
+            "eqx_mempool_size_cap_{}.wal",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&dir_wal);
+        let mut storage = UtxoStorageEngine::open(&dir_wal, 1_024, false).unwrap();
+
+        let signers: Vec<SecretSeed> = (0..7).map(|_| SecretSeed::generate()).collect();
+        let signer_refs: Vec<&SecretSeed> = signers.iter().collect();
+        let signer_hashes: Vec<[u8; 20]> = signers
+            .iter()
+            .map(|s| hash160(&s.public_key_bytes()))
+            .collect();
+        let ms_cond = LockCondition::MultiSig {
+            threshold: 7,
+            signers: signer_hashes.clone(),
+        };
+        let ms_h160 = ms_cond.script_hash160();
+
+        let single_owner = &signers[0];
+        let single_h160 = signer_hashes[0];
+
+        // Fund 64 MultiSig UTXOs (for exact 59,897-byte tx) and 8 medium MultiSig UTXOs
+        let mut creates = Vec::new();
+        for vout in 0..64u32 {
+            creates.push((
+                OutPoint {
+                    txid: [0x11u8; 32],
+                    vout,
+                },
+                UtxoEntry {
+                    value_atomic: 1_000_000,
+                    script_hash160: ms_h160,
+                    height: 0,
+                    is_coinbase: false,
+                },
+            ));
+        }
+        for vout in 0..8u32 {
+            creates.push((
+                OutPoint {
+                    txid: [0x22u8; 32],
+                    vout,
+                },
+                UtxoEntry {
+                    value_atomic: 100_000_000,
+                    script_hash160: ms_h160,
+                    height: 0,
+                    is_coinbase: false,
+                },
+            ));
+        }
+        storage
+            .apply_block_batch(&WriteBatch {
+                height: 0,
+                block_hash: [0x99u8; 32],
+                spends: Vec::new(),
+                creates,
+            })
+            .unwrap();
+
+        let mut mempool = Mempool::new(DEFAULT_MAX_MEMPOOL_TXS, DEFAULT_MIN_FEE_ATOMIC);
+        let names = HashMap::new();
+
+        // 1. Build an exact 59,897-byte valid transaction (> MAX_SINGLE_TX_BYTES = 58,000)
+        let big_inputs: Vec<OutPoint> = (0..64u32)
+            .map(|vout| OutPoint {
+                txid: [0x11u8; 32],
+                vout,
+            })
+            .collect();
+        let mut big_outputs: Vec<TxOutput> = (0..32)
+            .map(|_| TxOutput::locked(1_000_000, ms_cond.clone()))
+            .collect();
+        big_outputs.push(TxOutput::p2pkh(31_800_000, single_h160));
+        big_outputs.push(TxOutput::anchor(DataAnchor::RawData(vec![0xAB; 115])));
+
+        let oversized_tx = SignedTransaction::sign_multisig_spend(
+            &signer_refs,
+            ms_cond.clone(),
+            CHAIN_ID_MAINNET,
+            big_inputs,
+            big_outputs,
+        )
+        .unwrap();
+        assert_eq!(oversized_tx.encode_bytes().len(), 59_897);
+
+        let err = mempool
+            .validate_and_insert(oversized_tx, &mut storage, CHAIN_ID_MAINNET, 2, &names)
+            .unwrap_err();
+        assert!(err.contains("MAX_SINGLE_TX_BYTES"), "{}", err);
+
+        // 1b. A 10 KB transaction paying only 1,000 atomic (< 1 atomic/byte) must fail fee-per-byte check
+        let low_fee_outs: Vec<TxOutput> = (0..60)
+            .map(|_| TxOutput::locked(1_000_000, ms_cond.clone()))
+            .collect();
+        let mut low_fee_outs = low_fee_outs;
+        low_fee_outs.push(TxOutput::p2pkh(39_999_000, single_h160));
+        let low_fee_tx = SignedTransaction::sign_multisig_spend(
+            &signer_refs,
+            ms_cond.clone(),
+            CHAIN_ID_MAINNET,
+            vec![OutPoint {
+                txid: [0x22u8; 32],
+                vout: 0,
+            }],
+            low_fee_outs,
+        )
+        .unwrap();
+        let low_fee_err = mempool
+            .validate_and_insert(low_fee_tx, &mut storage, CHAIN_ID_MAINNET, 2, &names)
+            .unwrap_err();
+        assert!(low_fee_err.contains("below minimum"), "{}", low_fee_err);
+
+        // 2. Insert 8 medium (~10 KB each) valid transactions so their sum (>80 KB) exceeds MAX_BLOCK_BYTES
+        for idx in 0..8u32 {
+            let op = OutPoint {
+                txid: [0x22u8; 32],
+                vout: idx,
+            };
+            let mut med_outputs: Vec<TxOutput> = (0..60)
+                .map(|_| TxOutput::locked(1_000_000, ms_cond.clone()))
+                .collect();
+            med_outputs.push(TxOutput::p2pkh(39_900_000, single_h160));
+            let med_tx = SignedTransaction::sign_multisig_spend(
+                &signer_refs,
+                ms_cond.clone(),
+                CHAIN_ID_MAINNET,
+                vec![op],
+                med_outputs,
+            )
+            .unwrap();
+            let med_len = med_tx.encode_bytes().len();
+            assert!(med_len > 9_000 && med_len < 12_000, "unexpected size {}", med_len);
+            mempool
+                .validate_and_insert(med_tx, &mut storage, CHAIN_ID_MAINNET, 2, &names)
+                .unwrap();
+        }
+        assert_eq!(mempool.len(), 8);
+
+        // select_for_block must pack a subset whose total FullBlock wire size <= MAX_BLOCK_BYTES (60,000)
+        let selected = mempool.select_for_block(50);
+        assert!(selected.len() >= 5 && selected.len() < 8);
+        let total_encoded_block_bytes = BLOCK_HEADER_OVERHEAD_BYTES
+            + selected
+                .iter()
+                .map(|e| BLOCK_TX_RECORD_PREFIX_BYTES + e.encoded_bytes)
+                .sum::<usize>();
+        assert!(
+            total_encoded_block_bytes <= MAX_BLOCK_BYTES,
+            "selected block {} bytes exceeds MAX_BLOCK_BYTES {}",
+            total_encoded_block_bytes,
+            MAX_BLOCK_BYTES
+        );
+        let _ = single_owner;
+        let _ = std::fs::remove_file(&dir_wal);
     }
 }

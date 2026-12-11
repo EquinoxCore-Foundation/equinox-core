@@ -7,6 +7,8 @@ pub const CHAIN_ID_MAINNET: u64 = 9333;
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_WIRE_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SYNC_PAYLOAD_BYTES: usize = 60_000; // Fits safely inside 65,519-byte Noise frame
+/// Canonical Layer-1 block wire size cap, equal to `MAX_SYNC_PAYLOAD_BYTES` (60,000 bytes).
+pub const MAX_BLOCK_BYTES: usize = MAX_SYNC_PAYLOAD_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireMessage {

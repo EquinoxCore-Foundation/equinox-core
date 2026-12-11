@@ -1843,6 +1843,11 @@ fn main() {
 
     let rpc_bind = env::var("EQX_RPC_BIND")
         .unwrap_or_else(|_| format!("127.0.0.1:{}", network_config.rpc_port));
+    if let Some(cli_or_env_token) = RpcServer::resolve_bearer_token_from_cli_or_env(&args) {
+        if let Ok(mut guard) = engine.shared_state.lock() {
+            guard.required_api_bearer_token = Some(cli_or_env_token);
+        }
+    }
     if let Ok(bound_rpc) =
         RpcServer::start_background(Some(&rpc_bind), Arc::clone(&engine.shared_state))
     {

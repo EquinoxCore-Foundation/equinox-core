@@ -338,10 +338,12 @@ class EqxMultiChainVault {
     final solPub = await ED25519_HD_KEY.getPublicKey(solKey.key, false);
     final solAddr = _base58Encode(Uint8List.fromList(solPub));
 
-    // 3. Equinox (EQX) -> m/44'/9333'/0'/0' (network-isolated prefix + Base58Check)
+    // 3. Equinox (EQX) -> m/44'/9333'/0'/0' (network-isolated prefix + Base58Check Hash160)
     final eqxKey = await ED25519_HD_KEY.derivePath("m/44'/9333'/0'/0'", seed);
     final eqxPub = await ED25519_HD_KEY.getPublicKey(eqxKey.key, false);
-    final eqxHash = sha256.convert(eqxPub).bytes.sublist(0, 20);
+    final eqxHash = RIPEMD160Digest().process(
+      Uint8List.fromList(sha256.convert(eqxPub).bytes),
+    );
     final eqxAddr = _encodeNetworkPrefixedAddress(
       prefix: netConfig.addressPrefix,
       versionByte: netConfig.addressVersionByte,
@@ -368,6 +370,35 @@ class EqxMultiChainVault {
     final second = sha256.convert(first).bytes;
     final full = Uint8List.fromList([...payload, ...second.sublist(0, 4)]);
     return '$prefix${_base58Encode(full)}';
+  }
+
+  static Future<({String address, Uint8List publicKey, Uint8List seed32})>
+      deriveEqxSigningKeyPair(
+    String mnemonic, {
+    EquinoxNetworkConfig? networkConfig,
+  }) async {
+    if (!isValidMnemonic(mnemonic)) {
+      throw const FormatException('Invalid 12-word BIP-39 recovery phrase');
+    }
+    final netConfig = networkConfig ?? NetworkController.instance.config;
+    final seed = bip39.mnemonicToSeed(normalizeMnemonic(mnemonic));
+    final eqxKey = await ED25519_HD_KEY.derivePath("m/44'/9333'/0'/0'", seed);
+    final eqxPub = Uint8List.fromList(
+      await ED25519_HD_KEY.getPublicKey(eqxKey.key, false),
+    );
+    final eqxHash = RIPEMD160Digest().process(
+      Uint8List.fromList(sha256.convert(eqxPub).bytes),
+    );
+    final eqxAddr = _encodeNetworkPrefixedAddress(
+      prefix: netConfig.addressPrefix,
+      versionByte: netConfig.addressVersionByte,
+      hash20: eqxHash,
+    );
+    return (
+      address: eqxAddr,
+      publicKey: eqxPub,
+      seed32: Uint8List.fromList(eqxKey.key),
+    );
   }
 
   static void validateEquinoxRecipient(

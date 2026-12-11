@@ -981,3 +981,253 @@ pub mod ipc {
         }
     }
 }
+
+pub mod tauri_commands {
+    use super::ipc::{
+        self, ApproveAndSignTransactionRequest, BuildDexSwapRequest, GetVerifiedBalancesRequest,
+        LockVaultResponse, OnChainDepositPayload, SessionIdRequest,
+        SimulateTransactionPreviewRequest, TauriWalletState, UnlockVaultWithTotpRequest,
+        UnsignedTxRequest, VerifiedBalancesResponse, VerifiedDepositReceiptResponse,
+    };
+    use equinox_key_vault::SessionTicket;
+    use equinox_signing_dex_mpc::{
+        OnChainSwapQuoteAndCalldata, PreSignSimulationPreview, SignedRawTransaction,
+    };
+
+    #[tauri::command]
+    pub fn unlock_vault_with_totp(
+        state: tauri::State<'_, TauriWalletState>,
+        password: String,
+        totp_code: String,
+        current_unix: Option<u64>,
+    ) -> Result<SessionTicket, String> {
+        ipc::unlock_vault_with_totp(
+            &state,
+            UnlockVaultWithTotpRequest {
+                password,
+                totp_code,
+                current_unix,
+            },
+        )
+    }
+
+    #[tauri::command]
+    pub fn lock_vault_session(
+        state: tauri::State<'_, TauriWalletState>,
+        session_id: String,
+        current_unix: Option<u64>,
+    ) -> Result<LockVaultResponse, String> {
+        ipc::lock_vault_session(
+            &state,
+            SessionIdRequest {
+                session_id,
+                current_unix,
+            },
+        )
+    }
+
+    #[tauri::command]
+    pub fn get_verified_balances(
+        state: tauri::State<'_, TauriWalletState>,
+        session_id: String,
+        rpc_endpoint: Option<String>,
+        current_unix: Option<u64>,
+    ) -> Result<VerifiedBalancesResponse, String> {
+        ipc::get_verified_balances(
+            &state,
+            GetVerifiedBalancesRequest {
+                session_id,
+                rpc_endpoint,
+                current_unix,
+            },
+        )
+    }
+
+    #[tauri::command]
+    pub fn simulate_transaction_preview(
+        state: tauri::State<'_, TauriWalletState>,
+        session_id: String,
+        tx_request: UnsignedTxRequest,
+        expected_evm_chain_id: Option<u64>,
+        account_index: Option<u32>,
+        current_unix: Option<u64>,
+    ) -> Result<PreSignSimulationPreview, String> {
+        ipc::simulate_transaction_preview(
+            &state,
+            SimulateTransactionPreviewRequest {
+                session_id,
+                tx_request,
+                expected_evm_chain_id,
+                account_index,
+                current_unix,
+            },
+        )
+    }
+
+    #[tauri::command]
+    pub fn approve_and_sign_transaction(
+        state: tauri::State<'_, TauriWalletState>,
+        session_id: String,
+        approved_digest_hex: String,
+        explicit_user_consent: bool,
+        current_unix: Option<u64>,
+    ) -> Result<SignedRawTransaction, String> {
+        ipc::approve_and_sign_transaction(
+            &state,
+            ApproveAndSignTransactionRequest {
+                session_id,
+                approved_digest_hex,
+                explicit_user_consent,
+                current_unix,
+            },
+        )
+    }
+
+    #[tauri::command]
+    pub fn verify_onchain_deposit_receipt(
+        state: tauri::State<'_, TauriWalletState>,
+        session_id: String,
+        deposit: OnChainDepositPayload,
+        current_unix: Option<u64>,
+    ) -> Result<VerifiedDepositReceiptResponse, String> {
+        ipc::verify_onchain_deposit_receipt(
+            &state,
+            ipc::VerifyDepositReceiptRequest {
+                session_id,
+                deposit,
+                current_unix,
+            },
+        )
+    }
+
+    #[tauri::command]
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_onchain_dex_swap(
+        state: tauri::State<'_, TauriWalletState>,
+        session_id: String,
+        reserve_in: u128,
+        reserve_out: u128,
+        amount_in: u128,
+        min_amount_out: u128,
+        token_in_addr_hex: String,
+        token_out_addr_hex: String,
+        recipient_addr_hex: String,
+        deadline_unix: u64,
+        max_price_impact_bps: u64,
+        twap_oracle_price_scaled_1e6: u128,
+        max_oracle_deviation_bps: u64,
+        current_unix: Option<u64>,
+    ) -> Result<OnChainSwapQuoteAndCalldata, String> {
+        ipc::build_onchain_dex_swap(
+            &state,
+            BuildDexSwapRequest {
+                session_id,
+                reserve_in,
+                reserve_out,
+                amount_in,
+                min_amount_out,
+                token_in_addr_hex,
+                token_out_addr_hex,
+                recipient_addr_hex,
+                deadline_unix,
+                max_price_impact_bps,
+                twap_oracle_price_scaled_1e6,
+                max_oracle_deviation_bps,
+                current_unix,
+            },
+        )
+    }
+
+    /// Registers all 7 frontend-allowlisted `#[tauri::command]` handlers on any Tauri Builder.
+    pub fn register_tauri_ipc_handlers<R: tauri::Runtime>(
+        builder: tauri::Builder<R>,
+    ) -> tauri::Builder<R> {
+        builder.invoke_handler(tauri::generate_handler![
+            unlock_vault_with_totp,
+            lock_vault_session,
+            get_verified_balances,
+            simulate_transaction_preview,
+            approve_and_sign_transaction,
+            verify_onchain_deposit_receipt,
+            build_onchain_dex_swap,
+        ])
+    }
+
+    /// Creates a pre-configured `tauri::Builder<R>` managing `TauriWalletState` with all IPC handlers registered.
+    pub fn build_managed_tauri_builder<R: tauri::Runtime>(
+        builder: tauri::Builder<R>,
+    ) -> Result<tauri::Builder<R>, String> {
+        let state = TauriWalletState::new_empty()?;
+        Ok(register_tauri_ipc_handlers(builder.manage(state)))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use equinox_key_vault::{CipherSuite, TotpAuthenticator};
+        use tauri::Manager;
+
+        const TEST_PHRASE: &str =
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+        #[test]
+        fn test_real_tauri_invoke_handler_routes_camel_case_ipc_commands() {
+            let state = TauriWalletState::new_empty().unwrap();
+            let (_recovery, totp_secret) = state
+                .initialize_vault(TEST_PHRASE, "StrongVault#2026", CipherSuite::Aes256Gcm)
+                .unwrap();
+
+            let app = register_tauri_ipc_handlers(tauri::test::mock_builder().manage(state))
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .expect("build mock tauri app");
+            let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .expect("build mock webview");
+
+            let now = 1_750_000_200u64;
+            let totp_code = format!(
+                "{:06}",
+                TotpAuthenticator::generate_totp_at(&totp_secret, now)
+            );
+            let url: tauri::Url = "http://tauri.localhost".parse().unwrap();
+
+            let invoke_unlock = tauri::webview::InvokeRequest {
+                cmd: "unlock_vault_with_totp".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "password": "StrongVault#2026",
+                    "totpCode": totp_code,
+                    "currentUnix": now
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            };
+            let ticket: SessionTicket = tauri::test::get_ipc_response(&webview, invoke_unlock)
+                .expect("unlock_vault_with_totp IPC")
+                .deserialize()
+                .expect("deserialize SessionTicket");
+            assert!(!ticket.session_id_hex.is_empty());
+
+            // Verify managed state can also lock via real registered command
+            let invoke_lock = tauri::webview::InvokeRequest {
+                cmd: "lock_vault_session".into(),
+                callback: tauri::ipc::CallbackFn(2),
+                error: tauri::ipc::CallbackFn(3),
+                url,
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "sessionId": ticket.session_id_hex
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            };
+            let lock_res: LockVaultResponse = tauri::test::get_ipc_response(&webview, invoke_lock)
+                .expect("lock_vault_session IPC")
+                .deserialize()
+                .expect("deserialize LockVaultResponse");
+            assert!(lock_res.locked);
+            assert!(app.state::<TauriWalletState>().initialize_vault(TEST_PHRASE, "StrongVault#2026", CipherSuite::Aes256Gcm).is_ok());
+        }
+    }
+}

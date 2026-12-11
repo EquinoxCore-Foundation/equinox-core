@@ -35,6 +35,14 @@ pub const MAX_CONCURRENT_RPC_CONNECTIONS: usize = 64;
 pub const MAX_TRACKED_RATE_LIMIT_IPS: usize = 4_096;
 pub const RPC_SOCKET_TIMEOUT_SECS: u64 = 5;
 
+#[derive(Clone, Debug)]
+pub struct HttpResponseSpec {
+    pub status_code: u16,
+    pub content_type: &'static str,
+    pub extra_headers: Vec<(String, String)>,
+    pub body: String,
+}
+
 struct ActiveConnectionGuard {
     counter: Arc<AtomicUsize>,
 }
@@ -194,7 +202,7 @@ impl RpcSharedState {
             finalized_height,
             peer_count,
             pending_p2p_relays: VecDeque::new(),
-            required_api_bearer_token: None,
+            required_api_bearer_token: RpcServer::bearer_token_from_env(),
             tx_height_index: initial_tx_index,
             block_undo_data: HashMap::new(),
             known_blocks_by_hash: HashMap::new(),
@@ -233,6 +241,256 @@ impl IpRateLimiter {
 pub struct RpcServer;
 
 impl RpcServer {
+    pub fn bearer_token_from_env() -> Option<String> {
+        std::env::var("EQX_RPC_BEARER_TOKEN")
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+    }
+
+    pub fn resolve_bearer_token_from_cli_or_env(args: &[String]) -> Option<String> {
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            if let Some(val) = arg.strip_prefix("--rpc-bearer-token=") {
+                let clean = val.trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+            } else if arg == "--rpc-bearer-token" {
+                if let Some(next_val) = iter.next() {
+                    let clean = next_val.trim();
+                    if !clean.is_empty() {
+                        return Some(clean.to_string());
+                    }
+                }
+            }
+        }
+        Self::bearer_token_from_env()
+    }
+
+    fn extract_header_value<'a>(raw_headers: &'a str, target_name: &str) -> Option<&'a str> {
+        for line in raw_headers.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case(target_name) {
+                    return Some(v.trim());
+                }
+            }
+        }
+        None
+    }
+
+    fn is_valid_optional_port(rest: &str) -> bool {
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(port_str) = rest.strip_prefix(':') else {
+            return false;
+        };
+        !port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    pub fn is_origin_allowlisted(origin: &str) -> bool {
+        let clean = origin.trim();
+        if clean.is_empty() || clean.eq_ignore_ascii_case("null") {
+            return false;
+        }
+        if let Ok(extra) = std::env::var("EQX_RPC_ALLOWED_ORIGINS") {
+            if extra
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .any(|allowed| allowed.eq_ignore_ascii_case(clean))
+            {
+                return true;
+            }
+        }
+        let lower = clean.to_ascii_lowercase();
+        let authority = lower
+            .strip_prefix("http://")
+            .or_else(|| lower.strip_prefix("https://"))
+            .or_else(|| lower.strip_prefix("tauri://"));
+        let Some(host_port) = authority else {
+            return false;
+        };
+        if let Some(rest) = host_port.strip_prefix("localhost") {
+            return Self::is_valid_optional_port(rest);
+        }
+        if let Some(rest) = host_port.strip_prefix("127.0.0.1") {
+            return Self::is_valid_optional_port(rest);
+        }
+        if let Some(rest) = host_port.strip_prefix("[::1]") {
+            return Self::is_valid_optional_port(rest);
+        }
+        if let Some(rest) = host_port.strip_prefix("tauri.localhost") {
+            return Self::is_valid_optional_port(rest);
+        }
+        false
+    }
+
+    fn is_json_content_type(content_type: Option<&str>) -> bool {
+        let Some(raw) = content_type else {
+            return false;
+        };
+        let media_type = raw.split(';').next().unwrap_or("").trim();
+        media_type.eq_ignore_ascii_case("application/json")
+    }
+
+    fn write_http_response(stream: &mut TcpStream, resp: &HttpResponseSpec) -> Result<(), String> {
+        let status_text = match resp.status_code {
+            200 => "200 OK",
+            204 => "204 No Content",
+            401 => "401 Unauthorized",
+            403 => "403 Forbidden",
+            408 => "408 Request Timeout",
+            413 => "413 Payload Too Large",
+            415 => "415 Unsupported Media Type",
+            429 => "429 Too Many Requests",
+            503 => "503 Service Unavailable",
+            _ => "400 Bad Request",
+        };
+        let mut raw = format!(
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+            status_text,
+            resp.content_type,
+            resp.body.len()
+        );
+        for (name, val) in &resp.extra_headers {
+            raw.push_str(&format!("{}: {}\r\n", name, val));
+        }
+        raw.push_str("Connection: close\r\n\r\n");
+        raw.push_str(&resp.body);
+        stream
+            .write_all(raw.as_bytes())
+            .map_err(|e| format!("HTTP write error: {}", e))?;
+        let _ = stream.flush();
+        Ok(())
+    }
+
+    /// Evaluates a raw HTTP request with strict Origin CSRF allowlist, OPTIONS preflight,
+    /// `Content-Type: application/json` check on POST, and Bearer token verification before dispatch.
+    pub fn evaluate_raw_http_request(
+        raw_req: &str,
+        shared_state: &Arc<Mutex<RpcSharedState>>,
+    ) -> HttpResponseSpec {
+        let (raw_headers, body_str) = raw_req
+            .split_once("\r\n\r\n")
+            .map(|(h, b)| (h, b.trim()))
+            .or_else(|| raw_req.split_once("\n\n").map(|(h, b)| (h, b.trim())))
+            .unwrap_or_else(|| (raw_req, ""));
+
+        let req_line = raw_headers.trim_start().lines().next().unwrap_or("");
+        let origin_header = Self::extract_header_value(raw_headers, "Origin");
+        if let Some(origin) = origin_header {
+            if !Self::is_origin_allowlisted(origin) {
+                let forbidden = JsonRpcResponse::error(
+                    Value::Null,
+                    -32003,
+                    "Forbidden: cross-site Origin is not allowlisted",
+                );
+                return HttpResponseSpec {
+                    status_code: 403,
+                    content_type: "application/json; charset=utf-8",
+                    extra_headers: Vec::new(),
+                    body: serde_json::to_string(&forbidden).unwrap_or_else(|_| "{}".to_string()),
+                };
+            }
+        }
+
+        let mut cors_headers = Vec::new();
+        if let Some(origin) = origin_header {
+            cors_headers.push(("Access-Control-Allow-Origin".to_string(), origin.to_string()));
+            cors_headers.push(("Vary".to_string(), "Origin".to_string()));
+        }
+
+        let trimmed_req = raw_req.trim_start();
+        if trimmed_req.starts_with("OPTIONS ")
+            || trimmed_req.starts_with("OPTIONS\r")
+            || trimmed_req.starts_with("OPTIONS\n")
+            || trimmed_req == "OPTIONS"
+        {
+            cors_headers.push((
+                "Access-Control-Allow-Methods".to_string(),
+                "POST, GET, OPTIONS".to_string(),
+            ));
+            cors_headers.push((
+                "Access-Control-Allow-Headers".to_string(),
+                "Content-Type, Authorization".to_string(),
+            ));
+            cors_headers.push(("Access-Control-Max-Age".to_string(), "600".to_string()));
+            return HttpResponseSpec {
+                status_code: 204,
+                content_type: "text/plain; charset=utf-8",
+                extra_headers: cors_headers,
+                body: String::new(),
+            };
+        }
+
+        if req_line.starts_with("GET ") {
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+            if let Some((body, content_type)) = Self::handle_rest_get_query(path, shared_state) {
+                return HttpResponseSpec {
+                    status_code: 200,
+                    content_type,
+                    extra_headers: cors_headers,
+                    body,
+                };
+            }
+        }
+
+        if req_line.starts_with("POST ") {
+            let content_type = Self::extract_header_value(raw_headers, "Content-Type");
+            if !Self::is_json_content_type(content_type) {
+                let unsupported = JsonRpcResponse::error(
+                    Value::Null,
+                    -32600,
+                    "Unsupported Media Type: Content-Type must be application/json",
+                );
+                return HttpResponseSpec {
+                    status_code: 415,
+                    content_type: "application/json; charset=utf-8",
+                    extra_headers: cors_headers,
+                    body: serde_json::to_string(&unsupported).unwrap_or_else(|_| "{}".to_string()),
+                };
+            }
+        }
+
+        let auth_header = Self::extract_header_value(raw_headers, "Authorization");
+        let (status_code, response) =
+            Self::process_authenticated_json_rpc_payload(body_str, auth_header, shared_state);
+        HttpResponseSpec {
+            status_code,
+            content_type: "application/json; charset=utf-8",
+            extra_headers: cors_headers,
+            body: serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string()),
+        }
+    }
+
+    pub fn process_authenticated_json_rpc_payload(
+        json_body: &str,
+        authorization_header: Option<&str>,
+        shared_state: &Arc<Mutex<RpcSharedState>>,
+    ) -> (u16, JsonRpcResponse) {
+        if let Ok(state_guard) = shared_state.lock() {
+            if let Some(expected_token) = &state_guard.required_api_bearer_token {
+                let expected_header = format!("Bearer {}", expected_token);
+                let authorized = authorization_header
+                    .map(|val| constant_time_eq(val.trim().as_bytes(), expected_header.as_bytes()))
+                    .unwrap_or(false);
+                if !authorized {
+                    return (
+                        401,
+                        JsonRpcResponse::error(
+                            Value::Null,
+                            -32001,
+                            "Unauthorized: valid Authorization Bearer token required",
+                        ),
+                    );
+                }
+            }
+        }
+        (200, Self::process_json_rpc_payload(json_body, shared_state))
+    }
+
     fn validate_bind_policy(bind_addr: &str, has_bearer_token: bool) -> Result<(), String> {
         let address: SocketAddr = bind_addr
             .parse()
@@ -463,71 +721,8 @@ impl RpcServer {
             return Ok(());
         }
         let raw_req = String::from_utf8_lossy(&buf);
-
-        let trimmed_req = raw_req.trim_start();
-
-        if trimmed_req.starts_with("OPTIONS ") || trimmed_req.starts_with("OPTIONS\r") || trimmed_req.starts_with("OPTIONS\n") || trimmed_req == "OPTIONS" {
-            let cors_headers = "HTTP/1.1 204 No Content\r\n\
-Content-Length: 0\r\n\
-Connection: close\r\n\r\n";
-            let _ = stream.write_all(cors_headers.as_bytes());
-            let _ = stream.flush();
-            return Ok(());
-        }
-
-        if trimmed_req.starts_with("GET ") {
-            let path = trimmed_req
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .unwrap_or("/");
-            if let Some((body, content_type)) = Self::handle_rest_get_query(path, &shared_state) {
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\n\
-Content-Type: {}\r\n\
-Content-Length: {}\r\n\
-Connection: close\r\n\r\n{}",
-                    content_type,
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-                return Ok(());
-            }
-        }
-
-        if let Ok(state_guard) = shared_state.lock() {
-            if let Some(expected_token) = &state_guard.required_api_bearer_token {
-                let expected_header = format!("Bearer {}", expected_token);
-                let authorized = raw_req.lines().any(|line| {
-                    if let Some((k, v)) = line.split_once(':') {
-                        k.trim().eq_ignore_ascii_case("Authorization")
-                            && constant_time_eq(v.trim().as_bytes(), expected_header.as_bytes())
-                    } else {
-                        false
-                    }
-                });
-                if !authorized {
-                    drop(state_guard);
-                    let unauth = JsonRpcResponse::error(
-                        Value::Null,
-                        -32001,
-                        "Unauthorized: valid Authorization Bearer token required",
-                    );
-                    return Self::write_http_json(&mut stream, 401, &unauth);
-                }
-            }
-        }
-
-        let body_str = raw_req
-            .split_once("\r\n\r\n")
-            .map(|(_, b)| b.trim())
-            .or_else(|| raw_req.split_once("\n\n").map(|(_, b)| b.trim()))
-            .unwrap_or_else(|| raw_req.trim());
-
-        let response = Self::process_json_rpc_payload(body_str, &shared_state);
-        Self::write_http_json(&mut stream, 200, &response)
+        let resp = Self::evaluate_raw_http_request(&raw_req, &shared_state);
+        Self::write_http_response(&mut stream, &resp)
     }
 
     fn handle_rest_get_query(
@@ -668,13 +863,18 @@ Connection: close\r\n\r\n{}",
 
         let token_params = serde_json::to_value(&req.params).unwrap_or(serde_json::Value::Null);
         let token_save_path = state.token_state_path.clone();
-        if let Some(token_res) = crate::token_rpc::handle_token_rpc_with_registry(
+        let active_network_for_token = state.network_config.network;
+        if let Some(token_res) = crate::token_rpc::handle_token_rpc_with_network(
             normalized_method,
             &token_params,
             &mut state.token_registry,
             Some(&token_save_path),
+            active_network_for_token,
         ) {
-            return JsonRpcResponse::success(req_id, token_res);
+            return match token_res {
+                Ok(val) => JsonRpcResponse::success(req_id, val),
+                Err((code, msg)) => JsonRpcResponse::error(req_id, code, msg),
+            };
         }
         let net_cfg_snapshot = state.network_config.clone();
         if let Some(evm_res) = crate::evm_rpc::handle_evm_rpc_with_config(
@@ -1501,6 +1701,125 @@ mod tests {
         let resp = RpcServer::process_json_rpc_payload(&rpc_req, &shared);
         assert!(resp.error.is_none(), "eqx_sendRawTransaction error: {:?}", resp.error);
         assert_eq!(resp.result.unwrap(), json!(hex::encode(tx.txid())));
+    }
+
+    #[test]
+    fn test_http_rpc_blocks_csrf_plain_text_and_unauthenticated_token_dispatch() {
+        use crate::crypto::keys::KeyPair;
+        use crate::token_auth::build_deploy_message_with_expiry;
+        use crate::wallet::address::pubkey_to_address_for_network;
+
+        let mainnet_cfg = NetworkConfig::mainnet();
+        let test_dir = std::env::temp_dir().join("eqx_rpc_csrf_bearer_test");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        let mut shared_inner = RpcSharedState::new_with_network(
+            UtxoSet::new(),
+            Mempool::with_network(&mainnet_cfg),
+            None,
+            10,
+            0,
+            1,
+            mainnet_cfg.clone(),
+            test_dir.clone(),
+        );
+        shared_inner.required_api_bearer_token = Some("super-secret-rpc-token".to_string());
+        let shared = Arc::new(Mutex::new(shared_inner));
+
+        let alice = KeyPair::from_secret_bytes([0x44u8; 32]);
+        let alice_addr = pubkey_to_address_for_network(&alice.public_key(), &mainnet_cfg);
+        let expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 300;
+        let deploy_msg =
+            build_deploy_message_with_expiry(&alice_addr, "GuardCoin", "GRD", 6, 1_000_000, 1, expiry);
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "eqx_deployToken",
+            "params": {
+                "creator": alice_addr,
+                "name": "GuardCoin",
+                "ticker": "GRD",
+                "decimals": 6,
+                "total_supply": "1000000",
+                "nonce": 1,
+                "expiry": expiry,
+                "public_key": hex::encode(alice.public_key()),
+                "signature": hex::encode(alice.sign(&deploy_msg))
+            }
+        })
+        .to_string();
+
+        // 1. text/plain + cross-site Origin must be rejected (403 on evil Origin, 415 on text/plain)
+        let evil_origin_req = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:9333\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\nAuthorization: Bearer super-secret-rpc-token\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let resp_evil = RpcServer::evaluate_raw_http_request(&evil_origin_req, &shared);
+        assert_eq!(resp_evil.status_code, 403);
+
+        let text_plain_req = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:9333\r\nOrigin: http://localhost:3000\r\nContent-Type: text/plain\r\nAuthorization: Bearer super-secret-rpc-token\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let resp_plain = RpcServer::evaluate_raw_http_request(&text_plain_req, &shared);
+        assert_eq!(resp_plain.status_code, 415);
+
+        // 2. Missing or wrong Bearer token must return 401 BEFORE token handler dispatch
+        let no_auth_req = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:9333\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let resp_unauth = RpcServer::evaluate_raw_http_request(&no_auth_req, &shared);
+        assert_eq!(resp_unauth.status_code, 401);
+        assert!(shared.lock().unwrap().token_registry.assets.is_empty());
+
+        // 3. OPTIONS preflight: rejects evil Origin with 403, allows loopback Origin safely without wildcard '*'
+        let evil_opts = "OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1:9333\r\nOrigin: https://evil.example\r\n\r\n";
+        assert_eq!(RpcServer::evaluate_raw_http_request(evil_opts, &shared).status_code, 403);
+
+        let local_opts = "OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1:9333\r\nOrigin: http://127.0.0.1:8080\r\n\r\n";
+        let ok_opts = RpcServer::evaluate_raw_http_request(local_opts, &shared);
+        assert_eq!(ok_opts.status_code, 204);
+        assert!(ok_opts
+            .extra_headers
+            .iter()
+            .any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "http://127.0.0.1:8080"));
+
+        // 4. Valid application/json + Bearer token + valid Ed25519 signature succeeds
+        let valid_req = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:9333\r\nOrigin: http://127.0.0.1:8080\r\nContent-Type: application/json; charset=utf-8\r\nAuthorization: Bearer super-secret-rpc-token\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let resp_ok = RpcServer::evaluate_raw_http_request(&valid_req, &shared);
+        assert_eq!(resp_ok.status_code, 200);
+        let parsed: Value = serde_json::from_str(&resp_ok.body).unwrap();
+        assert_eq!(parsed["result"]["ok"], true);
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_resolve_bearer_token_from_cli_or_env() {
+        let args = vec![
+            "equinox-core".to_string(),
+            "--rpc-bearer-token".to_string(),
+            "cli-secret-123".to_string(),
+        ];
+        assert_eq!(
+            RpcServer::resolve_bearer_token_from_cli_or_env(&args).as_deref(),
+            Some("cli-secret-123")
+        );
+        let args_eq = vec!["--rpc-bearer-token=eq-secret-456".to_string()];
+        assert_eq!(
+            RpcServer::resolve_bearer_token_from_cli_or_env(&args_eq).as_deref(),
+            Some("eq-secret-456")
+        );
     }
 }
 

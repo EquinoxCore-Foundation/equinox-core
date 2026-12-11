@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:forui/forui.dart';
 import 'package:http/http.dart' as http;
 import 'eqx_multichain_vault.dart';
+import 'services/equinox_rpc_service.dart';
 import 'services/network_controller.dart';
 import 'services/theme_controller.dart';
 import 'widgets/network_switcher_pill.dart';
@@ -165,42 +166,18 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
     final config = NetworkController.instance.config;
     try {
       final seed = await EqxMultiChainVault.requireUnlockedSeed();
-      final addrs =
-          await EqxMultiChainVault.deriveAddresses(seed, networkConfig: config);
-      final creator = addrs.eqxAddress;
-
-      final res = await http
-          .post(
-            Uri.parse(config.rpcUrl),
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'jsonrpc': '2.0',
-              'id': DateTime.now().millisecondsSinceEpoch,
-              'method': 'eqx_deployToken',
-              'params': {
-                'creator': creator,
-                'name': name,
-                'ticker': ticker,
-                'decimals': 6,
-                'total_supply': supply,
-                'nonce': DateTime.now().millisecondsSinceEpoch,
-                'chain_id': config.chainId,
-                'address_prefix': config.addressPrefix,
-              },
-            }),
-          )
-          .timeout(const Duration(seconds: 8));
-
-      if (res.statusCode != 200) {
-        throw StateError('Node returned HTTP ${res.statusCode}.');
-      }
-      final decoded = jsonDecode(res.body);
-      if (decoded is! Map<String, dynamic> ||
-          decoded.containsKey('error') ||
-          decoded['result'] is! Map<String, dynamic>) {
-        throw const FormatException('Invalid token deployment RPC response.');
-      }
-      final result = decoded['result'] as Map<String, dynamic>;
+      final kp = await EqxMultiChainVault.deriveEqxSigningKeyPair(
+        seed,
+        networkConfig: config,
+      );
+      final result = await EquinoxRpcService(networkConfig: config).deployToken(
+        creator: kp.address,
+        name: name,
+        ticker: ticker,
+        decimals: 6,
+        totalSupply: supply,
+        signingSeed32: kp.seed32,
+      );
       if (result['ok'] != true ||
           result['asset_id'] is! String ||
           (result['asset_id'] as String).trim().isEmpty) {

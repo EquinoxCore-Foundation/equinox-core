@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +39,40 @@ pub struct NativeTokenRegistry {
         deserialize_with = "deserialize_balances"
     )]
     pub balances: HashMap<(String, String), u128>,
+    /// Replay protection for signed mutating token RPC calls: (actor_address, nonce)
+    #[serde(
+        default,
+        serialize_with = "serialize_auth_nonces",
+        deserialize_with = "deserialize_auth_nonces"
+    )]
+    pub used_auth_nonces: HashSet<(String, u64)>,
+}
+
+fn serialize_auth_nonces<S>(
+    nonces: &HashSet<(String, u64)>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeSeq;
+    let mut entries: Vec<&(String, u64)> = nonces.iter().collect();
+    entries.sort();
+    let mut seq = serializer.serialize_seq(Some(entries.len()))?;
+    for entry in entries {
+        seq.serialize_element(entry)?;
+    }
+    seq.end()
+}
+
+fn deserialize_auth_nonces<'de, D>(
+    deserializer: D,
+) -> Result<HashSet<(String, u64)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries: Vec<(String, u64)> = Deserialize::deserialize(deserializer)?;
+    Ok(entries.into_iter().collect())
 }
 
 fn serialize_balances<S>(
@@ -168,6 +202,17 @@ impl NativeTokenRegistry {
             .balances
             .get(&(asset_id.to_string(), owner.to_string()))
             .unwrap_or(&0)
+    }
+
+    pub fn is_auth_nonce_used(&self, actor: &str, nonce: u64) -> bool {
+        self.used_auth_nonces.contains(&(actor.to_string(), nonce))
+    }
+
+    pub fn record_auth_nonce(&mut self, actor: &str, nonce: u64) -> bool {
+        if self.used_auth_nonces.len() >= 100_000 {
+            self.used_auth_nonces.clear();
+        }
+        self.used_auth_nonces.insert((actor.to_string(), nonce))
     }
 
     fn temp_path_for(base_path: &Path) -> std::path::PathBuf {

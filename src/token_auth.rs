@@ -1,6 +1,32 @@
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use crate::crypto::keys::{verify_signature, PublicKeyBytes, SignatureBytes};
 
 const DOMAIN_SEP: &[u8] = b"EQUINOX_TOKEN_TX_V1:";
+
+/// Builds a deterministic signing message for native token deployment.
+pub fn build_deploy_message_with_expiry(
+    creator: &str,
+    name: &str,
+    ticker: &str,
+    decimals: u8,
+    total_supply: u128,
+    nonce: u64,
+    expiry_unix: u64,
+) -> Vec<u8> {
+    let mut msg = Vec::new();
+    msg.extend_from_slice(DOMAIN_SEP);
+    msg.extend_from_slice(b"DEPLOY:");
+    msg.extend_from_slice(creator.trim().as_bytes());
+    msg.push(b':');
+    msg.extend_from_slice(name.trim().as_bytes());
+    msg.push(b':');
+    msg.extend_from_slice(ticker.trim().to_ascii_uppercase().as_bytes());
+    msg.push(b':');
+    msg.push(decimals);
+    msg.extend_from_slice(&total_supply.to_le_bytes());
+    msg.extend_from_slice(&nonce.to_le_bytes());
+    msg.extend_from_slice(&expiry_unix.to_le_bytes());
+    msg
+}
 
 /// Builds a deterministic signing message for native token operations.
 pub fn build_transfer_message(asset_id: &str, from: &str, to: &str, amount: u128, nonce: u64) -> Vec<u8> {
@@ -18,26 +44,38 @@ pub fn build_transfer_message(asset_id: &str, from: &str, to: &str, amount: u128
     msg
 }
 
-/// Verifies an Ed25519 signature against a 32-byte public key and message.
+/// Builds a deterministic signing message with explicit expiry for native token RPC transfers.
+pub fn build_transfer_message_with_expiry(
+    asset_id: &str,
+    from: &str,
+    to: &str,
+    amount: u128,
+    nonce: u64,
+    expiry_unix: u64,
+) -> Vec<u8> {
+    let mut msg = build_transfer_message(asset_id, from.trim(), to.trim(), amount, nonce);
+    msg.extend_from_slice(&expiry_unix.to_le_bytes());
+    msg
+}
+
+/// Verifies an Ed25519 signature against a 32-byte public key and message using canonical `crypto::keys::verify_signature`.
 pub fn verify_ed25519_signature(
     pubkey_bytes: &[u8],
     message: &[u8],
     sig_bytes: &[u8],
 ) -> Result<(), String> {
-    let pk_arr: [u8; 32] = pubkey_bytes
+    let pk_arr: PublicKeyBytes = pubkey_bytes
         .try_into()
         .map_err(|_| "Public key must be exactly 32 bytes".to_string())?;
-    let sig_arr: [u8; 64] = sig_bytes
+    let sig_arr: SignatureBytes = sig_bytes
         .try_into()
         .map_err(|_| "Signature must be exactly 64 bytes".to_string())?;
 
-    let verifying_key = VerifyingKey::from_bytes(&pk_arr)
-        .map_err(|e| format!("Invalid Ed25519 public key: {}", e))?;
-    let signature = Signature::from_bytes(&sig_arr);
-
-    verifying_key
-        .verify(message, &signature)
-        .map_err(|_| "Invalid Ed25519 signature".to_string())
+    if verify_signature(&pk_arr, message, &sig_arr) {
+        Ok(())
+    } else {
+        Err("Invalid Ed25519 signature".to_string())
+    }
 }
 
 #[cfg(test)]

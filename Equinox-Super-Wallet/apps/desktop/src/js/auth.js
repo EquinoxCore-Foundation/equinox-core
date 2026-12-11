@@ -71,6 +71,13 @@ var EQX_AUTH = {
     return EQX_WALLET_CRYPTO.deriveEvmAddress(seedText);
   },
 
+  deriveMultiChainAddressesFromSeed: function(seedText) {
+    if (typeof EQX_WALLET_CRYPTO.deriveMultiChainAddresses === "function") {
+      return EQX_WALLET_CRYPTO.deriveMultiChainAddresses(seedText);
+    }
+    return null;
+  },
+
   decryptSeedWithPassword: function(vault, password) {
     return EQX_WALLET_CRYPTO.decryptMnemonic(vault, password);
   },
@@ -92,9 +99,10 @@ var EQX_AUTH = {
       if (this.deriveAddressFromSeed(phrase).toLowerCase() !== wallet.address.toLowerCase()) {
         throw new Error("Encrypted wallet vault is invalid.");
       }
+      var derivedAddresses = this.deriveMultiChainAddressesFromSeed(phrase);
       this.failedAttempts = 0;
       this.backoffUntilMs = 0;
-      return { ok: true, wallet: this.toSessionWallet(wallet), msg: "Unlocked " + wallet.label };
+      return { ok: true, wallet: this.toSessionWallet(wallet, derivedAddresses), msg: "Unlocked " + wallet.label };
     } catch (error) {
       if (error && error.message === "Incorrect password") {
         this.failedAttempts++;
@@ -123,6 +131,7 @@ var EQX_AUTH = {
     }
 
     var address = this.deriveAddressFromSeed(this.currentGeneratedSeed);
+    var derivedAddresses = this.deriveMultiChainAddressesFromSeed(this.currentGeneratedSeed);
     var wallets = this.loadWallets();
     if (wallets.some(function(wallet) { return wallet.address.toLowerCase() === address.toLowerCase(); })) {
       return { ok: false, msg: "This wallet already exists in the account list." };
@@ -136,7 +145,7 @@ var EQX_AUTH = {
     wallets.push(wallet);
     this.saveWallets(wallets);
     this.currentGeneratedSeed = "";
-    return { ok: true, wallet: this.toSessionWallet(wallet), msg: "Created encrypted wallet: " + cleanLabel };
+    return { ok: true, wallet: this.toSessionWallet(wallet, derivedAddresses), msg: "Created encrypted wallet: " + cleanLabel };
   },
 
   recoverAccount: async function(seedPhraseInput, password) {
@@ -148,6 +157,7 @@ var EQX_AUTH = {
       return { ok: false, msg: "Password must be at least 8 characters." };
     }
     var address = this.deriveAddressFromSeed(phrase);
+    var derivedAddresses = this.deriveMultiChainAddressesFromSeed(phrase);
     var wallets = this.loadWallets();
     var existing = wallets.find(function(wallet) {
       return wallet.address.toLowerCase() === address.toLowerCase();
@@ -162,14 +172,15 @@ var EQX_AUTH = {
     this.saveWallets(wallets);
     this.failedAttempts = 0;
     this.backoffUntilMs = 0;
-    return { ok: true, wallet: this.toSessionWallet(wallet), msg: "Recovered wallet: " + wallet.label };
+    return { ok: true, wallet: this.toSessionWallet(wallet, derivedAddresses), msg: "Recovered wallet: " + wallet.label };
   },
 
-  toSessionWallet: function(wallet) {
+  toSessionWallet: function(wallet, derivedAddresses) {
     var balances = wallet.balances || {};
     return {
       label: wallet.label,
       address: wallet.address,
+      derivedAddresses: derivedAddresses || null,
       eqx: Number(balances.eqx) || 0,
       usdt: Number(balances.usdt) || 0,
       btc: Number(balances.btc) || 0,

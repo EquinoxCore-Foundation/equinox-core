@@ -632,7 +632,7 @@
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
         <div>
           <div style="font-size:16.5px; font-weight:900; color:var(--gold);">EQUINOX KEYSTORE &amp; AUTHENTICATION PORTAL</div>
-          <div style="font-size:11px; color:var(--accent-teal);">Argon2id + AES-256-GCM Keystore &bull; OS CSPRNG BIP39 &bull; Zeroize RAM Protection</div>
+          <div style="font-size:11px; color:var(--accent-teal);">PBKDF2-SHA256 (600k) + AES-256-GCM Keystore &bull; OS CSPRNG BIP39 &bull; Zeroize RAM Protection</div>
         </div>
         <button class="q-btn" id="btnCloseAuthModal" style="display:none;" onclick="document.getElementById('authOverlay').classList.add('hidden')">&#x2715; Close</button>
       </div>
@@ -2280,8 +2280,8 @@ function showAuthBanner(msg, isError) {
   b.textContent = msg;
 }
 
-function populateAuthAccountDropdownAndList() {
-  var list = EQX_AUTH.loadWallets();
+async function populateAuthAccountDropdownAndList() {
+  var list = await EQX_AUTH.loadWallets();
   var sel = document.getElementById("loginProfileSelect");
   var container = document.getElementById("savedAccountsContainer");
   if (sel) {
@@ -2383,12 +2383,12 @@ function lockWalletSessionNow() {
   showToast("Wallet Locked & RAM Zeroized");
 }
 
-function executePasswordLogin() {
+async function executePasswordLogin() {
   var addr = document.getElementById("loginProfileSelect").value;
   var pass = document.getElementById("loginPassInput").value;
   var pin = document.getElementById("loginPinInput").value.trim();
 
-  var res = EQX_AUTH.verifyLogin(addr, pass, pin);
+  var res = await EQX_AUTH.verifyLogin(addr, pass, pin);
   if (!res.ok) {
     showAuthBanner(res.msg, true);
     showToast(res.msg);
@@ -2399,35 +2399,35 @@ function executePasswordLogin() {
   showToast("Unlocked: " + res.wallet.label);
 }
 
-function completeNewRegistration() {
+async function completeNewRegistration() {
   var label = document.getElementById("regLabelInput").value;
   var pass = document.getElementById("regPassInput").value;
   var pin = document.getElementById("regPinInput").value;
   var chal = document.getElementById("regChallengeInput").value;
 
-  var res = EQX_AUTH.registerAccount(label, pass, pin, chal);
+  var res = await EQX_AUTH.registerAccount(label, pass, pin, chal);
   if (!res.ok) {
     showAuthBanner(res.msg, true);
     showToast(res.msg);
     return;
   }
-  populateAuthAccountDropdownAndList();
+  await populateAuthAccountDropdownAndList();
   applyAuthenticatedWalletToState(res.wallet);
   showToast("Created New Account: " + res.wallet.label);
 }
 
-function executeSeedRecoveryLogin() {
+async function executeSeedRecoveryLogin() {
   var seed = document.getElementById("recSeedInput").value;
   var pass = document.getElementById("recPassInput").value;
   var pin = document.getElementById("recPinInput").value;
 
-  var res = EQX_AUTH.recoverAccount(seed, pass, pin);
+  var res = await EQX_AUTH.recoverAccount(seed, pass, pin);
   if (!res.ok) {
     showAuthBanner(res.msg, true);
     showToast(res.msg);
     return;
   }
-  populateAuthAccountDropdownAndList();
+  await populateAuthAccountDropdownAndList();
   applyAuthenticatedWalletToState(res.wallet);
   showToast(res.msg);
 }

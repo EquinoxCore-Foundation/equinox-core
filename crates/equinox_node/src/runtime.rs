@@ -25,7 +25,7 @@ use equinox_storage::engine::UtxoStorageEngine;
 use equinox_storage::types::{OutPoint, UtxoEntry, WriteBatch};
 use sha2::{Digest, Sha256};
 
-use crate::block::FullBlock;
+use crate::block::{compute_tx_merkle_root, has_duplicate_txs, FullBlock};
 use crate::genesis::{
     build_mainnet_genesis_batch, public_testnet_genesis_vault_spec, to_hex,
     DEVELOPER_VAULT_ATOMIC, FOUNDER_VAULT_ATOMIC, LIQUIDITY_VAULT_ATOMIC, MARKETING_VAULT_ATOMIC,
@@ -493,8 +493,10 @@ impl NodeState {
         height: u64,
         prev_hash: [u8; 32],
         state_root: [u8; 32],
+        merkle_root: [u8; 32],
         nonce: u64,
         timestamp: u64,
+        txs: Vec<SignedTransaction>,
     ) -> Result<(BlockSummary, FullBlock), String> {
         if height != self.storage.tip_height().saturating_add(1)
             || prev_hash != self.storage.tip_hash()
@@ -503,15 +505,15 @@ impl NodeState {
             return Err("Stale mining template (tip advanced during mining)".to_string());
         }
 
-        let selected = self.mempool.select_for_block(50);
         let full_block = FullBlock {
             height,
             prev_hash,
             state_root,
+            merkle_root,
             miner_h160: self.miner_h160,
             timestamp,
             nonce,
-            txs: selected.into_iter().map(|e| e.tx).collect(),
+            txs,
         };
         self.apply_verified_block(full_block)
     }
@@ -548,6 +550,12 @@ impl NodeState {
         }
         if block.state_root != self.storage.compute_state_root() {
             return Err("Block pre-state_root mismatch".to_string());
+        }
+        if !block.txs.is_empty() && has_duplicate_txs(&block.txs) {
+            return Err("Block contains duplicate transactions".to_string());
+        }
+        if block.merkle_root != compute_tx_merkle_root(&block.txs) {
+            return Err("Block merkle_root does not match transactions".to_string());
         }
 
         let mut recent_timestamps: Vec<u64> = self
@@ -812,6 +820,7 @@ mod tests {
             height: 1,
             prev_hash: [0x11u8; 32],
             state_root: [0x22u8; 32],
+            merkle_root: compute_tx_merkle_root(&[]),
             miner_h160: [0x33u8; 20],
             timestamp: 1_700_000_001,
             nonce: 42,
@@ -821,6 +830,7 @@ mod tests {
             height: 2,
             prev_hash: [0x44u8; 32],
             state_root: [0x55u8; 32],
+            merkle_root: compute_tx_merkle_root(&[]),
             miner_h160: [0x33u8; 20],
             timestamp: 1_700_000_031,
             nonce: 99,
@@ -887,6 +897,7 @@ mod tests {
             height: 1,
             prev_hash,
             state_root,
+            merkle_root: compute_tx_merkle_root(&[]),
             miner_h160: state.miner_h160,
             timestamp: genesis_ts,
             nonce: 0,
@@ -903,6 +914,7 @@ mod tests {
             height: 1,
             prev_hash,
             state_root,
+            merkle_root: compute_tx_merkle_root(&[]),
             miner_h160: state.miner_h160,
             timestamp: now_secs() + equinox_consensus::MAX_FUTURE_BLOCK_TIME_SECS + 60,
             nonce: 0,
@@ -920,5 +932,92 @@ mod tests {
 
         let _ = std::fs::remove_file(&wal);
         let _ = std::fs::remove_file(wal.with_extension("blocks"));
+    }
+
+    #[test]
+    fn test_merkle_root_tampered_or_stripped_tx_rejected_without_consensus_split() {
+        use crate::miner::mine_one_block;
+        use crate::tx::TxOutput;
+        use equinox_crypto::address::hash160;
+        use std::sync::atomic::AtomicBool;
+
+        let ts = now_millis();
+        let wal_miner = std::env::temp_dir().join(format!("eqx_merkle_miner_{}.wal", ts));
+        let wal_peer = std::env::temp_dir().join(format!("eqx_merkle_peer_{}.wal", ts));
+        let _ = std::fs::remove_file(&wal_miner);
+        let _ = std::fs::remove_file(wal_miner.with_extension("blocks"));
+        let _ = std::fs::remove_file(&wal_peer);
+        let _ = std::fs::remove_file(wal_peer.with_extension("blocks"));
+
+        let miner_seed = SecretSeed::generate();
+        let miner_addr = encode_mainnet_address(&miner_seed.public_key_bytes());
+        let recipient_seed = SecretSeed::generate();
+        let recipient_h160 = hash160(&recipient_seed.public_key_bytes());
+
+        let node_miner = Arc::new(Mutex::new(
+            NodeState::bootstrap(NetworkMode::Testnet, &wal_miner, Some(miner_addr.clone())).unwrap(),
+        ));
+        let mut node_peer =
+            NodeState::bootstrap(NetworkMode::Testnet, &wal_peer, Some(miner_addr)).unwrap();
+        let shutdown = AtomicBool::new(false);
+
+        // Mine block #1 to mint spendable coinbase UTXO for miner_seed, sync to peer
+        let (_, block1, _) = mine_one_block(&node_miner, &shutdown).unwrap().unwrap();
+        assert!(node_peer.apply_synced_block(block1).unwrap().is_some());
+
+        // Spend block #1 coinbase UTXO in block #2
+        let (coinbase_op, coinbase_val) = {
+            let st = node_miner.lock().unwrap();
+            st.utxos_for_hash160(&st.miner_h160)[0]
+        };
+        let fee = DEFAULT_MIN_FEE_ATOMIC;
+        let send_val = coinbase_val - fee;
+        let tx = SignedTransaction::sign_transfer(
+            &miner_seed,
+            NetworkMode::Testnet.chain_id(),
+            vec![coinbase_op],
+            vec![TxOutput::p2pkh(send_val, recipient_h160)],
+        )
+        .unwrap();
+        node_miner.lock().unwrap().submit_transaction(tx).unwrap();
+
+        let (_, block2, _) = mine_one_block(&node_miner, &shutdown).unwrap().unwrap();
+        assert_eq!(block2.txs.len(), 1);
+        assert_eq!(block2.merkle_root, compute_tx_merkle_root(&block2.txs));
+
+        // 1. Stripping the transaction from block #2 must be rejected on merkle_root check
+        let mut stripped_block = block2.clone();
+        stripped_block.txs.clear();
+        let err_stripped = node_peer.apply_synced_block(stripped_block).unwrap_err();
+        assert!(err_stripped.contains("merkle_root"), "{}", err_stripped);
+        assert_eq!(node_peer.storage.tip_height(), 1);
+
+        // 2. Modifying the transaction inside block #2 must be rejected on merkle_root check
+        let mut modified_block = block2.clone();
+        modified_block.txs[0].outputs[0].value_atomic = send_val.saturating_sub(1);
+        let err_modified = node_peer.apply_synced_block(modified_block).unwrap_err();
+        assert!(err_modified.contains("merkle_root"), "{}", err_modified);
+        assert_eq!(node_peer.storage.tip_height(), 1);
+
+        // 3. Recomputing merkle_root after stripping tx without re-mining must fail PoW
+        let mut recomputed_block = block2.clone();
+        recomputed_block.txs.clear();
+        recomputed_block.merkle_root = compute_tx_merkle_root(&recomputed_block.txs);
+        let err_pow = node_peer.apply_synced_block(recomputed_block).unwrap_err();
+        assert!(err_pow.contains("Proof-of-Work"), "{}", err_pow);
+        assert_eq!(node_peer.storage.tip_height(), 1);
+
+        // 4. Applying the original intact block #2 succeeds with identical state_root (no split)
+        assert!(node_peer.apply_synced_block(block2).unwrap().is_some());
+        assert_eq!(node_peer.storage.tip_height(), 2);
+        assert_eq!(
+            node_miner.lock().unwrap().storage.compute_state_root(),
+            node_peer.storage.compute_state_root()
+        );
+
+        let _ = std::fs::remove_file(&wal_miner);
+        let _ = std::fs::remove_file(wal_miner.with_extension("blocks"));
+        let _ = std::fs::remove_file(&wal_peer);
+        let _ = std::fs::remove_file(wal_peer.with_extension("blocks"));
     }
 }

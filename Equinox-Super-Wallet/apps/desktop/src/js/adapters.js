@@ -71,21 +71,6 @@ var EQX_ADAPTERS = {
     };
   },
 
-  // Derives user-friendly TON address (UQ...) alongside EQX, EVM, BTC, SOL & TRON
-  deriveTonAddress: function(eqxAddress) {
-    var clean = (eqxAddress || "Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx").trim();
-    var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    var digest = (typeof EQX_QR !== "undefined" && EQX_QR.sha256dBytes)
-      ? EQX_QR.sha256dBytes("EQX_TON_V4R2:" + clean)
-      : new Uint8Array(32);
-    var out = "UQ";
-    for (var i = 0; i < 46; i++) {
-      var b = digest[i % 32] ^ ((i * 37 + clean.charCodeAt(i % clean.length)) & 0xff);
-      out += chars[b % 64];
-    }
-    return out;
-  },
-
   // Injects TON, Polygon, Arbitrum, TRON, Solana, BTC, ETH, BNB & EQX into all UI dropdowns and CHAIN_MATRIX
   mountMultiChainExpansion: function() {
     var self = this;
@@ -96,18 +81,7 @@ var EQX_ADAPTERS = {
       if (typeof S.tonPrice !== "number") S.tonPrice = 5.45;
     }
 
-    // 2. Extend EQX_QR.deriveAccountAddresses to include TON_MAINNET
-    if (typeof EQX_QR !== "undefined" && !EQX_QR._tonWrapped) {
-      var origDerive = EQX_QR.deriveAccountAddresses.bind(EQX_QR);
-      EQX_QR.deriveAccountAddresses = function(eqxAddress) {
-        var res = origDerive(eqxAddress);
-        res.TON_MAINNET = self.deriveTonAddress(eqxAddress);
-        return res;
-      };
-      EQX_QR._tonWrapped = true;
-    }
-
-    // 3. Register TON, Arbitrum, and Polygon in PaymentEngine.Adapters
+    // 2. Register TON, Arbitrum, and Polygon in PaymentEngine.Adapters
     if (typeof PaymentEngine !== "undefined" && PaymentEngine.Adapters) {
       PaymentEngine.Adapters["TON"] = this.makeAdapter("TON", "https://toncenter.com/api/v2/jsonRPC");
       PaymentEngine.Adapters["Arbitrum"] = this.makeAdapter("Arbitrum", "https://arb1.arbitrum.io/rpc");
@@ -198,24 +172,7 @@ var EQX_ADAPTERS = {
       window._tonBalPatched = true;
     }
 
-    if (typeof onDepositChainChange === "function" && !window._tonDepPatched) {
-      var baseDepChain = onDepositChainChange;
-      onDepositChainChange = function() {
-        baseDepChain();
-        var asset = document.getElementById("depAsset").value;
-        var chainIdx = parseInt(document.getElementById("depChain").value, 10) || 0;
-        var cfg = (CHAIN_MATRIX[asset] || CHAIN_MATRIX.USDT)[chainIdx] || (CHAIN_MATRIX[asset] || CHAIN_MATRIX.USDT)[0];
-        if (cfg && cfg.chainHex === "ton") {
-          var tonAddr = self.deriveTonAddress(S.addr);
-          cfg.depAddr = tonAddr;
-          document.getElementById("depAddressBox").value = tonAddr;
-          EQX_QR.renderCanvasQR("depQrCanvas", tonAddr);
-        }
-      };
-      window._tonDepPatched = true;
-    }
-
-    // 7. Patch Swap quote & execution for TON <-> EQX and SOL <-> EQX
+    // 6. Patch Swap quote & execution for TON <-> EQX and SOL <-> EQX
     if (typeof updateSwapQuoteLive === "function" && !window._tonSwapPatched) {
       var baseSwapQuote = updateSwapQuoteLive;
       updateSwapQuoteLive = function() {

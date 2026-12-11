@@ -83,6 +83,19 @@ var EQX_WALLET_ENGINE = {
     if (typeof updateAllUI === "function") updateAllUI();
   },
 
+  resolveDepositAddressForConfig: function(cfg, derivedAddresses) {
+    if (!cfg || typeof EQX_QR === "undefined") return "";
+    var drv = EQX_QR.resolveUnlockedDepositAddresses(derivedAddresses);
+    if (!drv) return "";
+    if (cfg.chainHex === "solana") return drv.SOLANA_SPL || "";
+    if (cfg.chainHex === "btc") return drv.BTC_SEGWIT || "";
+    if (cfg.prefix === "T" || cfg.chainHex === "tron") return drv.TRON_TRC20 || "";
+    if (cfg.prefix === "E") return drv.EQX_NATIVE || "";
+    if (cfg.chainHex === "ton") return drv.TON_MAINNET || "";
+    if (cfg.prefix === "0x") return drv.EVM_SHARED || "";
+    return "";
+  },
+
   mountEquinoxCleanUI: function() {
     var fakeInp = document.getElementById("webhookTestAmtInput");
     if (fakeInp) {
@@ -122,29 +135,53 @@ window.onDepositAssetChange = function() {
 };
 
 window.onDepositChainChange = function() {
-  var asset = document.getElementById("depAsset").value;
-  var idx = parseInt(document.getElementById("depChain").value, 10) || 0;
+  var assetEl = document.getElementById("depAsset");
+  var chainEl = document.getElementById("depChain");
+  if (!assetEl || !chainEl) return;
+  var asset = assetEl.value;
+  var idx = parseInt(chainEl.value, 10) || 0;
   var list = CHAIN_MATRIX[asset] || CHAIN_MATRIX.USDT;
   var cfg = list[idx] || list[0];
-  var drv = EQX_QR.deriveAccountAddresses(S.addr);
+  var derivedSource = (typeof S !== "undefined" && S.derivedAddresses) ? S.derivedAddresses : null;
+  var activeAddr = EQX_WALLET_ENGINE.resolveDepositAddressForConfig(cfg, derivedSource);
 
-  var activeAddr = drv.EVM_SHARED;
-  if (cfg.chainHex === "solana") activeAddr = drv.SOLANA_SPL;
-  else if (cfg.chainHex === "btc") activeAddr = drv.BTC_SEGWIT;
-  else if (cfg.prefix === "T" || cfg.chainHex === "tron") activeAddr = drv.TRON_TRC20;
-  else if (cfg.prefix === "E") activeAddr = drv.EQX_NATIVE;
-  else if (cfg.chainHex === "ton" && drv.TON_MAINNET) activeAddr = drv.TON_MAINNET;
-
-  cfg.depAddr = activeAddr;
   var titleEl = document.getElementById("depVaultTitle");
   var addrBox = document.getElementById("depAddressBox");
   var rpcLbl = document.getElementById("depRpcEndpointLabel");
   var minEl = document.getElementById("depMinAmtInfo");
   var confEl = document.getElementById("depConfInfo");
   var contractEl = document.getElementById("depMinNotice");
+  var tabBtnDep = document.getElementById("tabBtnDep");
 
+  if (!activeAddr) {
+    cfg.depAddr = "";
+    if (titleEl) {
+      titleEl.textContent = "Deposit Unavailable (" + asset + " \u2014 " + cfg.id + "): Unlock Wallet to Derive Keys";
+    }
+    if (addrBox) {
+      addrBox.value = "";
+      addrBox.placeholder = "Wallet locked or external chain key not derived";
+      addrBox.disabled = true;
+    }
+    if (tabBtnDep) tabBtnDep.disabled = true;
+    if (rpcLbl) rpcLbl.textContent = "Locked / Key Not Derived";
+    if (minEl) minEl.textContent = cfg.minDep || ("1.00 " + asset);
+    if (confEl) confEl.textContent = (cfg.reqConf || 15) + " Block Confirmations";
+    if (contractEl) contractEl.textContent = "External chain deposit disabled until wallet unlock";
+    if (typeof EQX_QR !== "undefined" && typeof EQX_QR.clearCanvasQR === "function") {
+      EQX_QR.clearCanvasQR("depQrCanvas");
+    }
+    return;
+  }
+
+  cfg.depAddr = activeAddr;
+  if (addrBox) {
+    addrBox.disabled = false;
+    addrBox.placeholder = "";
+    addrBox.value = activeAddr;
+  }
+  if (tabBtnDep) tabBtnDep.disabled = false;
   if (titleEl) titleEl.textContent = "Equinox Self-Custody Receive Address (" + asset + " \u2014 " + cfg.id + "):";
-  if (addrBox) addrBox.value = activeAddr;
   if (rpcLbl) rpcLbl.textContent = cfg.id + " Watcher Ready";
   if (minEl) minEl.textContent = cfg.minDep || ("1.00 " + asset);
   if (confEl) confEl.textContent = (cfg.reqConf || 15) + " Block Confirmations";
@@ -190,16 +227,7 @@ window.generateFreshRecipientAddr = function() {
   var asset = document.getElementById("wdrAsset").value;
   var idx = parseInt(document.getElementById("wdrChain").value, 10) || 0;
   var cfg = (CHAIN_MATRIX[asset] || CHAIN_MATRIX.USDT)[idx] || (CHAIN_MATRIX[asset] || CHAIN_MATRIX.USDT)[0];
-  var tag = "EQX_BOOK:" + cfg.id + ":" + Date.now();
-  var addr = cfg.verifiedRecipient;
-
-  if (cfg.prefix === "E") addr = EQX_QR.deriveValidEquinoxAddress(tag);
-  else if (cfg.prefix === "T" || cfg.chainHex === "tron") addr = EQX_QR.deriveValidTronAddress(tag);
-  else if (cfg.chainHex === "btc") addr = EQX_QR.encodeSegwitBech32("bc", 0, EQX_QR.sha256dBytes(tag).slice(0, 20));
-  else if (cfg.prefix === "0x") addr = "0x" + EQX_QR.bytesToHex(EQX_QR.sha256dBytes(tag)).substring(0, 40);
-  else if (cfg.chainHex === "solana") addr = EQX_QR.base58Encode(EQX_QR.sha256dBytes(tag));
-
-  document.getElementById("wdrDestAddr").value = addr;
+  document.getElementById("wdrDestAddr").value = cfg.verifiedRecipient || "";
   window.validateWithdrawAddressLive();
 };
 

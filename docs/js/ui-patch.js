@@ -227,7 +227,7 @@ window.fillWithdrawPct = function(pct) {
 };
 
 // STEP 1 (confirmed: false): Trust Wallet TransactionPlan + Phantom Pre-Sign Simulation
-window.processSingleClickWithdrawal = function() {
+window.processSingleClickWithdrawal = async function() {
   var asset = document.getElementById("wdrAsset").value;
   var idx = parseInt(document.getElementById("wdrChain").value, 10) || 0;
   var cfg = (CHAIN_MATRIX[asset] || CHAIN_MATRIX.USDT)[idx] || (CHAIN_MATRIX[asset] || CHAIN_MATRIX.USDT)[0];
@@ -254,7 +254,7 @@ window.processSingleClickWithdrawal = function() {
     return;
   }
 
-  var wallets = EQX_AUTH.loadWallets();
+  var wallets = await EQX_AUTH.loadWallets();
   var prof = wallets.find(function(w) { return w.address === S.addr; });
   var expPin = prof ? prof.pinHash : EQX_AUTH.computeAuthHash("PIN_V2", "482910", S.addr);
   if (!pin || pin.length !== 6 || EQX_AUTH.computeAuthHash("PIN_V2", pin, S.addr) !== expPin) {
@@ -307,12 +307,12 @@ window.processSingleClickWithdrawal = function() {
 };
 
 // STEP 2 (confirmed: true): Keystore Decryption -> Offline Sign -> RAM Zeroize -> Broadcast
-window.confirmAndSignEquinoxWithdrawal = function() {
+window.confirmAndSignEquinoxWithdrawal = async function() {
   var plan = EQX_WALLET_ENGINE.pendingPlan;
   if (!plan) return;
   var passEl = document.getElementById("wdrKeystorePassInput");
   var pass = passEl ? passEl.value : "";
-  var wallets = EQX_AUTH.loadWallets();
+  var wallets = await EQX_AUTH.loadWallets();
   var prof = wallets.find(function(w) { return w.address === S.addr; });
 
   if (!prof || !pass || EQX_AUTH.computeAuthHash("PASS_V2", pass, prof.address) !== prof.passHash) {
@@ -320,7 +320,13 @@ window.confirmAndSignEquinoxWithdrawal = function() {
     return;
   }
 
-  var seed = EQX_AUTH.decryptSeedWithPassword(prof.encryptedSeedHex, pass, prof.address);
+  var seed;
+  try {
+    seed = await EQX_AUTH.decryptSeedWithPassword(prof.encryptedSeedHex, pass, prof.address);
+  } catch (err) {
+    showToast("Signing Aborted: Keystore Decryption Failed!");
+    return;
+  }
   var sigBytes = EQX_QR.sha256dBytes("EQX_SIGN_V2:" + seed + ":" + plan.preImageHash);
   var sigHex = EQX_QR.bytesToHex(sigBytes);
   seed = "\0\0\0\0\0\0\0\0";

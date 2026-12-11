@@ -229,42 +229,45 @@ var EQX_QR = {
     return { valid: addr.length >= 26, reason: "Verified Address Format" };
   },
 
-  deriveValidEquinoxAddress: function(seedMaterial) {
-    var digest = this.sha256dBytes("EQX_HD_DERIVATION_V2:" + String(seedMaterial));
-    var payload = new Uint8Array(21);
-    payload[0] = this.EQX_VERSION_BYTE;
-    for (var i = 0; i < 20; i++) payload[i + 1] = digest[i];
-    var check = this.sha256dBytes(payload);
-    var full = new Uint8Array(25);
-    full.set(payload, 0);
-    full.set(check.slice(0, 4), 21);
-    return this.base58Encode(full);
-  },
-
-  deriveValidTronAddress: function(seedMaterial) {
-    var digest = this.sha256dBytes("EQX_TRON_TRC20:" + String(seedMaterial));
-    var payload = new Uint8Array(21);
-    payload[0] = this.TRON_VERSION_BYTE;
-    for (var i = 0; i < 20; i++) payload[i + 1] = digest[i];
-    var check = this.sha256dBytes(payload);
-    var full = new Uint8Array(25);
-    full.set(payload, 0);
-    full.set(check.slice(0, 4), 21);
-    return this.base58Encode(full);
-  },
-
-  deriveAccountAddresses: function(eqxAddress) {
-    var clean = (eqxAddress || "Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx").trim();
-    var evmDigest = this.sha256dBytes("EQX_EVM_BIP44:" + clean);
-    var solDigest = this.sha256dBytes("EQX_SOL_SPL:" + clean);
-    var btcDigest = this.sha256dBytes("EQX_BTC_BIP84:" + clean);
+  resolveUnlockedDepositAddresses: function(derivedAddresses) {
+    if (!derivedAddresses || typeof derivedAddresses !== "object") {
+      return null;
+    }
+    var evm = derivedAddresses.EVM_SHARED || derivedAddresses.eth_erc20 || "";
+    var btc = derivedAddresses.BTC_SEGWIT || derivedAddresses.btc_native_segwit || "";
+    var sol = derivedAddresses.SOLANA_SPL || derivedAddresses.sol_mainnet || "";
+    var tron = derivedAddresses.TRON_TRC20 || derivedAddresses.tron_trc20 || "";
+    var eqx = derivedAddresses.EQX_NATIVE || derivedAddresses.eqx_native || "";
+    var ton = derivedAddresses.TON_MAINNET || derivedAddresses.ton_v4r2 || "";
+    if (!evm && !btc && !sol && !tron && !eqx && !ton) {
+      return null;
+    }
     return {
-      EQX_NATIVE: clean,
-      EVM_SHARED: "0x" + this.bytesToHex(evmDigest).substring(0, 40),
-      SOLANA_SPL: this.base58Encode(solDigest),
-      TRON_TRC20: this.deriveValidTronAddress(clean),
-      BTC_SEGWIT: this.encodeSegwitBech32("bc", 0, btcDigest.slice(0, 20))
+      EQX_NATIVE: eqx || null,
+      EVM_SHARED: evm || null,
+      SOLANA_SPL: sol || null,
+      TRON_TRC20: tron || null,
+      BTC_SEGWIT: btc || null,
+      TON_MAINNET: ton || null
     };
+  },
+
+  deriveAccountAddresses: function(walletOrDerived) {
+    // Public address strings must NEVER be hashed into external deposit addresses.
+    // Only pre-derived BIP-32/44/84 & SLIP-0010 addresses from an unlocked wallet are accepted.
+    if (typeof walletOrDerived === "string") {
+      return null;
+    }
+    return this.resolveUnlockedDepositAddresses(walletOrDerived);
+  },
+
+  clearCanvasQR: function(canvasId) {
+    var canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+    var ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.fillStyle = "#0d1522";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
   },
 
   renderCanvasQR: function(canvasId, textData) {

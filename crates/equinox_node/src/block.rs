@@ -1,11 +1,72 @@
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
+
 use argon2::{Algorithm, Argon2, Params, Version};
+use sha2::{Digest, Sha256};
 
 use crate::tx::SignedTransaction;
 
 pub const MAX_BLOCK_TXS: usize = 500;
 pub const MAX_SINGLE_TX_BYTES: usize = 60_000;
+const MERKLE_INTERNAL_NODE_TAG: u8 = 0x01;
+
+#[inline]
+fn sha256d(data: &[u8]) -> [u8; 32] {
+    let first = Sha256::digest(data);
+    Sha256::digest(&first).into()
+}
+
+#[inline]
+fn hash_merkle_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut combined = [0u8; 65];
+    combined[0] = MERKLE_INTERNAL_NODE_TAG;
+    combined[1..33].copy_from_slice(left);
+    combined[33..65].copy_from_slice(right);
+    sha256d(&combined)
+}
+
+/// Returns `true` if two or more transactions in `txs` share the same `txid` (CVE-2012-2459 guard).
+pub fn has_duplicate_txs(txs: &[SignedTransaction]) -> bool {
+    let mut seen = HashSet::with_capacity(txs.len());
+    for tx in txs {
+        if !seen.insert(tx.txid()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes the canonical domain-separated double-SHA256 Merkle root of block transactions,
+/// matching `src/primitives/block.rs` (`compute_merkle_root`).
+pub fn compute_tx_merkle_root(txs: &[SignedTransaction]) -> [u8; 32] {
+    if txs.is_empty() {
+        return [0u8; 32];
+    }
+    let tx_hashes: Vec<[u8; 32]> = txs.iter().map(|tx| tx.txid()).collect();
+    let mut seen = HashSet::with_capacity(tx_hashes.len());
+    for h in &tx_hashes {
+        if !seen.insert(*h) {
+            return [0u8; 32];
+        }
+    }
+    if tx_hashes.len() == 1 {
+        return tx_hashes[0];
+    }
+
+    let mut current_level = tx_hashes;
+    while current_level.len() > 1 {
+        if current_level.len() % 2 != 0 {
+            let last = *current_level.last().unwrap();
+            current_level.push(last);
+        }
+        current_level = current_level
+            .chunks(2)
+            .map(|pair| hash_merkle_pair(&pair[0], &pair[1]))
+            .collect();
+    }
+    current_level[0]
+}
 
 /// Memory-hard ASIC-resistant PoW parameters:
 /// - Live Testnet/Mainnet: 16 MiB RAM per hash (blocks SHA-256 ASICs completely)
@@ -23,15 +84,17 @@ pub fn compute_header_pow_hash(
     height: u64,
     prev_hash: &[u8; 32],
     state_root: &[u8; 32],
+    merkle_root: &[u8; 32],
     miner_h160: &[u8; 20],
     timestamp: u64,
     nonce: u64,
 ) -> [u8; 32] {
-    let mut header_bytes = Vec::with_capacity(127);
+    let mut header_bytes = Vec::with_capacity(159);
     header_bytes.extend_from_slice(b"EQX_ARGON2ID_POW_V2");
     header_bytes.extend_from_slice(&height.to_le_bytes());
     header_bytes.extend_from_slice(prev_hash);
     header_bytes.extend_from_slice(state_root);
+    header_bytes.extend_from_slice(merkle_root);
     header_bytes.extend_from_slice(miner_h160);
     header_bytes.extend_from_slice(&timestamp.to_le_bytes());
     header_bytes.extend_from_slice(&nonce.to_le_bytes());
@@ -52,6 +115,7 @@ pub struct FullBlock {
     pub height: u64,
     pub prev_hash: [u8; 32],
     pub state_root: [u8; 32],
+    pub merkle_root: [u8; 32],
     pub miner_h160: [u8; 20],
     pub timestamp: u64,
     pub nonce: u64,
@@ -64,6 +128,7 @@ impl FullBlock {
             self.height,
             &self.prev_hash,
             &self.state_root,
+            &self.merkle_root,
             &self.miner_h160,
             self.timestamp,
             self.nonce,
@@ -71,10 +136,11 @@ impl FullBlock {
     }
 
     pub fn encode_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(110 + self.txs.len() * 220);
+        let mut buf = Vec::with_capacity(142 + self.txs.len() * 220);
         buf.extend_from_slice(&self.height.to_le_bytes());
         buf.extend_from_slice(&self.prev_hash);
         buf.extend_from_slice(&self.state_root);
+        buf.extend_from_slice(&self.merkle_root);
         buf.extend_from_slice(&self.miner_h160);
         buf.extend_from_slice(&self.timestamp.to_le_bytes());
         buf.extend_from_slice(&self.nonce.to_le_bytes());
@@ -88,21 +154,22 @@ impl FullBlock {
     }
 
     pub fn decode_bytes(raw: &[u8]) -> Result<Self, String> {
-        if raw.len() < 110 {
+        if raw.len() < 142 {
             return Err("Block payload too short".to_string());
         }
         let height = u64::from_le_bytes(raw[0..8].try_into().unwrap());
         let prev_hash: [u8; 32] = raw[8..40].try_into().unwrap();
         let state_root: [u8; 32] = raw[40..72].try_into().unwrap();
-        let miner_h160: [u8; 20] = raw[72..92].try_into().unwrap();
-        let timestamp = u64::from_le_bytes(raw[92..100].try_into().unwrap());
-        let nonce = u64::from_le_bytes(raw[100..108].try_into().unwrap());
-        let tx_count = u16::from_le_bytes([raw[108], raw[109]]) as usize;
+        let merkle_root: [u8; 32] = raw[72..104].try_into().unwrap();
+        let miner_h160: [u8; 20] = raw[104..124].try_into().unwrap();
+        let timestamp = u64::from_le_bytes(raw[124..132].try_into().unwrap());
+        let nonce = u64::from_le_bytes(raw[132..140].try_into().unwrap());
+        let tx_count = u16::from_le_bytes([raw[140], raw[141]]) as usize;
         if tx_count > MAX_BLOCK_TXS {
             return Err("Block transaction count exceeds limit".to_string());
         }
 
-        let mut offset = 110usize;
+        let mut offset = 142usize;
         let mut txs = Vec::with_capacity(tx_count);
         for _ in 0..tx_count {
             if raw.len() < offset + 4 {
@@ -125,6 +192,7 @@ impl FullBlock {
             height,
             prev_hash,
             state_root,
+            merkle_root,
             miner_h160,
             timestamp,
             nonce,
@@ -141,13 +209,17 @@ mod tests {
     fn test_argon2id_pow_determinism_and_avalanche() {
         let prev = [0x11u8; 32];
         let root = [0x22u8; 32];
+        let merkle = [0x44u8; 32];
+        let merkle_alt = [0x55u8; 32];
         let miner = [0x33u8; 20];
 
-        let h1 = compute_header_pow_hash(1, &prev, &root, &miner, 1_795_000_015, 42);
-        let h2 = compute_header_pow_hash(1, &prev, &root, &miner, 1_795_000_015, 42);
-        let h3 = compute_header_pow_hash(1, &prev, &root, &miner, 1_795_000_015, 43);
+        let h1 = compute_header_pow_hash(1, &prev, &root, &merkle, &miner, 1_795_000_015, 42);
+        let h2 = compute_header_pow_hash(1, &prev, &root, &merkle, &miner, 1_795_000_015, 42);
+        let h3 = compute_header_pow_hash(1, &prev, &root, &merkle, &miner, 1_795_000_015, 43);
+        let h4 = compute_header_pow_hash(1, &prev, &root, &merkle_alt, &miner, 1_795_000_015, 42);
 
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
+        assert_ne!(h1, h4);
     }
 }

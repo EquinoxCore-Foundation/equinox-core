@@ -2106,17 +2106,39 @@ onDepositChainChange = function() {
   var asset = document.getElementById("depAsset").value;
   var chainIdx = parseInt(document.getElementById("depChain").value, 10) || 0;
   var cfg = (CHAIN_MATRIX[asset] || CHAIN_MATRIX.USDT)[chainIdx] || CHAIN_MATRIX[asset][0];
-  var derived = EQX_QR.deriveAccountAddresses(S.addr);
+  var derived = EQX_QR.resolveUnlockedDepositAddresses(S.derivedAddresses);
 
-  var activeDepAddr = derived.EVM_SHARED;
-  if (cfg.chainHex === "solana") activeDepAddr = derived.SOLANA_SPL;
-  else if (cfg.chainHex === "btc") activeDepAddr = derived.BTC_SEGWIT;
-  else if (cfg.prefix === "T") activeDepAddr = derived.TRON_TRC20;
-  else if (cfg.prefix === "E") activeDepAddr = derived.EQX_NATIVE;
+  var activeDepAddr = "";
+  if (derived) {
+    if (cfg.chainHex === "solana") activeDepAddr = derived.SOLANA_SPL || "";
+    else if (cfg.chainHex === "btc") activeDepAddr = derived.BTC_SEGWIT || "";
+    else if (cfg.prefix === "T" || cfg.chainHex === "tron") activeDepAddr = derived.TRON_TRC20 || "";
+    else if (cfg.prefix === "E") activeDepAddr = derived.EQX_NATIVE || "";
+    else if (cfg.chainHex === "ton") activeDepAddr = derived.TON_MAINNET || "";
+    else if (cfg.prefix === "0x") activeDepAddr = derived.EVM_SHARED || "";
+  }
 
   cfg.depAddr = activeDepAddr;
+  var addrBox = document.getElementById("depAddressBox");
+  var tabBtnDep = document.getElementById("tabBtnDep");
+  if (!activeDepAddr) {
+    document.getElementById("depVaultTitle").textContent = "Deposit Unavailable (" + asset + " - " + cfg.id + "): Unlock Wallet";
+    if (addrBox) {
+      addrBox.value = "";
+      addrBox.disabled = true;
+    }
+    if (tabBtnDep) tabBtnDep.disabled = true;
+    document.getElementById("depRpcEndpointLabel").textContent = "Locked / Key Not Derived";
+    if (typeof EQX_QR.clearCanvasQR === "function") EQX_QR.clearCanvasQR("depQrCanvas");
+    return;
+  }
+
+  if (addrBox) {
+    addrBox.disabled = false;
+    addrBox.value = activeDepAddr;
+  }
+  if (tabBtnDep) tabBtnDep.disabled = false;
   document.getElementById("depVaultTitle").textContent = asset + " Deposit Address (" + cfg.id + "):";
-  document.getElementById("depAddressBox").value = activeDepAddr;
   document.getElementById("depRpcEndpointLabel").textContent = cfg.id + " Auto-Listener";
 
   var minEl = document.getElementById("depMinAmtInfo");
@@ -2288,6 +2310,7 @@ function refreshRegistrationSeed() {
 function applyAuthenticatedWalletToState(w) {
   S.acctName = w.label;
   S.addr = w.address;
+  S.derivedAddresses = w.derivedAddresses || null;
   S.pin2fa = "";
   S.eqx = Number(w.eqx) || 0;
   S.usdt = Number(w.usdt) || 0;
@@ -2325,8 +2348,11 @@ function openAuthModal(tabName) {
 }
 
 function lockWalletSessionNow() {
+  S.derivedAddresses = null;
+  S.addr = "";
   document.getElementById("loginPassInput").value = "";
   document.getElementById("btnCloseAuthModal").style.display = "none";
+  onDepositAssetChange();
   openAuthModal("login");
   showAuthBanner("Wallet Locked & RAM Key Material Zeroized. Authenticate to continue.", false);
   showToast("Wallet Locked & RAM Zeroized");

@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use equinox_consensus::U256;
 use equinox_network::protocol::WireMessage;
 
-use crate::block::{compute_header_pow_hash, FullBlock, POW_MEMORY_KIB};
+use crate::block::{compute_header_pow_hash, compute_tx_merkle_root, FullBlock, POW_MEMORY_KIB};
 use crate::runtime::{now_secs, BlockSummary, NodeState, PeerBroadcaster, SharedNode};
+use crate::tx::SignedTransaction;
 
 /// Mines one valid PoW block using a single worker (preserved for unit tests).
 pub fn mine_one_block(
@@ -26,13 +27,20 @@ pub fn mine_one_block_parallel(
     threads: usize,
 ) -> Result<Option<(BlockSummary, FullBlock, u64)>, String> {
     let worker_count = threads.max(1);
-    let (next_height, prev_hash, state_root, miner_h160, target, initial_ts) = {
+    let (next_height, prev_hash, state_root, merkle_root, selected_txs, miner_h160, target, initial_ts) = {
         let st = node.lock().unwrap();
         let next_h = st.storage.tip_height().saturating_add(1);
         let prev = st.storage.tip_hash();
         let root = st.storage.compute_state_root();
+        let txs: Vec<SignedTransaction> = st
+            .mempool
+            .select_for_block(50)
+            .into_iter()
+            .map(|e| e.tx)
+            .collect();
+        let merkle = compute_tx_merkle_root(&txs);
         let t = now_secs().max(st.last_block_timestamp.saturating_add(1));
-        (next_h, prev, root, st.miner_h160, st.current_target, t)
+        (next_h, prev, root, merkle, txs, st.miner_h160, st.current_target, t)
     };
 
     let start = Instant::now();
@@ -50,6 +58,7 @@ pub fn mine_one_block_parallel(
                 next_height,
                 &prev_hash,
                 &state_root,
+                &merkle_root,
                 &miner_h160,
                 ts,
                 nonce,
@@ -60,8 +69,15 @@ pub fn mine_one_block_parallel(
                 let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
                 let hashrate = hashes.saturating_mul(1_000) / elapsed_ms;
                 let mut st = node.lock().unwrap();
-                let (summary, full_block) =
-                    st.commit_mined_block(next_height, prev_hash, state_root, nonce, ts)?;
+                let (summary, full_block) = st.commit_mined_block(
+                    next_height,
+                    prev_hash,
+                    state_root,
+                    merkle_root,
+                    nonce,
+                    ts,
+                    selected_txs,
+                )?;
                 return Ok(Some((summary, full_block, hashrate)));
             }
 
@@ -102,6 +118,7 @@ pub fn mine_one_block_parallel(
                         next_height,
                         &prev_hash,
                         &state_root,
+                        &merkle_root,
                         &miner_h160,
                         ts,
                         nonce,
@@ -146,8 +163,15 @@ pub fn mine_one_block_parallel(
         .saturating_mul(1_000)
         / elapsed_ms;
     let mut st = node.lock().unwrap();
-    let (summary, full_block) =
-        st.commit_mined_block(next_height, prev_hash, state_root, win_nonce, win_ts)?;
+    let (summary, full_block) = st.commit_mined_block(
+        next_height,
+        prev_hash,
+        state_root,
+        merkle_root,
+        win_nonce,
+        win_ts,
+        selected_txs,
+    )?;
     Ok(Some((summary, full_block, hashrate)))
 }
 

@@ -3,7 +3,7 @@ name = "equinox_consensus"
 version = "1.0.0-rc1"
 edition = "2021"
 license = "MIT"
-description = "Zero-floating-point deterministic ASERT3-2d PoW, 120-year emission, and BFT finality engine for Equinox Core (EQX)."
+description = "Zero-floating-point deterministic ASERT3-2d PoW, 120-year emission, and 10-block confirmation depth finality checkpoint engine for Equinox Core (EQX)."
 
 [dependencies]
 

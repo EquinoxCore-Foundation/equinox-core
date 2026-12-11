@@ -47,7 +47,7 @@ var EQX_DECENTRALIZED_GATEWAY = {
     }
 
     try {
-      // Query local Equinox Core L1 or Multi-Chain RPC for absolute finality proof
+      // Query local Equinox Core L1 or Multi-Chain RPC for 10-block confirmation depth finality proof
       var rpcRes = await fetch("http://127.0.0.1:18545", {
         method: "POST",
         headers: { "Content-Type": "application/json" },

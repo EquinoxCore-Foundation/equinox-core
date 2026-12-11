@@ -108,6 +108,14 @@ impl ConnectionSlotManager {
         self.seq
     }
 
+    pub fn can_add_outbound(&self, addr: &SocketAddr) -> Result<(), NetworkError> {
+        if self.outbound.contains(addr) || self.outbound.len() < self.max_outbound {
+            Ok(())
+        } else {
+            Err(NetworkError::SlotLimitReached)
+        }
+    }
+
     pub fn add_outbound(&mut self, addr: SocketAddr, is_anchor: bool) -> Result<(), NetworkError> {
         if self.outbound.contains(&addr) {
             return Ok(());

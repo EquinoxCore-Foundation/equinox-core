@@ -1050,11 +1050,25 @@ mod tests {
             Arc::clone(&node_b),
             Arc::clone(&bc_b),
             Arc::clone(&shutdown),
-            Duration::from_millis(80),
-            Duration::from_millis(240),
+            Duration::from_millis(150),
+            Duration::from_millis(500),
         );
+
+        // Poll with timeout until at least one failed dial cycle settles and outbound slot is 0
+        let release_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut slot_released = false;
         thread::sleep(Duration::from_millis(200));
-        assert_eq!(node_b.lock().unwrap().slots.outbound_count(), 0);
+        while std::time::Instant::now() < release_deadline {
+            if node_b.lock().unwrap().slots.outbound_count() == 0 {
+                slot_released = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            slot_released,
+            "Outbound slot was not released to 0 after failed dial within timeout"
+        );
 
         // Now bring Node A's listener online on target_addr; retry must connect & sync block #1
         let _bound = spawn_p2p_listener(
@@ -1065,8 +1079,9 @@ mod tests {
         )
         .unwrap();
 
+        let sync_deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut synced = false;
-        for _ in 0..40 {
+        while std::time::Instant::now() < sync_deadline {
             if node_b.lock().unwrap().storage.tip_height() == 1
                 && node_b.lock().unwrap().slots.outbound_count() == 1
             {

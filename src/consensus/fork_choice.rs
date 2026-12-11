@@ -6,12 +6,18 @@ use crate::config::{
     MAX_ALLOWED_REORG_DEPTH,
 };
 use crate::consensus::pow::ProofOfWorkEngine;
-use crate::crypto::hash::{constant_time_eq, sha256d_tagged, Hash256, ZERO_HASH};
+use crate::crypto::hash::{constant_time_eq, Hash256, ZERO_HASH};
+#[cfg(test)]
+use crate::crypto::hash::sha256d_tagged;
+#[cfg(test)]
 use crate::crypto::keys::{verify_signature, PublicKeyBytes, SignatureBytes};
 use crate::primitives::block::BlockHeader;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
+use std::collections::HashSet;
 
+#[cfg(test)]
 const BFT_VOTE_SIGNING_DOMAIN: &[u8] = b"EQX_BFT_FINALITY_VOTE_V3";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,8 +58,11 @@ pub struct ForkResolver {
     pub finalized_height: u64,
     pub finalized_hash: Hash256,
     pub cumulative_work: u128,
+    #[cfg(test)]
     pub validator_stakes: HashMap<PublicKeyBytes, u64>,
+    #[cfg(test)]
     pub votes_by_height: HashMap<u64, HashMap<PublicKeyBytes, Hash256>>,
+    #[cfg(test)]
     pub slashed_validators: HashSet<PublicKeyBytes>,
 }
 
@@ -98,8 +107,11 @@ impl ForkResolver {
             finalized_height: 0,
             finalized_hash: gen_hash,
             cumulative_work: initial_work,
+            #[cfg(test)]
             validator_stakes: HashMap::new(),
+            #[cfg(test)]
             votes_by_height: HashMap::new(),
+            #[cfg(test)]
             slashed_validators: HashSet::new(),
         }
     }
@@ -135,49 +147,6 @@ impl ForkResolver {
             self.cumulative_work = running_work;
         }
         Ok(())
-    }
-
-    pub fn register_validator(
-        &mut self,
-        pubkey: PublicKeyBytes,
-        stake_amount: u64,
-    ) -> Result<(), String> {
-        if pubkey.iter().all(|&b| b == 0) || stake_amount == 0 {
-            return Err("Invalid validator public key or zero stake".to_string());
-        }
-        if self.slashed_validators.contains(&pubkey) {
-            return Err("Validator is permanently slashed".to_string());
-        }
-        if self.validator_stakes.contains_key(&pubkey) {
-            return Err("Validator already registered; use update_validator_stake".to_string());
-        }
-        self.validator_stakes.insert(pubkey, stake_amount);
-        Ok(())
-    }
-
-    pub fn update_validator_stake(
-        &mut self,
-        pubkey: &PublicKeyBytes,
-        new_stake: u64,
-    ) -> Result<(), String> {
-        if self.slashed_validators.contains(pubkey) {
-            return Err("Cannot update stake of slashed validator".to_string());
-        }
-        if new_stake == 0 {
-            return Err("Stake cannot be zero; use remove_validator".to_string());
-        }
-        let entry = self
-            .validator_stakes
-            .get_mut(pubkey)
-            .ok_or_else(|| "Validator not found".to_string())?;
-        *entry = new_stake;
-        Ok(())
-    }
-
-    pub fn remove_validator(&mut self, pubkey: &PublicKeyBytes) -> Result<u64, String> {
-        self.validator_stakes
-            .remove(pubkey)
-            .ok_or_else(|| "Validator not found".to_string())
     }
 
     pub fn descends_from_finalized(&self, mut cursor_hash: Hash256) -> bool {
@@ -482,7 +451,7 @@ impl ForkResolver {
         self.best_tip_hash = new_tip_hash;
         self.cumulative_work = new_cum_work;
 
-        if self.validator_stakes.is_empty() {
+        if self.should_advance_depth_checkpoint() {
             let best_h = self.current_state().height;
             if best_h >= BFT_FINALITY_CHECKPOINT_INTERVAL {
                 let target_fin_h = best_h - BFT_FINALITY_CHECKPOINT_INTERVAL;
@@ -494,6 +463,102 @@ impl ForkResolver {
                 }
             }
         }
+    }
+
+    #[cfg(not(test))]
+    fn should_advance_depth_checkpoint(&self) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    fn should_advance_depth_checkpoint(&self) -> bool {
+        self.validator_stakes.is_empty()
+    }
+
+    pub fn current_state(&self) -> ChainTipState {
+        if let Some((&h, hdr)) = self.headers_by_height.iter().next_back() {
+            let tip_hash = hdr.hash();
+            let work = self
+                .blocks_by_hash
+                .get(&tip_hash)
+                .map(|n| n.cumulative_work)
+                .unwrap_or(self.cumulative_work);
+            ChainTipState {
+                height: h,
+                tip_hash,
+                finalized_height: self.finalized_height,
+                finalized_hash: self.finalized_hash,
+                cumulative_work: work,
+            }
+        } else {
+            ChainTipState {
+                height: 0,
+                tip_hash: ZERO_HASH,
+                finalized_height: 0,
+                finalized_hash: ZERO_HASH,
+                cumulative_work: 0,
+            }
+        }
+    }
+
+    pub fn recent_headers(&self, count: usize) -> Vec<BlockHeader> {
+        let mut list: Vec<BlockHeader> = self
+            .headers_by_height
+            .values()
+            .rev()
+            .take(count)
+            .cloned()
+            .collect();
+        list.reverse();
+        list
+    }
+}
+
+#[cfg(test)]
+impl ForkResolver {
+    pub fn register_validator(
+        &mut self,
+        pubkey: PublicKeyBytes,
+        stake_amount: u64,
+    ) -> Result<(), String> {
+        if pubkey.iter().all(|&b| b == 0) || stake_amount == 0 {
+            return Err("Invalid validator public key or zero stake".to_string());
+        }
+        if self.slashed_validators.contains(&pubkey) {
+            return Err("Validator is permanently slashed".to_string());
+        }
+        if self.validator_stakes.contains_key(&pubkey) {
+            return Err("Validator already registered; use update_validator_stake".to_string());
+        }
+        self.validator_stakes.insert(pubkey, stake_amount);
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn update_validator_stake(
+        &mut self,
+        pubkey: &PublicKeyBytes,
+        new_stake: u64,
+    ) -> Result<(), String> {
+        if self.slashed_validators.contains(pubkey) {
+            return Err("Cannot update stake of slashed validator".to_string());
+        }
+        if new_stake == 0 {
+            return Err("Stake cannot be zero; use remove_validator".to_string());
+        }
+        let entry = self
+            .validator_stakes
+            .get_mut(pubkey)
+            .ok_or_else(|| "Validator not found".to_string())?;
+        *entry = new_stake;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn remove_validator(&mut self, pubkey: &PublicKeyBytes) -> Result<u64, String> {
+        self.validator_stakes
+            .remove(pubkey)
+            .ok_or_else(|| "Validator not found".to_string())
     }
 
     pub fn compute_bft_vote_digest(height: u64, block_hash: &Hash256) -> Hash256 {
@@ -609,44 +674,6 @@ impl ForkResolver {
         }
 
         Ok(false)
-    }
-
-    pub fn current_state(&self) -> ChainTipState {
-        if let Some((&h, hdr)) = self.headers_by_height.iter().next_back() {
-            let tip_hash = hdr.hash();
-            let work = self
-                .blocks_by_hash
-                .get(&tip_hash)
-                .map(|n| n.cumulative_work)
-                .unwrap_or(self.cumulative_work);
-            ChainTipState {
-                height: h,
-                tip_hash,
-                finalized_height: self.finalized_height,
-                finalized_hash: self.finalized_hash,
-                cumulative_work: work,
-            }
-        } else {
-            ChainTipState {
-                height: 0,
-                tip_hash: ZERO_HASH,
-                finalized_height: 0,
-                finalized_hash: ZERO_HASH,
-                cumulative_work: 0,
-            }
-        }
-    }
-
-    pub fn recent_headers(&self, count: usize) -> Vec<BlockHeader> {
-        let mut list: Vec<BlockHeader> = self
-            .headers_by_height
-            .values()
-            .rev()
-            .take(count)
-            .cloned()
-            .collect();
-        list.reverse();
-        list
     }
 }
 

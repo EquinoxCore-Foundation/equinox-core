@@ -1,4 +1,4 @@
-﻿# ⚡ Equinox Core (`EQX`) — Layer-1 Hybrid PoW + BFT UTXO Blockchain
+﻿# ⚡ Equinox Core (`EQX`) — Layer-1 PoW UTXO Blockchain (10-Block Finality Checkpoint)
 
 > ### 💻 Got a Normal Laptop or PC? Mine Free `EQX` in 1 Click (Public Testnet Live!)
 > **No expensive GPU required!** Download **`Equinox-Core-v0.2.0-Windows-x64.zip`** from our [**Official Releases**](https://github.com/EquinoxCore-Foundation/equinox-core/releases), extract it, and double-click **`Launch_Equinox.bat`**. You will start mining blocks every **15 seconds** on `Chain ID: 9333` and earn automatic **Mainnet Genesis (`Block #0`) Allocations**!
@@ -23,6 +23,7 @@ Out of the `21,000,000 EQX` hard-capped supply, `19,000,000 EQX` is strictly res
 - **Maximum Total Supply:** `21,000,000 EQX` (Hard-Capped)
 - **Atomic Decimals:** `8` (`1 EQX = 100,000,000 Atomic Units`)
 - **Target Block Time:** `15 Seconds` (`2,102,400 Blocks/Year`)
+- **Consensus & Finality:** PoW consensus with a 10-block confirmation depth finality checkpoint (`MAX_ALLOWED_REORG_DEPTH = 10`)
 - **Genesis Premine:** `2,000,000 EQX` (with 5-Year Cryptographic Block-Height Time-Lock on Owner Vault)
 - **Mineable Supply:** `19,000,000 EQX` (120-Year Smooth Decay Schedule)
 - **Cryptography:** Ed25519 Canonical Signatures, SHA-256d, RIPEMD-160 (`Base58Check`), AES-256-GCM + PBKDF2-HMAC-SHA256 (600,000 Rounds), BIP-39 (2048 Words), SLIP-0010 HD Derivation.

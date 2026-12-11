@@ -19,6 +19,7 @@ use crate::genesis::to_hex;
 use crate::runtime::{now_millis, now_secs, PeerBroadcaster, SharedNode};
 use crate::tx::SignedTransaction;
 
+pub const P2P_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 pub const P2P_VERSION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const P2P_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -600,9 +601,9 @@ pub fn spawn_outbound_peer(
     shutdown: Arc<AtomicBool>,
 ) -> Result<([u8; 32], u64), String> {
     let (prologue, chain_id, local_height) = {
-        let mut st = node.lock().unwrap();
+        let st = node.lock().unwrap();
         st.slots
-            .add_outbound(remote_addr, false)
+            .can_add_outbound(&remote_addr)
             .map_err(|_| "Outbound peer slot limit reached".to_string())?;
         (
             st.mode.noise_prologue(),
@@ -610,14 +611,21 @@ pub fn spawn_outbound_peer(
             st.storage.tip_height(),
         )
     };
-    // RAII guard ensures the outbound slot is always released if any dial/handshake step fails.
-    let mut slot_guard = SlotGuard::new(Arc::clone(&node), remote_addr);
 
-    let mut stream = TcpStream::connect_timeout(&remote_addr, Duration::from_secs(5))
+    let mut stream = TcpStream::connect_timeout(&remote_addr, P2P_CONNECT_TIMEOUT)
         .map_err(|e| format!("TCP connect {} failed: {}", remote_addr, e))?;
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    {
+        let mut st = node.lock().unwrap();
+        st.slots
+            .add_outbound(remote_addr, false)
+            .map_err(|_| "Outbound peer slot limit reached".to_string())?;
+    }
+    // RAII guard ensures the outbound slot is always released if any handshake step fails.
+    let mut slot_guard = SlotGuard::new(Arc::clone(&node), remote_addr);
 
     let key = NodeStaticKey::generate().map_err(|_| "Keygen failed".to_string())?;
     let mut hs = NoiseHandshake::new_initiator(&key, prologue)

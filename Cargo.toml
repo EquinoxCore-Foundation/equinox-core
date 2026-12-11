@@ -3,7 +3,7 @@ name = "equinox-core"
 version = "1.0.0"
 edition = "2021"
 authors = ["Equinox Core Protocol Engineering"]
-description = "Equinox (EQX) Audit-Grade Layer-1 Hybrid PoW/BFT UTXO Blockchain Core"
+description = "Equinox (EQX) Audit-Grade Layer-1 PoW UTXO Blockchain Core (10-Block Confirmation Depth Finality Checkpoint)"
 
 # কার্গো যাতে E:\ ড্রাইভের বাইরে গিয়ে ভুল Cargo.toml না খোঁজে (Screenshot 71 ফিক্স)
 [workspace]

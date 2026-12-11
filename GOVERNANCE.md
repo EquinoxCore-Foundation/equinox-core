@@ -9,7 +9,7 @@ Anyone in the global community can propose protocol upgrades, consensus optimiza
 1. **Drafting:** Submit a PR with deterministic Rust code (`#![forbid(unsafe_code)]`).
 2. **Automated CI Audit:** All 64+ cryptographic and consensus unit tests (`cargo test`) must pass with zero warnings.
 3. **Peer Review:** Requires approval from at least **2 Core Maintainers** before merging into `main`.
-4. **Miner & Node Consensus:** Major consensus changes require adoption by >51% of active PoW hashpower and BFT validator nodes.
+4. **Miner & Node Consensus:** Major consensus changes require adoption by >51% of active PoW hashpower under Equinox's PoW consensus with a 10-block confirmation depth finality checkpoint.
 
 ---
 

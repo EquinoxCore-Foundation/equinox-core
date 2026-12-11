@@ -6,6 +6,11 @@ use revm::{
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// Maximum gas limit permitted for EVM contract deployments and calls.
+pub const MAX_EVM_DEPLOY_GAS_LIMIT: u64 = 1_000_000;
+/// Maximum EVM contract bytecode size (24,576 bytes) per EIP-170.
+pub const MAX_EVM_BYTECODE_SIZE: usize = 24_576;
+
 /// A single journal entry capturing an EVM state mutation for deterministic replay.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EvmJournalEntry {
@@ -49,6 +54,19 @@ impl EquinoxEvmEngine {
         init_bytecode: Vec<u8>,
         gas_limit: u64,
     ) -> Result<(Address, u64), String> {
+        if gas_limit == 0 || gas_limit > MAX_EVM_DEPLOY_GAS_LIMIT {
+            return Err(format!(
+                "Invalid deploy gas_limit {}: must be between 1 and {}",
+                gas_limit, MAX_EVM_DEPLOY_GAS_LIMIT
+            ));
+        }
+        if init_bytecode.is_empty() || init_bytecode.len() > MAX_EVM_BYTECODE_SIZE {
+            return Err(format!(
+                "Invalid deploy bytecode size {}: must be between 1 and {} bytes (EIP-170)",
+                init_bytecode.len(),
+                MAX_EVM_BYTECODE_SIZE
+            ));
+        }
         self.journal.push(EvmJournalEntry::Deploy {
             caller: caller.0.into(),
             init_bytecode: init_bytecode.clone(),

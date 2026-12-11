@@ -4,6 +4,11 @@ use serde_json::{json, Value};
 use crate::config::{Network, NetworkConfig};
 use crate::evm_engine::EquinoxEvmEngine;
 
+/// Maximum gas limit permitted for `eqx_evmDeploy` and `eth_call` RPC requests.
+pub const MAX_EVM_DEPLOY_GAS_LIMIT: u64 = crate::evm_engine::MAX_EVM_DEPLOY_GAS_LIMIT;
+/// Maximum EVM contract bytecode size (24,576 bytes) per EIP-170.
+pub const MAX_EVM_BYTECODE_SIZE: usize = crate::evm_engine::MAX_EVM_BYTECODE_SIZE;
+
 static GLOBAL_EVM: OnceLock<Mutex<EquinoxEvmEngine>> = OnceLock::new();
 
 fn evm_engine() -> &'static Mutex<EquinoxEvmEngine> {
@@ -11,16 +16,29 @@ fn evm_engine() -> &'static Mutex<EquinoxEvmEngine> {
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
-    let clean = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim());
+    let trimmed = s.trim();
+    let clean = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if !clean.is_ascii() {
+        return Err("Invalid non-ASCII hex character".into());
+    }
     if clean.is_empty() {
         return Ok(Vec::new());
     }
     if clean.len() % 2 != 0 {
         return Err("Odd-length hex string".to_string());
     }
-    (0..clean.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&clean[i..i + 2], 16).map_err(|_| "Invalid hex character".to_string()))
+    clean
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let hex_pair = std::str::from_utf8(pair)
+                .map_err(|_| "Invalid non-ASCII hex character".to_string())?;
+            u8::from_str_radix(hex_pair, 16)
+                .map_err(|_| "Invalid hex character".to_string())
+        })
         .collect()
 }
 
@@ -70,7 +88,7 @@ pub fn handle_evm_rpc_with_config(
 
             let addr = match parse_address(addr_str) {
                 Ok(a) => a,
-                Err(e) => return Some(Ok(json!({"ok": false, "error": e}))),
+                Err(e) => return Some(Err((-32602, format!("Invalid params: {}", e)))),
             };
             eng.fund_account(addr, U256::from(amount_wei));
             Some(Ok(json!({
@@ -93,16 +111,48 @@ pub fn handle_evm_rpc_with_config(
                 )));
             };
             let bytecode_str = params.get("bytecode").and_then(|v| v.as_str()).unwrap_or("");
-            let gas_limit = params.get("gas_limit").and_then(|v| v.as_u64()).unwrap_or(1_000_000);
+            let gas_limit = match params.get("gas_limit") {
+                None | Some(Value::Null) => MAX_EVM_DEPLOY_GAS_LIMIT,
+                Some(v) => match v.as_u64() {
+                    Some(g) => g,
+                    None => {
+                        return Some(Err((
+                            -32602,
+                            "Invalid params: 'gas_limit' must be an unsigned integer".to_string(),
+                        )));
+                    }
+                },
+            };
+            if gas_limit == 0 || gas_limit > MAX_EVM_DEPLOY_GAS_LIMIT {
+                return Some(Err((
+                    -32602,
+                    format!(
+                        "Invalid params: gas_limit {} must be between 1 and {}",
+                        gas_limit, MAX_EVM_DEPLOY_GAS_LIMIT
+                    ),
+                )));
+            }
 
             let caller = match parse_address(caller_str) {
                 Ok(a) => a,
                 Err(e) => return Some(Err((-32602, format!("Invalid params: {}", e)))),
             };
             let bytecode = match decode_hex(bytecode_str) {
-                Ok(b) if !b.is_empty() => b,
-                Ok(_) => return Some(Ok(json!({"ok": false, "error": "Empty bytecode"}))),
-                Err(e) => return Some(Ok(json!({"ok": false, "error": e}))),
+                Ok(b) if b.is_empty() => {
+                    return Some(Err((-32602, "Invalid params: Empty bytecode".to_string())));
+                }
+                Ok(b) if b.len() > MAX_EVM_BYTECODE_SIZE => {
+                    return Some(Err((
+                        -32602,
+                        format!(
+                            "Invalid params: bytecode size {} exceeds EIP-170 maximum of {} bytes",
+                            b.len(),
+                            MAX_EVM_BYTECODE_SIZE
+                        ),
+                    )));
+                }
+                Ok(b) => b,
+                Err(e) => return Some(Err((-32602, format!("Invalid params: {}", e)))),
             };
             match eng.deploy_contract(caller, bytecode, gas_limit) {
                 Ok((contract_addr, gas_used)) => Some(Ok(json!({
@@ -142,14 +192,14 @@ pub fn handle_evm_rpc_with_config(
             };
             let contract = match parse_address(to_str) {
                 Ok(a) => a,
-                Err(e) => return Some(Ok(json!({"ok": false, "error": e}))),
+                Err(e) => return Some(Err((-32602, format!("Invalid params: {}", e)))),
             };
             let calldata = match decode_hex(data_str) {
                 Ok(d) => d,
-                Err(e) => return Some(Ok(json!({"ok": false, "error": e}))),
+                Err(e) => return Some(Err((-32602, format!("Invalid params: {}", e)))),
             };
 
-            match eng.call_contract(caller, contract, calldata, U256::ZERO, 1_000_000) {
+            match eng.call_contract(caller, contract, calldata, U256::ZERO, MAX_EVM_DEPLOY_GAS_LIMIT) {
                 Ok((ret_bytes, _gas_used)) => Some(Ok(Value::String(encode_hex(&ret_bytes)))),
                 Err(e) => Some(Ok(json!({"ok": false, "error": e}))),
             }
@@ -259,5 +309,157 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(test_res["ok"], true);
+    }
+
+    #[test]
+    fn test_evm_rpc_non_ascii_hex_rejected_without_panic() {
+        let testnet = NetworkConfig::testnet();
+        let mut eng = EquinoxEvmEngine::new(testnet.chain_id);
+        let valid_addr = "0x4444444444444444444444444444444444444444";
+
+        let fund_err = handle_evm_rpc_with_config(
+            "eqx_evmFund",
+            &json!({ "address": "€€" }),
+            &testnet,
+            &mut eng,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(fund_err.0, -32602);
+        assert!(fund_err.1.contains("Invalid non-ASCII hex character"));
+
+        let deploy_from_err = handle_evm_rpc_with_config(
+            "eqx_evmDeploy",
+            &json!({ "from": "€€", "bytecode": "0x6000" }),
+            &testnet,
+            &mut eng,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(deploy_from_err.0, -32602);
+        assert!(deploy_from_err.1.contains("Invalid non-ASCII hex character"));
+
+        let deploy_bytecode_err = handle_evm_rpc_with_config(
+            "eqx_evmDeploy",
+            &json!({ "from": valid_addr, "bytecode": "€€" }),
+            &testnet,
+            &mut eng,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(deploy_bytecode_err.0, -32602);
+        assert!(deploy_bytecode_err.1.contains("Invalid non-ASCII hex character"));
+
+        let call_to_err = handle_evm_rpc_with_config(
+            "eth_call",
+            &json!([{ "from": valid_addr, "to": "€€", "data": "0x" }, "latest"]),
+            &testnet,
+            &mut eng,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(call_to_err.0, -32602);
+        assert!(call_to_err.1.contains("Invalid non-ASCII hex character"));
+
+        let call_data_err = handle_evm_rpc_with_config(
+            "eth_call",
+            &json!([{ "from": valid_addr, "to": valid_addr, "data": "€€" }, "latest"]),
+            &testnet,
+            &mut eng,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(call_data_err.0, -32602);
+        assert!(call_data_err.1.contains("Invalid non-ASCII hex character"));
+    }
+
+    #[test]
+    fn test_evm_deploy_rejects_unbounded_gas_limit_and_oversized_bytecode() {
+        let testnet = NetworkConfig::testnet();
+        let mut eng = EquinoxEvmEngine::new(testnet.chain_id);
+        let caller = "0x5555555555555555555555555555555555555555";
+
+        // Infinite loop (JUMPDEST; PUSH1 0; JUMP) with gas_limit = u64::MAX
+        let inf_loop_err = handle_evm_rpc_with_config(
+            "eqx_evmDeploy",
+            &json!({
+                "from": caller,
+                "bytecode": "0x5b600056",
+                "gas_limit": u64::MAX
+            }),
+            &testnet,
+            &mut eng,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(inf_loop_err.0, -32602);
+
+        // 1 GiB memory expansion with gas_limit = u64::MAX
+        let mem_bomb_err = handle_evm_rpc_with_config(
+            "eqx_evmDeploy",
+            &json!({
+                "from": caller,
+                "bytecode": "0x600064004000000052",
+                "gas_limit": u64::MAX
+            }),
+            &testnet,
+            &mut eng,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(mem_bomb_err.0, -32602);
+
+        // gas_limit = 0 and gas_limit = MAX_EVM_DEPLOY_GAS_LIMIT + 1
+        let zero_gas_err = handle_evm_rpc_with_config(
+            "eqx_evmDeploy",
+            &json!({
+                "from": caller,
+                "bytecode": "0x5b600056",
+                "gas_limit": 0
+            }),
+            &testnet,
+            &mut eng,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(zero_gas_err.0, -32602);
+
+        let over_cap_err = handle_evm_rpc_with_config(
+            "eqx_evmDeploy",
+            &json!({
+                "from": caller,
+                "bytecode": "0x5b600056",
+                "gas_limit": MAX_EVM_DEPLOY_GAS_LIMIT + 1
+            }),
+            &testnet,
+            &mut eng,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(over_cap_err.0, -32602);
+
+        // Confirm deploy_contract was never invoked (journal untouched)
+        assert!(eng.journal.is_empty());
+
+        // EIP-170 oversized bytecode (> 24,576 bytes) rejected with -32602
+        let oversized_hex = format!("0x{}", "00".repeat(MAX_EVM_BYTECODE_SIZE + 1));
+        let size_err = handle_evm_rpc_with_config(
+            "eqx_evmDeploy",
+            &json!({
+                "from": caller,
+                "bytecode": oversized_hex
+            }),
+            &testnet,
+            &mut eng,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(size_err.0, -32602);
+
+        // Defense-in-depth directly on EquinoxEvmEngine::deploy_contract
+        let direct_err = eng
+            .deploy_contract(Address::from([0x55; 20]), vec![0x5b, 0x60, 0x00, 0x56], u64::MAX)
+            .unwrap_err();
+        assert!(direct_err.contains("gas_limit"));
     }
 }

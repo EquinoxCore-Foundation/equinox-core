@@ -1,0 +1,33 @@
+name: Render RPC Keepalive
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: render-keepalive
+  cancel-in-progress: true
+
+jobs:
+  keepalive:
+    name: Ping Render Equinox RPC Node
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Send eqx_getChainInfo POST Request
+        env:
+          RENDER_RPC_URL: ${{ secrets.RENDER_RPC_URL }}
+        shell: bash
+        run: |
+          if [ -z "$RENDER_RPC_URL" ]; then
+            echo "::warning::secrets.RENDER_RPC_URL is not set; skipping keepalive ping."
+            exit 0
+          fi
+
+          response=$(curl -fsS --connect-timeout 15 --max-time 60 \
+            -X POST "$RENDER_RPC_URL" \
+            -H "Content-Type: application/json" \
+            -d '{"jsonrpc":"2.0","method":"eqx_getChainInfo","params":[],"id":1}')
+
+          echo "Keepalive response: $response"

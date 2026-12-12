@@ -1,0 +1,21 @@
+FROM ubuntu:24.04
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG EQUINOX_NODE_URL="https://github.com/EquinoxCore-Foundation/equinox-core/releases/latest/download/equinox_node-linux"
+
+RUN curl -fsSL -L "${EQUINOX_NODE_URL}" -o /usr/local/bin/equinox_node \
+    && chmod +x /usr/local/bin/equinox_node \
+    && mkdir -p /app/data \
+    && useradd --create-home --shell /bin/sh equinox \
+    && chown -R equinox:equinox /app
+
+WORKDIR /app
+USER equinox
+
+ENV PORT=10000
+EXPOSE 10000
+
+CMD ["sh", "-c", "exec equinox_node run --testnet --rpc-host 0.0.0.0 --rpc-port ${PORT:-10000} --wal /app/data/equinox_testnet_utxo.wal"]

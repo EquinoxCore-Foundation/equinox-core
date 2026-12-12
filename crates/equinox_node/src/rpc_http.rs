@@ -19,15 +19,71 @@ use crate::tx::SignedTransaction;
 
 const MAX_HTTP_BYTES: usize = 262_144;
 
-fn send_http_response(stream: &mut TcpStream, status: &str, body: &str) {
-    let resp = format!(
-        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+fn format_http_response(status: &str, body: &str, include_body: bool) -> String {
+    let content_len = if include_body { body.len() } else { 0 };
+    let body_out = if include_body { body } else { "" };
+    format!(
+        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS, HEAD\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         status,
-        body.len(),
-        body
-    );
+        content_len,
+        body_out
+    )
+}
+
+fn send_http_response(stream: &mut TcpStream, status: &str, body: &str) {
+    let resp = format_http_response(status, body, !body.is_empty());
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+fn route_http_request(
+    head: &str,
+    body: &[u8],
+    node: &SharedNode,
+    broadcaster: &Arc<PeerBroadcaster>,
+) -> (&'static str, String, bool) {
+    let request_line = head.lines().next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let http_method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("/");
+    let path = raw_target.split('?').next().unwrap_or("/");
+
+    if http_method == "OPTIONS" {
+        return ("204 No Content", String::new(), false);
+    }
+
+    if http_method == "HEAD" {
+        return ("200 OK", String::new(), false);
+    }
+
+    if http_method == "GET" {
+        if path == "/health" {
+            let health = {
+                let st = node.lock().unwrap();
+                json!({
+                    "status": "ok",
+                    "network": st.mode.name(),
+                    "chain_id": st.mode.chain_id(),
+                    "tip_height": st.storage.tip_height(),
+                    "finalized_height": st.bft.finalized_height,
+                    "tip_hash": to_hex(&st.storage.tip_hash()),
+                    "connected_peers": st.slots.total_connected(),
+                    "pending_txns": st.mempool.len()
+                })
+            };
+            return ("200 OK", health.to_string(), true);
+        }
+
+        let info = dispatch_rpc(
+            br#"{"jsonrpc":"2.0","method":"eqx_getMetrics","params":[],"id":0}"#,
+            node,
+            broadcaster,
+        );
+        return ("200 OK", info.to_string(), true);
+    }
+
+    let reply = dispatch_rpc(body, node, broadcaster);
+    ("200 OK", reply.to_string(), true)
 }
 
 fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaster>) -> Value {
@@ -484,24 +540,11 @@ fn handle_http_client(
         }
     }
     let head = String::from_utf8_lossy(&buf[..h_end]);
-    if head.starts_with("OPTIONS ") {
-        send_http_response(&mut stream, "204 No Content", "");
-        return;
-    }
-
-    if head.starts_with("GET ") {
-        let info = dispatch_rpc(
-            br#"{"jsonrpc":"2.0","method":"eqx_getMetrics","params":[],"id":0}"#,
-            &node,
-            &broadcaster,
-        );
-        send_http_response(&mut stream, "200 OK", &info.to_string());
-        return;
-    }
-
     let body = &buf[h_end..buf.len().min(h_end + content_length)];
-    let reply = dispatch_rpc(body, &node, &broadcaster);
-    send_http_response(&mut stream, "200 OK", &reply.to_string());
+    let (status, reply_body, include_body) = route_http_request(&head, body, &node, &broadcaster);
+    let resp = format_http_response(status, &reply_body, include_body);
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
 }
 
 pub fn spawn_rpc_server(
@@ -536,4 +579,76 @@ pub fn spawn_rpc_server(
     });
 
     Ok(local_addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use std::fs;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::runtime::NetworkMode;
+
+    fn test_node(label: &str) -> (SharedNode, Arc<PeerBroadcaster>, std::path::PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let wal = env::temp_dir().join(format!("eqx_rpc_http_{}_{}.wal", label, nanos));
+        let state = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        (Arc::new(Mutex::new(state)), PeerBroadcaster::new(), wal)
+    }
+
+    fn cleanup(wal: &std::path::Path) {
+        let _ = fs::remove_file(wal);
+        let _ = fs::remove_file(wal.with_extension("blocks"));
+    }
+
+    #[test]
+    fn test_get_health_and_root_return_200_ok_json() {
+        let (node, bc, wal) = test_node("health_root");
+
+        let (status_health, body_health, inc_health) =
+            route_http_request("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", b"", &node, &bc);
+        assert_eq!(status_health, "200 OK");
+        assert!(inc_health);
+        let json_health: Value = serde_json::from_str(&body_health).unwrap();
+        assert_eq!(json_health["status"], "ok");
+        assert_eq!(json_health["network"], "equinox-testnet");
+        assert_eq!(json_health["chain_id"], 9333);
+
+        let raw_health = format_http_response(status_health, &body_health, inc_health);
+        assert!(raw_health.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(raw_health.contains("Content-Type: application/json\r\n"));
+
+        let (status_root, body_root, inc_root) =
+            route_http_request("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", b"", &node, &bc);
+        assert_eq!(status_root, "200 OK");
+        assert!(inc_root);
+        let json_root: Value = serde_json::from_str(&body_root).unwrap();
+        assert_eq!(json_root["jsonrpc"], "2.0");
+        assert_eq!(json_root["result"]["network"], "equinox-testnet");
+        assert_eq!(json_root["result"]["chain_id"], 9333);
+
+        let (status_head, body_head, inc_head) =
+            route_http_request("HEAD /health HTTP/1.1\r\nHost: localhost\r\n\r\n", b"", &node, &bc);
+        assert_eq!(status_head, "200 OK");
+        assert!(!inc_head);
+        assert!(body_head.is_empty());
+
+        let (status_post, body_post, inc_post) = route_http_request(
+            "POST / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            br#"{"jsonrpc":"2.0","method":"eqx_getChainInfo","params":[],"id":1}"#,
+            &node,
+            &bc,
+        );
+        assert_eq!(status_post, "200 OK");
+        assert!(inc_post);
+        let json_post: Value = serde_json::from_str(&body_post).unwrap();
+        assert_eq!(json_post["result"]["network"], "equinox-testnet");
+
+        cleanup(&wal);
+    }
 }

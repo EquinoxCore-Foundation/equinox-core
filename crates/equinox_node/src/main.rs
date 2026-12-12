@@ -243,65 +243,119 @@ fn spawn_outbound_peer_with_retry(
     })
 }
 
-fn run_live_node(args: &[String]) -> Result<(), String> {
-    let mut mode = NetworkMode::Testnet;
-    let mut enable_mine = false;
-    let mut mine_threads: usize = thread::available_parallelism().map(|n| (n.get() / 2).max(1)).unwrap_or(2);
-    let mut p2p_port: u16 = 19333;
-    let mut rpc_host = String::from("127.0.0.1");
-    let mut rpc_port: u16 = 18545;
-    let mut miner_addr: Option<String> = None;
-    let mut peers_to_dial: Vec<SocketAddr> = Vec::new();
-    let mut data_file = PathBuf::from("equinox_testnet_utxo.wal");
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveNodeConfig {
+    mode: NetworkMode,
+    enable_mine: bool,
+    mine_threads: usize,
+    p2p_port: u16,
+    rpc_host: String,
+    rpc_port: u16,
+    miner_addr: Option<String>,
+    peers_to_dial: Vec<SocketAddr>,
+    data_file: PathBuf,
+}
+
+fn parse_live_node_args(args: &[String]) -> Result<LiveNodeConfig, String> {
+    let mut cfg = LiveNodeConfig {
+        mode: NetworkMode::Testnet,
+        enable_mine: false,
+        mine_threads: thread::available_parallelism()
+            .map(|n| (n.get() / 2).max(1))
+            .unwrap_or(2),
+        p2p_port: 19333,
+        rpc_host: String::from("127.0.0.1"),
+        rpc_port: 18545,
+        miner_addr: None,
+        peers_to_dial: Vec::new(),
+        data_file: PathBuf::from("equinox_testnet_utxo.wal"),
+    };
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--mainnet" => mode = NetworkMode::Mainnet,
-            "--testnet" => mode = NetworkMode::Testnet,
-            "--mine" => enable_mine = true,
-            "--threads" if i + 1 < args.len() => {
-                mine_threads = args[i + 1]
+        let arg = args[i].as_str();
+        match arg {
+            "--mainnet" => cfg.mode = NetworkMode::Mainnet,
+            "--testnet" => cfg.mode = NetworkMode::Testnet,
+            "--mine" => cfg.enable_mine = true,
+            "--threads" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "Missing --threads value".to_string())?;
+                cfg.mine_threads = val
                     .parse::<usize>()
                     .map_err(|_| "Invalid --threads value".to_string())?
                     .clamp(1, 64);
                 i += 1;
             }
-            "--p2p-port" if i + 1 < args.len() => {
-                p2p_port = args[i + 1]
+            "--p2p-port" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "Missing --p2p-port value".to_string())?;
+                cfg.p2p_port = val
                     .parse()
                     .map_err(|_| "Invalid --p2p-port value".to_string())?;
                 i += 1;
             }
-            "--rpc-host" if i + 1 < args.len() => {
-                rpc_host = args[i + 1].clone();
+            "--rpc-host" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "Missing --rpc-host value".to_string())?;
+                cfg.rpc_host = val.clone();
                 i += 1;
             }
-            "--rpc-port" if i + 1 < args.len() => {
-                rpc_port = args[i + 1]
+            "--rpc-port" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "Missing --rpc-port value".to_string())?;
+                cfg.rpc_port = val
                     .parse()
                     .map_err(|_| "Invalid --rpc-port value".to_string())?;
                 i += 1;
             }
-            "--miner" if i + 1 < args.len() => {
-                miner_addr = Some(args[i + 1].clone());
+            "--miner" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "Missing --miner value".to_string())?;
+                cfg.miner_addr = Some(val.clone());
                 i += 1;
             }
-            "--peer" if i + 1 < args.len() => {
-                let addr = args[i + 1]
+            "--peer" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "Missing --peer IP:PORT".to_string())?;
+                let addr = val
                     .parse()
                     .map_err(|_| "Invalid --peer IP:PORT".to_string())?;
-                peers_to_dial.push(addr);
+                cfg.peers_to_dial.push(addr);
                 i += 1;
             }
-            "--wal" if i + 1 < args.len() => {
-                data_file = PathBuf::from(&args[i + 1]);
+            "--wal" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "Missing --wal value".to_string())?;
+                cfg.data_file = PathBuf::from(val);
                 i += 1;
             }
             _ => {}
         }
         i += 1;
     }
+
+    Ok(cfg)
+}
+
+fn run_live_node(args: &[String]) -> Result<(), String> {
+    let cfg = parse_live_node_args(args)?;
+    let mode = cfg.mode;
+    let enable_mine = cfg.enable_mine;
+    let mine_threads = cfg.mine_threads;
+    let p2p_port = cfg.p2p_port;
+    let rpc_host = cfg.rpc_host;
+    let rpc_port = cfg.rpc_port;
+    let miner_addr = cfg.miner_addr;
+    let peers_to_dial = cfg.peers_to_dial;
+    let data_file = cfg.data_file;
 
     let state = NodeState::bootstrap(mode, &data_file, miner_addr)?;
     let miner_display = state.miner_address.clone();
@@ -376,7 +430,7 @@ fn main() {
             println!("Usage:");
             println!("  equinox_node verify");
             println!("  equinox_node ceremony-preview");
-            println!("  equinox_node run --testnet [--mine] [--p2p-port 19333] [--rpc-port 18545] [--peer IP:PORT]");
+            println!("  equinox_node run --testnet [--mine] [--p2p-port 19333] [--rpc-host 127.0.0.1] [--rpc-port 18545] [--wal PATH] [--peer IP:PORT]");
             Ok(())
         }
     };
@@ -422,6 +476,29 @@ mod tests {
         let mut resp = String::new();
         stream.read_to_string(&mut resp).unwrap();
         resp
+    }
+
+    #[test]
+    fn test_parse_live_node_args_render_non_mining_testnet_rpc() {
+        let args: Vec<String> = vec![
+            "--testnet",
+            "--rpc-host",
+            "0.0.0.0",
+            "--rpc-port",
+            "10000",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let cfg = parse_live_node_args(&args).unwrap();
+        assert_eq!(cfg.mode, NetworkMode::Testnet);
+        assert!(!cfg.enable_mine);
+        assert_eq!(cfg.rpc_host, "0.0.0.0");
+        assert_eq!(cfg.rpc_port, 10000);
+
+        let missing: Vec<String> = vec!["--rpc-port".to_string()];
+        assert!(parse_live_node_args(&missing).is_err());
     }
 
     #[test]

@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: equinox-testnet-rpc
+    runtime: docker
+    dockerfilePath: ./Dockerfile.render
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "10000"

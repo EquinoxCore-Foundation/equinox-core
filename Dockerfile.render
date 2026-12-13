@@ -4,7 +4,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
-ARG EQUINOX_NODE_URL="https://github.com/EquinoxCore-Foundation/equinox-core/releases/latest/download/equinox_node-linux"
+ARG EQUINOX_NODE_URL="https://github.com/EquinoxCore-Foundation/equinox-core/releases/latest/download/equinox-node-linux-amd64"
 
 RUN curl -fsSL -L "${EQUINOX_NODE_URL}" -o /usr/local/bin/equinox_node \
     && chmod +x /usr/local/bin/equinox_node \

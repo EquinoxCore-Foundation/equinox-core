@@ -197,4 +197,99 @@ void main() {
     expect(capturedParams[1]['public_key'], _bytesToHex(kp.publicKey));
     expect(capturedParams[1]['signature'], hasLength(128));
   });
+
+  test(
+      'EquinoxRpcService probes eqx_getNodeStatus, normalizes status fields, and accepts teqx/E on Testnet faucet',
+      () async {
+    final capturedMethods = <String>[];
+    final capturedParams = <dynamic>[];
+
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+
+    server.listen((req) async {
+      final body = await utf8.decoder.bind(req).join();
+      final decoded = jsonDecode(body) as Map<String, dynamic>;
+      final method = decoded['method'] as String;
+      capturedMethods.add(method);
+      capturedParams.add(decoded['params']);
+
+      req.response.headers.contentType = ContentType.json;
+      if (method == 'eqx_getNodeStatus') {
+        req.response.write(jsonEncode({
+          'jsonrpc': '2.0',
+          'id': decoded['id'],
+          'result': {
+            'chain_id': 9333,
+            'best_height': 42,
+            'active_peers': 3,
+            'mempool_tx_count': 1,
+            'finalized_height': 40,
+            'utxo_count': 19,
+          },
+        }));
+      } else if (method == 'eqx_faucet') {
+        req.response.write(jsonEncode({
+          'jsonrpc': '2.0',
+          'id': decoded['id'],
+          'result': {'status': 'ok', 'txid': '0xfaucet', 'chain_id': 9333},
+        }));
+      } else {
+        req.response.write(jsonEncode({
+          'jsonrpc': '2.0',
+          'id': decoded['id'],
+          'error': {'code': -32601, 'message': 'Method not found'},
+        }));
+      }
+      await req.response.close();
+    });
+
+    final cfg = EquinoxNetworkConfig.testnet.copyWithCustomRpc(
+      'http://127.0.0.1:${server.port}',
+    );
+    final rpc = EquinoxRpcService(networkConfig: cfg);
+
+    expect(await rpc.isNodeOnline(), isTrue);
+    final status = await rpc.getNodeStatus();
+    expect(status['chain_id'], 9333);
+    expect(status['tip_height'], 42);
+    expect(status['best_height'], 42);
+    expect(status['connected_peers'], 3);
+    expect(status['pending_txns'], 1);
+
+    final kp = await EqxMultiChainVault.deriveEqxSigningKeyPair(
+      testMnemonic,
+      networkConfig: cfg,
+    );
+    expect(kp.address, startsWith('teqx'));
+    final stdAddr = EqxMultiChainVault.deriveStandardEqxAddress(kp.publicKey);
+    expect(stdAddr, startsWith('E'));
+
+    final faucetTeqx =
+        await rpc.requestTestnetFaucet(recipientAddress: kp.address);
+    expect(faucetTeqx['status'], 'ok');
+    final faucetStd =
+        await rpc.requestTestnetFaucet(recipientAddress: stdAddr);
+    expect(faucetStd['status'], 'ok');
+
+    await expectLater(
+      rpc.requestTestnetFaucet(
+          recipientAddress: 'eqx1mainrecipient000000000000'),
+      throwsFormatException,
+    );
+
+    expect(
+      capturedMethods,
+      [
+        'eqx_getMetrics',
+        'eqx_getChainInfo',
+        'eqx_getNodeStatus',
+        'eqx_getMetrics',
+        'eqx_getChainInfo',
+        'eqx_getNodeStatus',
+        'eqx_faucet',
+        'eqx_faucet',
+      ],
+    );
+  });
 }

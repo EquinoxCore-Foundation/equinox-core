@@ -8,6 +8,7 @@ import 'services/biometric_service.dart';
 import 'package:web3dart/crypto.dart';
 import 'package:web3dart/web3dart.dart';
 import 'eqx_multichain_vault.dart';
+import 'services/network_controller.dart';
 
 class BaseSepoliaState {
   final String ownerAddress;
@@ -99,7 +100,7 @@ class EqxErc4337Service {
               ],
             }),
           )
-          .timeout(const Duration(seconds: 6));
+          .timeout(NetworkController.defaultRpcRequestTimeout);
       if (res.statusCode == 200) {
         final body = jsonDecode(res.body) as Map<String, dynamic>;
         final result = body['result']?.toString();
@@ -132,7 +133,7 @@ class EqxErc4337Service {
               'params': [address, 'latest'],
             }),
           )
-          .timeout(const Duration(seconds: 6));
+          .timeout(NetworkController.defaultRpcRequestTimeout);
       if (res.statusCode == 200) {
         final body = jsonDecode(res.body) as Map<String, dynamic>;
         final result = body['result']?.toString();
@@ -247,7 +248,7 @@ class EqxErc4337Service {
             'params': [userOp, entryPointV07],
           }),
         )
-        .timeout(const Duration(seconds: 10));
+        .timeout(NetworkController.defaultRpcRequestTimeout);
 
     if (sponsorRes.statusCode != 200) {
       throw Exception('Paymaster HTTP ${sponsorRes.statusCode}');
@@ -282,7 +283,7 @@ class EqxErc4337Service {
             'params': [userOp, entryPointV07],
           }),
         )
-        .timeout(const Duration(seconds: 10));
+        .timeout(NetworkController.defaultRpcRequestTimeout);
 
     if (sendRes.statusCode != 200) {
       throw Exception('Bundler HTTP ${sendRes.statusCode}');

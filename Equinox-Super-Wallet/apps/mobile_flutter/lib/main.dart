@@ -22,8 +22,8 @@ import 'services/theme_controller.dart';
 import 'widgets/network_switcher_pill.dart';
 
 const _dappChainNames = <String, String>{
-  '0x2475': 'Equinox Mainnet',
-  '0x4b85': 'Equinox Testnet',
+  '0x2475': 'Equinox Network (L1)',
+  '0x4b85': 'Equinox Testnet (Legacy)',
   '0x1': 'Ethereum',
   '0x38': 'BNB Smart Chain',
   '0x89': 'Polygon',

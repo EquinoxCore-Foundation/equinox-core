@@ -1638,6 +1638,32 @@ mod tests {
             RpcServer::process_json_rpc_payload(chain_req, &testnet_shared).result,
             Some(json!("0x2475"))
         );
+
+        // Testnet eqx_faucet / eqx_testMint accept both teqx... and standard E... wallet addresses
+        {
+            use crate::crypto::keys::KeyPair;
+            use crate::wallet::address::{pubkey_to_address, pubkey_to_address_for_network};
+            let kp = KeyPair::generate();
+            let teqx_addr = pubkey_to_address_for_network(&kp.public_key(), &testnet_cfg);
+            let e_addr = pubkey_to_address(&kp.public_key());
+            let eqx_addr = pubkey_to_address_for_network(&kp.public_key(), &mainnet_cfg);
+
+            let r1 = RpcServer::process_json_rpc_payload(
+                &format!(r#"{{"jsonrpc":"2.0","id":45,"method":"eqx_faucet","params":["{}"]}}"#, teqx_addr),
+                &testnet_shared,
+            );
+            assert!(r1.error.is_none());
+            let r2 = RpcServer::process_json_rpc_payload(
+                &format!(r#"{{"jsonrpc":"2.0","id":46,"method":"eqx_testMint","params":["{}"]}}"#, e_addr),
+                &testnet_shared,
+            );
+            assert!(r2.error.is_none());
+            let r_cross = RpcServer::process_json_rpc_payload(
+                &format!(r#"{{"jsonrpc":"2.0","id":47,"method":"eqx_faucet","params":["{}"]}}"#, eqx_addr),
+                &testnet_shared,
+            );
+            assert!(r_cross.error.is_some());
+        }
     }
 
     #[test]

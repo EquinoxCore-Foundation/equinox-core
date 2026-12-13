@@ -1054,6 +1054,18 @@ mod tests {
         let raw_health = format_http_response(status_health, &body_health, inc_health);
         assert!(raw_health.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(raw_health.contains("Content-Type: application/json\r\n"));
+        assert!(raw_health.contains("Access-Control-Allow-Origin: *\r\n"));
+        assert!(raw_health.contains("Access-Control-Allow-Methods: POST, GET, OPTIONS, HEAD\r\n"));
+        assert!(raw_health.contains("Access-Control-Allow-Headers: Content-Type, Authorization\r\n"));
+
+        let (status_opts, body_opts, inc_opts) =
+            route_http_request("OPTIONS / HTTP/1.1\r\nHost: localhost\r\n\r\n", b"", &node, &bc);
+        assert_eq!(status_opts, "204 No Content");
+        assert!(!inc_opts);
+        let raw_opts = format_http_response(status_opts, &body_opts, inc_opts);
+        assert!(raw_opts.contains("Access-Control-Allow-Origin: *\r\n"));
+        assert!(raw_opts.contains("Access-Control-Allow-Methods: POST, GET, OPTIONS, HEAD\r\n"));
+        assert!(raw_opts.contains("Access-Control-Allow-Headers: Content-Type, Authorization\r\n"));
 
         let (status_root, body_root, inc_root) =
             route_http_request("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", b"", &node, &bc);
@@ -1144,25 +1156,29 @@ mod tests {
         assert_eq!(faucet_e_ok["result"]["ok"], true);
         assert_eq!(faucet_e_ok["result"]["address"], wallet_e_addr);
 
+        let test_mint_ok = rpc(json!({"jsonrpc":"2.0","method":"eqx_testMint","params":[wallet_e_addr, 50_000_000],"id":90}));
+        assert_eq!(test_mint_ok["result"]["ok"], true);
+        assert_eq!(test_mint_ok["result"]["chain_id"], 9333);
+
         // 4. eqx_getBalance, eth_getBalance, eqx_getAddressUtxos, listunspent, eqx_getUtxos
         let bal_res = rpc(json!({"jsonrpc":"2.0","method":"getbalance","params":[wallet_e_addr],"id":10}));
-        assert_eq!(bal_res["result"]["balance_atomic"], "600000000");
-        assert_eq!(bal_res["result"]["spendable_atomic"], 600_000_000);
-        assert_eq!(bal_res["result"]["utxo_count"], 2);
+        assert_eq!(bal_res["result"]["balance_atomic"], "650000000");
+        assert_eq!(bal_res["result"]["spendable_atomic"], 650_000_000);
+        assert_eq!(bal_res["result"]["utxo_count"], 3);
 
         let eth_bal = rpc(json!({"jsonrpc":"2.0","method":"eth_getBalance","params":[testnet_teqx_addr],"id":11}));
-        assert_eq!(eth_bal["result"], "0x23c34600");
+        assert_eq!(eth_bal["result"], "0x26be3680");
 
         let utxos_res = rpc(json!({"jsonrpc":"2.0","method":"eqx_getAddressUtxos","params":[testnet_teqx_addr],"id":12}));
         let utxos_arr = utxos_res["result"]["utxos"].as_array().unwrap();
-        assert_eq!(utxos_arr.len(), 2);
+        assert_eq!(utxos_arr.len(), 3);
         let utxo_txid = utxos_arr[0]["txid"].as_str().unwrap().to_string();
 
         let listunspent_res = rpc(json!({"jsonrpc":"2.0","method":"listunspent","params":[wallet_e_addr],"id":13}));
-        assert_eq!(listunspent_res["result"]["utxos"].as_array().unwrap().len(), 2);
+        assert_eq!(listunspent_res["result"]["utxos"].as_array().unwrap().len(), 3);
 
         let legacy_utxos = rpc(json!({"jsonrpc":"2.0","method":"eqx_getUtxos","params":[wallet_e_addr],"id":14}));
-        assert_eq!(legacy_utxos["result"].as_array().unwrap().len(), 2);
+        assert_eq!(legacy_utxos["result"].as_array().unwrap().len(), 3);
 
         // 5. Full field compatibility across eqx_getNodeStatus, eqx_getChainInfo, and eqx_getMetrics
         for method in ["eqx_getNodeStatus", "eqx_getChainInfo", "eqx_getMetrics"] {

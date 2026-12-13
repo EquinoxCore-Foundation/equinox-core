@@ -36,6 +36,7 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
   bool _autoDexMigrate = true;
   bool _deploying = false;
   bool _nodeOnline = false;
+  int _lastNetworkEpoch = NetworkController.instance.cacheEpoch;
 
   final TextEditingController _nameCtrl = TextEditingController();
   final TextEditingController _tickerCtrl = TextEditingController();
@@ -64,18 +65,38 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
 
   void _onNetworkChanged() {
     if (!mounted) return;
+    final controller = NetworkController.instance;
+    if (controller.cacheEpoch == _lastNetworkEpoch) {
+      setState(() {
+        if (controller.nodeOnline) {
+          _nodeOnline = true;
+        }
+      });
+      return;
+    }
+    _lastNetworkEpoch = controller.cacheEpoch;
     setState(() {
-      _nodeOnline = false;
+      _nodeOnline = controller.nodeOnline;
       _tokens = [];
     });
-    if (NetworkController.instance.backgroundPollingEnabled) {
+    if (controller.backgroundPollingEnabled) {
       _syncFromNode();
     }
   }
 
   Future<void> _syncFromNode() async {
-    final config = NetworkController.instance.config;
-    final requestEpoch = NetworkController.instance.cacheEpoch;
+    final controller = NetworkController.instance;
+    final config = controller.config;
+    final requestEpoch = controller.cacheEpoch;
+    final healthOk = await controller.refreshNodeHealth();
+    if (!mounted || requestEpoch != controller.cacheEpoch) {
+      return;
+    }
+
+    var nodeLive = healthOk || controller.nodeOnline;
+    var parsed = <_LaunchToken>[];
+
+    // Token list RPC is optional; node connectivity comes from eqx_getMetrics/eqx_getChainInfo.
     try {
       final res = await http
           .post(
@@ -88,69 +109,53 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
               'params': <String, dynamic>{},
             }),
           )
-          .timeout(const Duration(seconds: 8));
+          .timeout(NetworkController.defaultRpcRequestTimeout);
 
-      if (res.statusCode != 200) {
-        throw StateError('Node returned HTTP ${res.statusCode}.');
-      }
-      final decoded = jsonDecode(res.body);
-      if (decoded is! Map<String, dynamic> ||
-          decoded.containsKey('error') ||
-          !decoded.containsKey('result')) {
-        throw const FormatException('Invalid token-list RPC response.');
-      }
-      final result = decoded['result'];
-      final list = result is List
-          ? result
-          : result is Map<String, dynamic> && result['tokens'] is List
-              ? result['tokens'] as List
-              : null;
-      if (list == null) {
-        throw const FormatException('Token-list result is malformed.');
-      }
-
-      final parsed = list.map((item) {
-        if (item is! Map<String, dynamic>) {
-          throw const FormatException('Token entry is malformed.');
+      if (res.statusCode == 200) {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map<String, dynamic> &&
+            !decoded.containsKey('error') &&
+            decoded.containsKey('result')) {
+          final result = decoded['result'];
+          final list = result is List
+              ? result
+              : result is Map<String, dynamic> && result['tokens'] is List
+                  ? result['tokens'] as List
+                  : null;
+          if (list != null) {
+            nodeLive = true;
+            parsed = list
+                .whereType<Map<String, dynamic>>()
+                .where((item) =>
+                    item['asset_id'] is String &&
+                    (item['asset_id'] as String).trim().isNotEmpty &&
+                    item['name'] is String &&
+                    (item['name'] as String).trim().isNotEmpty &&
+                    item['ticker'] is String &&
+                    (item['ticker'] as String).trim().isNotEmpty &&
+                    item['total_supply'] != null &&
+                    item['total_supply'].toString().trim().isNotEmpty)
+                .map((item) => _LaunchToken(
+                      assetId: item['asset_id'] as String,
+                      name: item['name'] as String,
+                      ticker: item['ticker'] as String,
+                      supply: item['total_supply'].toString(),
+                    ))
+                .toList();
+          }
         }
-        final assetId = item['asset_id'];
-        final name = item['name'];
-        final ticker = item['ticker'];
-        final supply = item['total_supply'];
-        if (assetId is! String ||
-            assetId.trim().isEmpty ||
-            name is! String ||
-            name.trim().isEmpty ||
-            ticker is! String ||
-            ticker.trim().isEmpty ||
-            supply == null ||
-            supply.toString().trim().isEmpty) {
-          throw const FormatException('Token entry is missing required data.');
-        }
-        return _LaunchToken(
-          assetId: assetId,
-          name: name,
-          ticker: ticker,
-          supply: supply.toString(),
-        );
-      }).toList();
-
-      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
-        return;
       }
-      setState(() {
-        _nodeOnline = true;
-        _tokens = parsed;
-      });
     } catch (e) {
-      debugPrint('Launchpad RPC error: $e');
-      if (mounted) {
-        setState(() {
-          _nodeOnline = false;
-          _tokens = [];
-        });
-      }
+      debugPrint('Launchpad optional eqx_listTokens error: $e');
     }
+
+    if (!mounted || requestEpoch != controller.cacheEpoch) {
+      return;
+    }
+    setState(() {
+      _nodeOnline = nodeLive;
+      _tokens = parsed;
+    });
   }
 
   Future<void> _deployToken() async {
@@ -164,6 +169,7 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
 
     setState(() => _deploying = true);
     final config = NetworkController.instance.config;
+    final requestEpoch = NetworkController.instance.cacheEpoch;
     try {
       final seed = await EqxMultiChainVault.requireUnlockedSeed();
       final kp = await EqxMultiChainVault.deriveEqxSigningKeyPair(
@@ -185,7 +191,9 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
       }
       final assetId = result['asset_id'] as String;
       HapticFeedback.mediumImpact();
-      if (!mounted) return;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       setState(() {
         _nodeOnline = true;
         _deploying = false;
@@ -199,7 +207,9 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
       debugPrint('[EqxLaunchpad] _deployToken error: $e');
       if (mounted) {
         setState(() {
-          _nodeOnline = false;
+          if (requestEpoch == NetworkController.instance.cacheEpoch) {
+            _nodeOnline = false;
+          }
           _deploying = false;
         });
         _toast('Deploy failed: $e. No live token was added.', err: true);
@@ -231,8 +241,10 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
       valueListenable: ThemeController.skin,
       builder: (context, skin, _) {
         final palette = ThemeController.paletteFor(skin);
+        final netCtrl = NetworkController.instance;
+        final isLive = _nodeOnline || netCtrl.nodeOnline;
         final statusCol =
-            _nodeOnline ? palette.primary : const Color(0xFFF5B731);
+            isLive ? const Color(0xFF10B981) : const Color(0xFFF5B731);
 
         return FTheme(
           data: buildEqxForuiTheme(palette, touch: isTouch),
@@ -282,73 +294,79 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
                                 palette,
                                 radius: 20,
                               ),
-                              child: Row(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Container(
-                                    width: 44,
-                                    height: 44,
-                                    decoration: BoxDecoration(
-                                      gradient: LinearGradient(
-                                        begin: Alignment.topLeft,
-                                        end: Alignment.bottomRight,
-                                        colors: [
-                                          palette.primary
-                                              .withValues(alpha: 0.24),
-                                          palette.primary
-                                              .withValues(alpha: 0.06),
-                                        ],
-                                      ),
-                                      borderRadius: BorderRadius.circular(13),
-                                      border: Border.all(
-                                        color: palette.primary
-                                            .withValues(alpha: 0.45),
-                                      ),
-                                      boxShadow: [
-                                        BoxShadow(
-                                          color: palette.primary
-                                              .withValues(alpha: 0.18),
-                                          blurRadius: 12,
-                                        ),
-                                      ],
-                                    ),
-                                    child: Icon(
-                                      Icons.rocket_launch_rounded,
-                                      color: palette.primary,
-                                      size: 22,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 14),
-                                  const Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          'Equinox Launchpad',
-                                          overflow: TextOverflow.ellipsis,
-                                          maxLines: 1,
-                                          style: TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 19,
-                                            fontWeight: FontWeight.w800,
-                                            letterSpacing: -0.3,
+                                  Row(
+                                    children: [
+                                      Container(
+                                        width: 44,
+                                        height: 44,
+                                        decoration: BoxDecoration(
+                                          gradient: LinearGradient(
+                                            begin: Alignment.topLeft,
+                                            end: Alignment.bottomRight,
+                                            colors: [
+                                              palette.primary
+                                                  .withValues(alpha: 0.24),
+                                              palette.primary
+                                                  .withValues(alpha: 0.06),
+                                            ],
                                           ),
-                                        ),
-                                        SizedBox(height: 2),
-                                        Text(
-                                          'Native UTXO Assets • Consensus Enforced',
-                                          overflow: TextOverflow.ellipsis,
-                                          maxLines: 1,
-                                          style: TextStyle(
-                                            color: Color(0xFF94A3B8),
-                                            fontSize: 11.5,
-                                            fontWeight: FontWeight.w500,
+                                          borderRadius:
+                                              BorderRadius.circular(13),
+                                          border: Border.all(
+                                            color: palette.primary
+                                                .withValues(alpha: 0.45),
                                           ),
+                                          boxShadow: [
+                                            BoxShadow(
+                                              color: palette.primary
+                                                  .withValues(alpha: 0.18),
+                                              blurRadius: 12,
+                                            ),
+                                          ],
                                         ),
-                                      ],
-                                    ),
+                                        child: Icon(
+                                          Icons.rocket_launch_rounded,
+                                          color: palette.primary,
+                                          size: 22,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 14),
+                                      const Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              'Equinox Launchpad',
+                                              overflow: TextOverflow.ellipsis,
+                                              maxLines: 1,
+                                              style: TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 19,
+                                                fontWeight: FontWeight.w800,
+                                                letterSpacing: -0.3,
+                                              ),
+                                            ),
+                                            SizedBox(height: 2),
+                                            Text(
+                                              'Native UTXO Assets • Consensus Enforced',
+                                              overflow: TextOverflow.ellipsis,
+                                              maxLines: 1,
+                                              style: TextStyle(
+                                                color: Color(0xFF94A3B8),
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w500,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
                                   ),
-                                  const SizedBox(width: 10),
+                                  const SizedBox(height: 12),
                                   Container(
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 10,
@@ -381,17 +399,21 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
                                           ),
                                         ),
                                         const SizedBox(width: 6),
-                                        Text(
-                                          _nodeOnline
-                                              ? 'Node Live :${NetworkController.instance.rpcPort}'
-                                              : 'Node Offline (${NetworkController.instance.chainId})',
-                                          overflow: TextOverflow.ellipsis,
-                                          maxLines: 1,
-                                          style: TextStyle(
-                                            color: statusCol,
-                                            fontSize: 10.5,
-                                            fontWeight: FontWeight.w700,
-                                            fontFamily: 'monospace',
+                                        Flexible(
+                                          child: Text(
+                                            isLive
+                                                ? (netCtrl.liveTipHeight != null
+                                                    ? 'Online • Chain ${netCtrl.liveChainId ?? netCtrl.chainId} • #${netCtrl.liveTipHeight}'
+                                                    : 'Node Live • Chain ${netCtrl.liveChainId ?? netCtrl.chainId}')
+                                                : 'Node Offline (${netCtrl.chainId})',
+                                            overflow: TextOverflow.ellipsis,
+                                            maxLines: 1,
+                                            style: TextStyle(
+                                              color: statusCol,
+                                              fontSize: 10.5,
+                                              fontWeight: FontWeight.w700,
+                                              fontFamily: 'monospace',
+                                            ),
                                           ),
                                         ),
                                       ],
@@ -471,7 +493,7 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
                                         ],
                                       ),
                                       child: Icon(
-                                        _nodeOnline
+                                        isLive
                                             ? Icons.rocket_launch_outlined
                                             : Icons.cloud_off_rounded,
                                         color: statusCol,
@@ -480,7 +502,7 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
                                     ),
                                     const SizedBox(height: 16),
                                     Text(
-                                      _nodeOnline
+                                      isLive
                                           ? 'No Live Launches Yet'
                                           : 'Equinox Node Offline',
                                       textAlign: TextAlign.center,
@@ -493,9 +515,9 @@ class _EqxLaunchpadTabState extends State<EqxLaunchpadTab> {
                                     ),
                                     const SizedBox(height: 6),
                                     Text(
-                                      _nodeOnline
+                                      isLive
                                           ? 'No consensus tokens have been deployed on this network yet. Switch to Create Token to launch the first asset.'
-                                          : 'Unable to reach your local Equinox node RPC. Start or reconnect your node to browse live token launches.',
+                                          : 'Unable to reach Equinox node RPC (${netCtrl.rpcUrl}). Start or check your RPC endpoint to browse live token launches.',
                                       textAlign: TextAlign.center,
                                       style: const TextStyle(
                                         color: ThemePalette.disabledText,

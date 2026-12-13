@@ -372,6 +372,17 @@ class EqxMultiChainVault {
     return '$prefix${_base58Encode(full)}';
   }
 
+  static String deriveStandardEqxAddress(List<int> publicKey) {
+    final hash20 = RIPEMD160Digest().process(
+      Uint8List.fromList(sha256.convert(publicKey).bytes),
+    );
+    return _encodeNetworkPrefixedAddress(
+      prefix: '',
+      versionByte: 0x21,
+      hash20: hash20,
+    );
+  }
+
   static Future<({String address, Uint8List publicKey, Uint8List seed32})>
       deriveEqxSigningKeyPair(
     String mnemonic, {
@@ -722,7 +733,7 @@ class EqxMultiChainVault {
               'params': [address],
             }),
           )
-          .timeout(const Duration(seconds: 4));
+          .timeout(NetworkController.defaultRpcRequestTimeout);
       if (res.statusCode == 200) {
         final decoded = jsonDecode(res.body);
         if (decoded is! Map<String, dynamic> ||

@@ -38,7 +38,7 @@ class EqxV2RpcClient {
             'id': DateTime.now().millisecondsSinceEpoch,
           }),
         )
-        .timeout(const Duration(seconds: 6));
+        .timeout(NetworkController.defaultRpcRequestTimeout);
 
     if (response.statusCode != 200) {
       throw Exception('HTTP ${response.statusCode}: ${response.body}');
@@ -183,6 +183,7 @@ class EqxV2UtilitySheet extends StatefulWidget {
 class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
   late int _tabIndex;
   late TextEditingController _rpcCtrl;
+  int _lastNetworkEpoch = NetworkController.instance.cacheEpoch;
   final TextEditingController _nameCtrl = TextEditingController(text: '@alice_dev.eqx');
   final TextEditingController _proofCtrl = TextEditingController();
   final TextEditingController _rawTxCtrl = TextEditingController();
@@ -226,9 +227,16 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
 
   void _onNetworkChanged() {
     if (!mounted) return;
-    final netConfig = NetworkController.instance.config;
+    final controller = NetworkController.instance;
+    final netConfig = controller.config;
+    if (controller.cacheEpoch == _lastNetworkEpoch) {
+      setState(() {});
+      return;
+    }
+    _lastNetworkEpoch = controller.cacheEpoch;
     setState(() {
       _rpcCtrl.text = netConfig.rpcUrl;
+      _loading = false;
       _errorText = null;
       _nameResult = null;
       _proofResult = null;
@@ -236,7 +244,7 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
       _txResult = null;
       _faucetResult = null;
     });
-    if (_tabIndex == 2 && NetworkController.instance.backgroundPollingEnabled) {
+    if (_tabIndex == 2 && controller.backgroundPollingEnabled) {
       _loadMetrics();
     }
   }
@@ -281,6 +289,7 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
       setState(() => _errorText = addrError);
       return;
     }
+    final requestEpoch = NetworkController.instance.cacheEpoch;
     setState(() {
       _loading = true;
       _errorText = null;
@@ -288,19 +297,26 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
     });
     try {
       final res = await _client.call('eqx_faucet', [recipient]);
-      if (!mounted) return;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       setState(() => _faucetResult = res);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       setState(() => _errorText = e.toString().replaceFirst('Exception: ', ''));
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
+        setState(() => _loading = false);
+      }
     }
   }
 
   Future<void> _lookupNameOrAddress() async {
     final query = _nameCtrl.text.trim();
     if (query.isEmpty) return;
+    final requestEpoch = NetworkController.instance.cacheEpoch;
     setState(() {
       _loading = true;
       _errorText = null;
@@ -320,24 +336,31 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
         res = {
           'found': true,
           'handle': 'Direct ${netConfig.symbol} Address',
-          'owner_address': bal['address'],
+          'owner_address': bal['address'] ?? query,
           'balance_eqx': bal['balance_eqx'],
           'balance_atomic': bal['balance_atomic'],
         };
       }
-      if (!mounted) return;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       setState(() => _nameResult = res);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       setState(() => _errorText = e.toString().replaceFirst('Exception: ', ''));
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
+        setState(() => _loading = false);
+      }
     }
   }
 
   Future<void> _verifyProof() async {
     final hashHex = _proofCtrl.text.trim();
     if (hashHex.isEmpty) return;
+    final requestEpoch = NetworkController.instance.cacheEpoch;
     setState(() {
       _loading = true;
       _errorText = null;
@@ -345,36 +368,55 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
     });
     try {
       final res = await _client.call('eqx_verifyProof', [hashHex]);
-      if (!mounted) return;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       setState(() => _proofResult = res);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       setState(() => _errorText = e.toString().replaceFirst('Exception: ', ''));
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
+        setState(() => _loading = false);
+      }
     }
   }
 
   Future<void> _loadMetrics() async {
+    final requestEpoch = NetworkController.instance.cacheEpoch;
     setState(() {
       _loading = true;
       _errorText = null;
     });
     try {
-      final res = await _client.call('eqx_getMetrics', const []);
-      if (!mounted) return;
+      Map<String, dynamic> res;
+      try {
+        res = await _client.call('eqx_getMetrics', const []);
+      } catch (_) {
+        res = await _client.call('eqx_getChainInfo', const []);
+      }
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       setState(() => _metricsResult = res);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       setState(() => _errorText = e.toString().replaceFirst('Exception: ', ''));
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
+        setState(() => _loading = false);
+      }
     }
   }
 
   Future<void> _broadcastRawTx() async {
     final rawHex = _rawTxCtrl.text.trim();
     if (rawHex.isEmpty) return;
+    final requestEpoch = NetworkController.instance.cacheEpoch;
     setState(() {
       _loading = true;
       _errorText = null;
@@ -387,13 +429,19 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
         throw StateError('Transaction broadcast was not authorized.');
       }
       final res = await _client.call('eqx_sendRawTransaction', [rawHex]);
-      if (!mounted) return;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       setState(() => _txResult = res);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       setState(() => _errorText = e.toString().replaceFirst('Exception: ', ''));
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
+        setState(() => _loading = false);
+      }
     }
   }
 
@@ -446,9 +494,18 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
             const TestnetModeBanner(),
             if (netConfig.isTestnet) const SizedBox(height: 8),
             Text(
-              '${netConfig.name} • Chain ID ${netConfig.chainId} (${netConfig.chainIdHex}) • Prefix "${netConfig.addressPrefix}"',
+              () {
+                final ctrl = NetworkController.instance;
+                final chain = ctrl.liveChainId ?? netConfig.chainId;
+                final status = ctrl.nodeOnline
+                    ? 'Online • Height #${ctrl.liveTipHeight ?? 0}'
+                    : (ctrl.checkingNodeHealth ? 'Checking Node...' : 'Node Standby');
+                return '${netConfig.name} • Chain ID $chain (${netConfig.chainIdHex}) • Prefix "${netConfig.addressPrefix}" • $status';
+              }(),
               style: TextStyle(
-                color: NetworkColors.forNetwork(netConfig.network),
+                color: NetworkController.instance.nodeOnline
+                    ? const Color(0xFF10B981)
+                    : NetworkColors.forNetwork(netConfig.network),
                 fontSize: 11,
                 fontWeight: FontWeight.w600,
               ),
@@ -466,6 +523,8 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
               spacing: 8,
               runSpacing: 6,
               children: [
+                if (netConfig.isTestnet)
+                  _presetBtn('Render Testnet', 'https://equinox-core.onrender.com'),
                 _presetBtn('Localhost (:$port)', 'http://127.0.0.1:$port'),
                 _presetBtn('Android Emulator', 'http://10.0.2.2:$port'),
                 ActionChip(
@@ -593,7 +652,8 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
                 ? {
                     'Handle': '${_nameResult!['handle'] ?? ''}',
                     'Address': '${_nameResult!['owner_address'] ?? ''}',
-                    'Balance': '${_nameResult!['balance_eqx'] ?? '0'} EQX',
+                    'Balance':
+                        '${_nameResult!['balance_eqx'] ?? '0'} ${NetworkController.instance.config.symbol}',
                     if (_nameResult!['registered_height'] != null)
                       'Registered Block': '#${_nameResult!['registered_height']}',
                     if (_nameResult!['expires_height'] != null)
@@ -666,13 +726,17 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
         if (_metricsResult != null) ...[
           const SizedBox(height: 10),
           _infoCard({
-            'Network': '${_metricsResult!['network']} (Chain ${_metricsResult!['chain_id']})',
-            'Tip Height': '#${_metricsResult!['tip_height']}',
-            'Connected Peers': '${_metricsResult!['connected_peers']}',
-            'Pending Mempool TXs': '${_metricsResult!['pending_txns']}',
+            'Network':
+                '${_metricsResult!['network'] ?? netConfig.name} (Chain ${_metricsResult!['chain_id'] ?? netConfig.chainId})',
+            'Tip Height':
+                '#${_metricsResult!['tip_height'] ?? _metricsResult!['best_height'] ?? 0}',
+            'Connected Peers':
+                '${_metricsResult!['connected_peers'] ?? _metricsResult!['active_peers'] ?? 0}',
+            'Pending Mempool TXs':
+                '${_metricsResult!['pending_txns'] ?? _metricsResult!['mempool_tx_count'] ?? 0}',
             'Registered @names': '${_metricsResult!['registered_names'] ?? 0}',
             'Anchored Proofs': '${_metricsResult!['anchored_proofs'] ?? 0}',
-            'UTXO Count': '${_metricsResult!['utxo_count']}',
+            'UTXO Count': '${_metricsResult!['utxo_count'] ?? 0}',
           }),
         ],
         if (netConfig.faucetEnabled) ...[

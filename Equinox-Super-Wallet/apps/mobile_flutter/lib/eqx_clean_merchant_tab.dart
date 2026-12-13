@@ -15,6 +15,7 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
   String _selectedChain = 'EQX';
   MultiChainAddresses? _addrs;
   bool _checking = false;
+  int _lastNetworkEpoch = NetworkController.instance.cacheEpoch;
 
   final TextEditingController _amountCtrl = TextEditingController();
   final TextEditingController _memoCtrl = TextEditingController();
@@ -36,6 +37,12 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
 
   void _onNetworkChanged() {
     if (!mounted) return;
+    final controller = NetworkController.instance;
+    if (controller.cacheEpoch == _lastNetworkEpoch) {
+      setState(() {});
+      return;
+    }
+    _lastNetworkEpoch = controller.cacheEpoch;
     setState(() => _addrs = null);
     _initAddresses();
   }
@@ -79,27 +86,38 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
 
   Future<void> _checkOnChainPayment() async {
     if (_addrs == null) return;
+    final config = NetworkController.instance.config;
+    final requestEpoch = NetworkController.instance.cacheEpoch;
     setState(() => _checking = true);
     try {
-      final list = await EqxMultiChainVault.fetchAllBalances(_addrs!);
-      final match = list.where((b) => b.symbol == _selectedChain).firstOrNull;
+      final list = await EqxMultiChainVault.fetchAllBalances(
+        _addrs!,
+        networkConfig: config,
+      );
+      final match = _selectedChain == 'EQX'
+          ? list
+              .where((b) => b.symbol == config.symbol || b.symbol == 'EQX')
+              .firstOrNull
+          : list.where((b) => b.symbol == _selectedChain).firstOrNull;
       final balance = match?.balance;
-      if (mounted) {
+      final displaySymbol =
+          _selectedChain == 'EQX' ? config.symbol : _selectedChain;
+      if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
         setState(() => _checking = false);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             behavior: SnackBarBehavior.floating,
             content: Text(
               balance == null
-                  ? 'No $_selectedChain balance data available. This does not verify an invoice payment.'
-                  : 'Balance observed: $balance $_selectedChain. This does not verify an invoice payment.',
+                  ? 'No $displaySymbol balance data available. This does not verify an invoice payment.'
+                  : 'Balance observed: $balance $displaySymbol. This does not verify an invoice payment.',
             ),
             backgroundColor: const Color(0xFF1F2430),
           ),
         );
       }
     } catch (_) {
-      if (mounted) {
+      if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
         setState(() => _checking = false);
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(

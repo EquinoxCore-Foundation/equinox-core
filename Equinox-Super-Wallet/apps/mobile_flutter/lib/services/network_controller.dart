@@ -1,6 +1,9 @@
+import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:http/http.dart' as http;
 import 'dapp_request_service.dart';
 
 enum EquinoxNetwork {
@@ -52,7 +55,7 @@ class EquinoxNetworkConfig {
     symbol: 'tEQX',
     chainId: 9333,
     chainIdHex: '0x2475',
-    defaultRpcUrl: 'http://127.0.0.1:19333',
+    defaultRpcUrl: 'https://equinox-core.onrender.com',
     addressPrefix: 'teqx',
     addressVersionByte: 0x6f,
     faucetEnabled: true,
@@ -91,6 +94,17 @@ class EquinoxNetworkConfig {
     return defaultPort;
   }
 
+  String get rpcEndpointLabel {
+    final parsed = Uri.tryParse(rpcUrl);
+    if (parsed != null && parsed.hasPort && parsed.port > 0) {
+      return 'RPC :${parsed.port}';
+    }
+    if (parsed?.scheme == 'https') {
+      return 'RPC HTTPS';
+    }
+    return 'RPC :$defaultPort';
+  }
+
   EquinoxNetworkConfig copyWithCustomRpc(String? url) {
     final normalized = normalizeRpcUrl(url, fallback: defaultRpcUrl);
     final hasOverride =
@@ -110,24 +124,40 @@ class EquinoxNetworkConfig {
   }
 
   static String normalizeRpcUrl(String? raw, {required String fallback}) {
-    final trimmed = (raw ?? '').trim();
+    final trimmed = (raw ?? '').trim().replaceAll(RegExp(r'/+$'), '');
     if (trimmed.isEmpty || trimmed.contains(' ')) {
       return fallback;
     }
     if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
       return trimmed;
     }
-    final fallbackPort = Uri.tryParse(fallback)?.port ?? 19333;
+    final fallbackUri = Uri.tryParse(fallback);
+    final fallbackPort =
+        (fallbackUri != null && fallbackUri.hasPort) ? fallbackUri.port : 19333;
     if (trimmed.contains(':')) {
       return 'http://$trimmed';
+    }
+    final isLocalHost = trimmed == 'localhost' ||
+        RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(trimmed);
+    if (!isLocalHost && fallbackUri?.scheme == 'https') {
+      return 'https://$trimmed';
     }
     return 'http://$trimmed:$fallbackPort';
   }
 
-  static EquinoxNetwork? tryParseChainId(String raw) {
+  static EquinoxNetwork? tryParseChainId(
+    String raw, {
+    EquinoxNetwork? currentNetwork,
+  }) {
     final normalized = raw.trim().toLowerCase();
-    if (normalized == '0x2475' || normalized == '9333') {
+    if (normalized == 'mainnet') {
+      return EquinoxNetwork.mainnet;
+    }
+    if (normalized == 'testnet') {
       return EquinoxNetwork.testnet;
+    }
+    if (normalized == '0x2475' || normalized == '9333') {
+      return currentNetwork ?? EquinoxNetwork.testnet;
     }
     if (normalized == '0x4b85' || normalized == '19333') {
       return EquinoxNetwork.testnet;
@@ -175,6 +205,9 @@ class NetworkController extends ChangeNotifier {
 
   static final NetworkController instance = NetworkController._();
 
+  static const Duration defaultRpcConnectTimeout = Duration(seconds: 25);
+  static const Duration defaultRpcRequestTimeout = Duration(seconds: 25);
+
   static const _storage = FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),
   );
@@ -195,11 +228,21 @@ class NetworkController extends ChangeNotifier {
   int _cacheEpoch = 0;
   bool _initialized = false;
   bool _backgroundPollingEnabled = true;
+  bool _nodeOnline = false;
+  bool _checkingNodeHealth = false;
+  int? _liveChainId;
+  int? _liveTipHeight;
+  String? _nodeHealthError;
 
   EquinoxNetwork get activeNetwork => _activeNetwork;
   int get cacheEpoch => _cacheEpoch;
   bool get isInitialized => _initialized;
   bool get backgroundPollingEnabled => _backgroundPollingEnabled;
+  bool get nodeOnline => _nodeOnline;
+  bool get checkingNodeHealth => _checkingNodeHealth;
+  int? get liveChainId => _liveChainId;
+  int? get liveTipHeight => _liveTipHeight;
+  String? get nodeHealthError => _nodeHealthError;
   List<Map<String, dynamic>> get cachedBalances =>
       List.unmodifiable(_cachedBalances);
   List<Map<String, dynamic>> get cachedUtxos => List.unmodifiable(_cachedUtxos);
@@ -226,6 +269,112 @@ class NetworkController extends ChangeNotifier {
     _cachedBalances = [];
     _cachedUtxos = [];
     _cachedTransactions = [];
+    _nodeOnline = false;
+    _checkingNodeHealth = false;
+    _liveChainId = null;
+    _liveTipHeight = null;
+    _nodeHealthError = null;
+  }
+
+  static int? _parseIntField(dynamic raw) {
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
+
+  Future<bool> refreshNodeHealth({http.Client? httpClient}) async {
+    final requestEpoch = _cacheEpoch;
+    final activeConfig = config;
+    final targetUri = Uri.parse(activeConfig.rpcUrl);
+    final client = httpClient ?? http.Client();
+    final ownsClient = httpClient == null;
+
+    await Future<void>.microtask(() {});
+    if (requestEpoch != _cacheEpoch) {
+      if (ownsClient) {
+        client.close();
+      }
+      return _nodeOnline;
+    }
+
+    _checkingNodeHealth = true;
+    notifyListeners();
+
+    try {
+      String? lastError;
+      for (final method in const <String>[
+        'eqx_getMetrics',
+        'eqx_getChainInfo',
+        'eqx_getNodeStatus',
+      ]) {
+        try {
+          final response = await client
+              .post(
+                targetUri,
+                headers: const {'Content-Type': 'application/json'},
+                body: jsonEncode({
+                  'jsonrpc': '2.0',
+                  'id': DateTime.now().millisecondsSinceEpoch,
+                  'method': method,
+                  'params': const <dynamic>[],
+                }),
+              )
+              .timeout(defaultRpcRequestTimeout);
+
+          if (response.statusCode != 200) {
+            lastError = 'HTTP ${response.statusCode}';
+            continue;
+          }
+
+          final decoded = jsonDecode(response.body);
+          if (decoded is! Map<String, dynamic> || decoded['error'] != null) {
+            lastError = decoded is Map ? '${decoded['error']}' : 'RPC error';
+            continue;
+          }
+          final result = decoded['result'];
+          if (result is! Map<String, dynamic>) {
+            lastError = 'Malformed RPC result';
+            continue;
+          }
+
+          final tipHeight =
+              _parseIntField(result['tip_height'] ?? result['best_height']);
+          if (tipHeight == null) {
+            lastError = 'Missing tip_height / best_height';
+            continue;
+          }
+          final remoteChainId = _parseIntField(result['chain_id']);
+
+          if (requestEpoch != _cacheEpoch) {
+            return _nodeOnline;
+          }
+          _nodeOnline = true;
+          _checkingNodeHealth = false;
+          _liveChainId = remoteChainId ?? activeConfig.chainId;
+          _liveTipHeight = tipHeight;
+          _nodeHealthError = null;
+          notifyListeners();
+          return true;
+        } catch (e) {
+          lastError = e.toString();
+        }
+      }
+
+      if (requestEpoch == _cacheEpoch) {
+        _nodeOnline = false;
+        _checkingNodeHealth = false;
+        _liveChainId = null;
+        _liveTipHeight = null;
+        _nodeHealthError = lastError;
+        notifyListeners();
+      }
+      return false;
+    } finally {
+      if (ownsClient) {
+        client.close();
+      }
+    }
   }
 
   EquinoxNetworkConfig get config => EquinoxNetworkConfig.forNetwork(
@@ -288,7 +437,11 @@ class NetworkController extends ChangeNotifier {
 
       final webChain = await DappRequestService.loadActiveChain();
       if (webChain != null) {
-        final parsed = EquinoxNetworkConfig.tryParseChainId(webChain);
+        final parsed = EquinoxNetworkConfig.tryParseChainId(
+          webChain,
+          currentNetwork:
+              savedNet == EquinoxNetwork.mainnet.name ? _activeNetwork : null,
+        );
         if (parsed != null) {
           _activeNetwork = parsed;
         }
@@ -296,6 +449,9 @@ class NetworkController extends ChangeNotifier {
       _initialized = true;
       await _syncDappProviderChain();
       notifyListeners();
+      if (_backgroundPollingEnabled) {
+        unawaited(refreshNodeHealth());
+      }
     } catch (error, stackTrace) {
       _initialized = true;
       FlutterError.reportError(
@@ -321,10 +477,16 @@ class NetworkController extends ChangeNotifier {
     if (changed) {
       await _syncDappProviderChain();
     }
+    if (_backgroundPollingEnabled) {
+      unawaited(refreshNodeHealth());
+    }
   }
 
   Future<void> switchByChainId(String chainIdHexOrDecimal) async {
-    final parsed = EquinoxNetworkConfig.tryParseChainId(chainIdHexOrDecimal);
+    final parsed = EquinoxNetworkConfig.tryParseChainId(
+      chainIdHexOrDecimal,
+      currentNetwork: _activeNetwork,
+    );
     if (parsed == null) {
       throw FormatException(
         'Unsupported Equinox chain ID: $chainIdHexOrDecimal',
@@ -360,6 +522,9 @@ class NetworkController extends ChangeNotifier {
       clearSessionCaches();
       _runCacheClearHooks();
       notifyListeners();
+      if (_backgroundPollingEnabled) {
+        unawaited(refreshNodeHealth());
+      }
     } else {
       notifyListeners();
     }

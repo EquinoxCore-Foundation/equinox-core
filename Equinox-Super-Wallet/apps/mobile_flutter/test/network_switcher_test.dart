@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import 'package:equinox_super_wallet/eqx_easy_pay_sheet.dart';
+import 'package:equinox_super_wallet/eqx_launchpad_tab.dart';
 import 'package:equinox_super_wallet/eqx_multichain_vault.dart';
 import 'package:equinox_super_wallet/eqx_pos_pay_any_coin.dart';
 import 'package:equinox_super_wallet/eqx_v2_rpc_sheet.dart';
@@ -8,6 +11,8 @@ import 'package:equinox_super_wallet/services/network_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -70,9 +75,9 @@ void main() {
 
     // Defaults to Testnet during testing.
     expect(controller.activeNetwork, EquinoxNetwork.testnet);
-    expect(controller.chainId, 19333);
-    expect(controller.chainIdHex, '0x4b85');
-    expect(controller.rpcUrl, 'http://127.0.0.1:19333');
+    expect(controller.chainId, 9333);
+    expect(controller.chainIdHex, '0x2475');
+    expect(controller.rpcUrl, 'https://equinox-core.onrender.com');
     expect(controller.addressPrefix, 'teqx');
     expect(controller.symbol, 'tEQX');
     expect(controller.faucetEnabled, isTrue);
@@ -115,8 +120,9 @@ void main() {
     expect(controller.rpcUrl, 'http://10.0.2.2:9333');
 
     await controller.switchNetwork(EquinoxNetwork.testnet);
-    expect(controller.chainId, 19333);
-    expect(controller.rpcUrl, 'http://127.0.0.1:19333');
+    expect(controller.chainId, 9333);
+    expect(controller.chainIdHex, '0x2475');
+    expect(controller.rpcUrl, 'https://equinox-core.onrender.com');
     expect(controller.addressPrefix, 'teqx');
     expect(controller.faucetEnabled, isTrue);
 
@@ -141,6 +147,10 @@ void main() {
     );
     expect(
       controller.validateRecipientAddress('eqx1mainrecipient000000000000'),
+      isNull,
+    );
+    expect(
+      controller.validateRecipientAddress('E1mainstandardrecipient000000'),
       isNull,
     );
 
@@ -197,6 +207,10 @@ void main() {
       controller.validateRecipientAddress('teqx1testrecipient000000000000'),
       isNull,
     );
+    expect(
+      controller.validateRecipientAddress('E1teststandardrecipient000000'),
+      isNull,
+    );
 
     await expectLater(
       EqxMultiChainVault.prepareSignedEquinoxTransfer(
@@ -225,12 +239,104 @@ void main() {
     expect(mainnetAddrs.addressPrefix, 'eqx');
 
     expect(testnetAddrs.eqxAddress, startsWith('teqx'));
-    expect(testnetAddrs.chainId, 19333);
+    expect(testnetAddrs.chainId, 9333);
     expect(testnetAddrs.addressPrefix, 'teqx');
 
     // EVM and Bitcoin addresses remain identical and unmodified.
     expect(mainnetAddrs.evmAddress, testnetAddrs.evmAddress);
     expect(mainnetAddrs.bitcoinAddress, testnetAddrs.bitcoinAddress);
+  });
+
+  test(
+      'shared chain ID 9333/0x2475 preserves Mainnet selection and HTTPS RPC label',
+      () async {
+    final controller = NetworkController.instance;
+    await controller.switchNetwork(EquinoxNetwork.mainnet);
+    await controller.switchByChainId('0x2475');
+    expect(controller.activeNetwork, EquinoxNetwork.mainnet);
+
+    await controller.setCustomRpcUrl(
+      EquinoxNetwork.testnet,
+      'https://equinox-node.onrender.com',
+    );
+    await controller.switchNetwork(EquinoxNetwork.testnet);
+    expect(controller.config.rpcEndpointLabel, 'RPC HTTPS');
+    expect(
+      NetworkController.defaultRpcConnectTimeout,
+      const Duration(seconds: 25),
+    );
+    expect(
+      NetworkController.defaultRpcRequestTimeout,
+      const Duration(seconds: 25),
+    );
+    expect(
+      EquinoxNetworkConfig.normalizeRpcUrl(
+        'equinox-core.onrender.com/',
+        fallback: EquinoxNetworkConfig.testnet.defaultRpcUrl,
+      ),
+      'https://equinox-core.onrender.com',
+    );
+  });
+
+  test(
+      'NetworkController Save RPC refreshes global health state via eqx_getMetrics / eqx_getChainInfo without optional Launchpad methods',
+      () async {
+    final seenUrls = <String>[];
+    final mockClient = MockClient((req) async {
+      seenUrls.add(req.url.toString());
+      final decoded = jsonDecode(req.body) as Map<String, dynamic>;
+      final method = decoded['method'] as String;
+      if (method == 'eqx_getMetrics') {
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'error': {'code': -32601, 'message': 'Try chain info'},
+          }),
+          200,
+        );
+      }
+      if (method == 'eqx_getChainInfo') {
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': {
+              'chain_id': 9333,
+              'best_height': 77,
+              'active_peers': 2,
+              'mempool_tx_count': 0,
+            },
+          }),
+          200,
+        );
+      }
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': decoded['id'],
+          'error': {'code': -32601, 'message': 'Method not found'},
+        }),
+        200,
+      );
+    });
+
+    final controller = NetworkController.instance;
+    controller.resetForTesting(
+      network: EquinoxNetwork.testnet,
+      backgroundPollingEnabled: false,
+    );
+    await controller.setCustomRpcUrl(
+      EquinoxNetwork.testnet,
+      'https://custom-rpc.example:19333',
+    );
+    expect(controller.rpcUrl, 'https://custom-rpc.example:19333');
+    final ok = await controller.refreshNodeHealth(httpClient: mockClient);
+    expect(ok, isTrue);
+    expect(controller.nodeOnline, isTrue);
+    expect(controller.liveChainId, 9333);
+    expect(controller.liveTipHeight, 77);
+    expect(seenUrls, everyElement('https://custom-rpc.example:19333'));
   });
 
   testWidgets(
@@ -341,13 +447,86 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
 
     expect(find.byKey(const ValueKey('rpc-testnet-faucet-btn')), findsOneWidget);
-    expect(find.textContaining('http://127.0.0.1:19333'), findsWidgets);
+    expect(find.textContaining('https://equinox-core.onrender.com'), findsWidgets);
+    expect(find.textContaining('Localhost (:19333)'), findsOneWidget);
 
     await NetworkController.instance.switchNetwork(EquinoxNetwork.mainnet);
     await tester.pump(const Duration(milliseconds: 50));
 
     expect(find.byKey(const ValueKey('rpc-testnet-faucet-btn')), findsNothing);
     expect(find.textContaining('http://127.0.0.1:9333'), findsWidgets);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
+  testWidgets(
+      'Dashboard and Launchpad display green Online badge with live Chain ID and Block Height when node returns metrics without eqx_listTokens',
+      (tester) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(450, 900));
+
+    final mockClient = MockClient((req) async {
+      final decoded = jsonDecode(req.body) as Map<String, dynamic>;
+      final method = decoded['method'] as String;
+      if (method == 'eqx_getMetrics' || method == 'eqx_getChainInfo') {
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': {
+              'chain_id': 9333,
+              'tip_height': 128,
+              'best_height': 128,
+              'connected_peers': 4,
+              'pending_txns': 1,
+              'utxo_count': 12,
+            },
+          }),
+          200,
+        );
+      }
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': decoded['id'],
+          'error': {'code': -32601, 'message': 'Method not found'},
+        }),
+        200,
+      );
+    });
+
+    final controller = NetworkController.instance;
+    controller.resetForTesting(
+      network: EquinoxNetwork.testnet,
+      backgroundPollingEnabled: false,
+    );
+    await controller.setCustomRpcUrl(
+      EquinoxNetwork.testnet,
+      'https://equinox-core.onrender.com',
+    );
+    await controller.refreshNodeHealth(httpClient: mockClient);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EquinoxCleanShell(
+          vaultName: 'Main Vault',
+          vaultAddress: '',
+          onSignOut: () {},
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.textContaining('Online • Chain 9333 • #128'), findsOneWidget);
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(body: EqxLaunchpadTab()),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Online • Chain 9333 • #128'), findsOneWidget);
+    expect(find.text('Equinox Node Offline'), findsNothing);
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();

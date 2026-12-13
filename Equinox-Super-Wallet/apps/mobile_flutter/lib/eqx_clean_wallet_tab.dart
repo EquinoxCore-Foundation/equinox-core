@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -60,6 +61,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   bool _hideBalance = false;
   bool _claimingFaucet = false;
   bool _opIsBuy = true;
+  int _lastNetworkEpoch = NetworkController.instance.cacheEpoch;
   String _chartSymbol = 'BTC';
   String _opAsset = 'BTC';
   final TextEditingController _opAmountCtrl = TextEditingController(text: '250');
@@ -112,23 +114,33 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
 
   void _onNetworkChanged() {
     if (!mounted) return;
-    final shouldPoll = NetworkController.instance.backgroundPollingEnabled;
+    final controller = NetworkController.instance;
+    if (controller.cacheEpoch == _lastNetworkEpoch) {
+      setState(() {});
+      return;
+    }
+    _lastNetworkEpoch = controller.cacheEpoch;
+    final shouldPoll = controller.backgroundPollingEnabled;
     setState(() {
       _addrs = null;
       _balances = [];
       _loading = shouldPoll;
     });
-    NetworkController.instance.clearSessionCaches();
-    PosTransactionHistory.clear();
     if (shouldPoll) {
       _loadRealVault();
     }
   }
 
   Future<void> _loadRealVault() async {
-    final config = NetworkController.instance.config;
-    final requestEpoch = NetworkController.instance.cacheEpoch;
-    setState(() => _loading = true);
+    final controller = NetworkController.instance;
+    final config = controller.config;
+    final requestEpoch = controller.cacheEpoch;
+    if (!_loading) {
+      setState(() => _loading = true);
+    }
+    if (controller.backgroundPollingEnabled && !controller.checkingNodeHealth) {
+      unawaited(controller.refreshNodeHealth());
+    }
     try {
       final seed = await EqxMultiChainVault.requireUnlockedSeed();
       final addrs =
@@ -243,6 +255,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
 
   Future<void> _claimTestnetFaucet() async {
     final config = NetworkController.instance.config;
+    final requestEpoch = NetworkController.instance.cacheEpoch;
     if (!config.faucetEnabled) return;
     final address = _addrs?.eqxAddress ?? '';
     if (address.isEmpty) return;
@@ -251,7 +264,9 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     try {
       await EquinoxRpcService(networkConfig: config)
           .requestTestnetFaucet(recipientAddress: address);
-      if (!mounted) return;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('Testnet ${config.symbol} faucet request submitted!'),
@@ -260,7 +275,9 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
       );
       await _loadRealVault();
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('Faucet request failed: $e'),
@@ -954,17 +971,53 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                             color: palette.inputWell,
                             borderRadius: BorderRadius.circular(999),
                             border: Border.all(
-                              color: netColor.withValues(alpha: 0.35),
+                              color: (NetworkController.instance.nodeOnline
+                                      ? const Color(0xFF10B981)
+                                      : netColor)
+                                  .withValues(alpha: 0.42),
                             ),
                           ),
-                          child: Text(
-                            'Chain ${netConfig.chainId} • RPC :${netConfig.rpcPort}',
-                            style: TextStyle(
-                              color: netColor,
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
-                              fontFamily: 'monospace',
-                            ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 6.5,
+                                height: 6.5,
+                                decoration: BoxDecoration(
+                                  color: NetworkController.instance.nodeOnline
+                                      ? const Color(0xFF10B981)
+                                      : netColor,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  () {
+                                    final netCtrl = NetworkController.instance;
+                                    final chain = netCtrl.liveChainId ??
+                                        netConfig.chainId;
+                                    if (netCtrl.nodeOnline) {
+                                      final height = netCtrl.liveTipHeight;
+                                      return height != null
+                                          ? 'Online • Chain $chain • #$height'
+                                          : 'Online • Chain $chain • ${netConfig.rpcEndpointLabel}';
+                                    }
+                                    return 'Chain $chain • ${netConfig.rpcEndpointLabel}';
+                                  }(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: NetworkController.instance.nodeOnline
+                                        ? const Color(0xFF10B981)
+                                        : netColor,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                    fontFamily: 'monospace',
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ),

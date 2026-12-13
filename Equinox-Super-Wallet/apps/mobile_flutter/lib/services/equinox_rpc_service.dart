@@ -12,10 +12,14 @@ class EquinoxRpcService {
   EquinoxRpcService({
     EquinoxNetworkConfig? networkConfig,
     this.bearerToken,
+    this.connectTimeout = NetworkController.defaultRpcConnectTimeout,
+    this.requestTimeout = NetworkController.defaultRpcRequestTimeout,
   }) : _overrideConfig = networkConfig;
 
   final EquinoxNetworkConfig? _overrideConfig;
   final String? bearerToken;
+  final Duration connectTimeout;
+  final Duration requestTimeout;
 
   EquinoxNetworkConfig get networkConfig =>
       _overrideConfig ?? NetworkController.instance.config;
@@ -187,37 +191,96 @@ class EquinoxRpcService {
   }
 
   Future<JsonMap> _call(String method, Object params) async {
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+    final client = HttpClient()..connectionTimeout = connectTimeout;
     try {
-      final request = await client.postUrl(Uri.parse(rpcUrl));
-      request.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
-      final token = bearerToken?.trim() ?? '';
-      if (token.isNotEmpty) {
-        request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
-      }
-      final payload = jsonEncode({
-        'jsonrpc': '2.0',
-        'id': DateTime.now().millisecondsSinceEpoch,
-        'method': method,
-        'params': params,
-      });
-      request.write(payload);
-      final response = await request.close();
-      final body = await response.transform(utf8.decoder).join();
-      final decoded = jsonDecode(body);
-      if (decoded is Map) {
-        return Map<String, dynamic>.from(decoded);
-      }
-      return <String, dynamic>{'error': 'Invalid JSON-RPC response'};
+      return await () async {
+        final request = await client.postUrl(Uri.parse(rpcUrl));
+        request.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+        final token = bearerToken?.trim() ?? '';
+        if (token.isNotEmpty) {
+          request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+        }
+        final payload = jsonEncode({
+          'jsonrpc': '2.0',
+          'id': DateTime.now().millisecondsSinceEpoch,
+          'method': method,
+          'params': params,
+        });
+        request.write(payload);
+        final response = await request.close();
+        final body = await response.transform(utf8.decoder).join();
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          try {
+            final decodedErr = jsonDecode(body);
+            if (decodedErr is Map && decodedErr['error'] != null) {
+              return Map<String, dynamic>.from(decodedErr);
+            }
+          } catch (_) {}
+          return <String, dynamic>{
+            'error': <String, dynamic>{
+              'code': response.statusCode,
+              'message': 'HTTP ${response.statusCode}',
+            },
+          };
+        }
+        final decoded = jsonDecode(body);
+        if (decoded is Map) {
+          return Map<String, dynamic>.from(decoded);
+        }
+        return <String, dynamic>{'error': 'Invalid JSON-RPC response'};
+      }()
+          .timeout(requestTimeout);
     } finally {
       client.close(force: true);
     }
   }
 
+  static JsonMap normalizeNodeStatus(Map<String, dynamic> raw) {
+    return <String, dynamic>{
+      ...raw,
+      'tip_height': raw['tip_height'] ?? raw['best_height'] ?? 0,
+      'best_height': raw['best_height'] ?? raw['tip_height'] ?? 0,
+      'connected_peers': raw['connected_peers'] ?? raw['active_peers'] ?? 0,
+      'active_peers': raw['active_peers'] ?? raw['connected_peers'] ?? 0,
+      'pending_txns': raw['pending_txns'] ?? raw['mempool_tx_count'] ?? 0,
+      'mempool_tx_count': raw['mempool_tx_count'] ?? raw['pending_txns'] ?? 0,
+      'finalized_height': raw['finalized_height'] ?? 0,
+      'utxo_count': raw['utxo_count'] ?? 0,
+    };
+  }
+
+  Future<JsonMap> getNodeStatus() async {
+    for (final method in const <String>[
+      'eqx_getMetrics',
+      'eqx_getChainInfo',
+      'eqx_getNodeStatus',
+    ]) {
+      final res = await _call(method, const <dynamic>[]);
+      if (res['error'] == null && res['result'] is Map) {
+        final result = Map<String, dynamic>.from(res['result'] as Map);
+        return normalizeNodeStatus(result);
+      }
+    }
+    throw StateError('Unable to query Equinox node status.');
+  }
+
   Future<bool> isNodeOnline() async {
     try {
-      final res = await _call('eqx_listTokens', <String, dynamic>{});
-      return res['ok'] == true || res['result'] != null;
+      for (final method in const <String>[
+        'eqx_getMetrics',
+        'eqx_getChainInfo',
+        'eqx_getNodeStatus',
+      ]) {
+        final res = await _call(method, const <dynamic>[]);
+        if (res['error'] == null && res['result'] is Map) {
+          final result = Map<String, dynamic>.from(res['result'] as Map);
+          final height = result['tip_height'] ?? result['best_height'];
+          if (height != null) {
+            return true;
+          }
+        }
+      }
+      return false;
     } catch (_) {
       return false;
     }
@@ -261,7 +324,9 @@ class EquinoxRpcService {
         mnemonic,
         networkConfig: cfg,
       );
-      if (kp.address != creator.trim()) {
+      final standardAddr =
+          EqxMultiChainVault.deriveStandardEqxAddress(kp.publicKey);
+      if (kp.address != creator.trim() && standardAddr != creator.trim()) {
         return <String, dynamic>{
           'ok': false,
           'error': 'Creator address does not match unlocked wallet key',
@@ -329,7 +394,9 @@ class EquinoxRpcService {
         mnemonic,
         networkConfig: cfg,
       );
-      if (kp.address != from.trim()) {
+      final standardAddr =
+          EqxMultiChainVault.deriveStandardEqxAddress(kp.publicKey);
+      if (kp.address != from.trim() && standardAddr != from.trim()) {
         return <String, dynamic>{
           'ok': false,
           'error': 'Sender address does not match unlocked wallet key',

@@ -1311,7 +1311,8 @@ Connection: close\r\n\r\n{}",
                 }
             }
 
-            "eqx_getNodeStatus" | "eqx_getChainInfo" | "getblockchaininfo" => {
+            "eqx_getNodeStatus" | "eqx_getChainInfo" | "eqx_getMetrics" | "eqx_getExplorerStats" | "getblockchaininfo" => {
+                let pending = state.mempool.len();
                 JsonRpcResponse::success(
                     req_id,
                     json!({
@@ -1322,15 +1323,20 @@ Connection: close\r\n\r\n{}",
                         "symbol": SYMBOL,
                         "decimals": TOKEN_DECIMALS,
                         "max_supply_atomic": MAX_SUPPLY,
+                        "tip_height": state.best_height,
                         "best_height": state.best_height,
                         "finalized_height": state.finalized_height,
-                        "mempool_tx_count": state.mempool.len(),
+                        "pending_txns": pending,
+                        "mempool_tx_count": pending,
                         "utxo_count": state.utxo_set.len(),
+                        "connected_peers": state.peer_count,
                         "active_peers": state.peer_count,
                         "state_root": hex::encode(state.utxo_set.compute_state_root())
                     }),
                 )
             }
+
+            "eqx_chainId" => JsonRpcResponse::success(req_id, json!(active_chain_id)),
 
             other => {
                 JsonRpcResponse::error(req_id, -32601, format!("Method not found: '{}'", other))
@@ -1604,7 +1610,7 @@ mod tests {
             assert!(resp.error.unwrap().message.contains("disabled on mainnet"));
         }
 
-        // Testnet allows faucet calls and reports Testnet chain_id (19333)
+        // Testnet allows faucet calls and reports Public Testnet chain_id (9333 / 0x2475)
         let testnet_cfg = NetworkConfig::testnet();
         assert!(testnet_cfg.faucet_enabled);
         let testnet_shared = Arc::new(Mutex::new(RpcSharedState::new_with_network(
@@ -1630,7 +1636,7 @@ mod tests {
         );
         assert_eq!(
             RpcServer::process_json_rpc_payload(chain_req, &testnet_shared).result,
-            Some(json!("0x4b85"))
+            Some(json!("0x2475"))
         );
     }
 

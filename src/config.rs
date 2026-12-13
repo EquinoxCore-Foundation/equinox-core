@@ -33,7 +33,7 @@ pub const MAINNET_INITIAL_DIFFICULTY_BITS: u32 = 4;
 pub const MAINNET_GENESIS_TIMESTAMP: u64 = 1_729_468_800;
 
 // Testnet isolated protocol parameters
-pub const TESTNET_CHAIN_ID: u64 = 19333;
+pub const TESTNET_CHAIN_ID: u64 = 9333;
 pub const TESTNET_MAGIC_BYTES: [u8; 4] = [0x45, 0x51, 0x58, 0x02];
 pub const TESTNET_P2P_PORT: u16 = 19332;
 pub const TESTNET_RPC_PORT: u16 = 19333;
@@ -355,7 +355,7 @@ mod tests {
 
         let testnet = NetworkConfig::testnet();
         assert_eq!(testnet.network, Network::Testnet);
-        assert_eq!(testnet.chain_id, 19333);
+        assert_eq!(testnet.chain_id, 9333);
         assert_eq!(testnet.magic_bytes, [0x45, 0x51, 0x58, 0x02]);
         assert_eq!(testnet.p2p_port, 19332);
         assert_eq!(testnet.rpc_port, 19333);

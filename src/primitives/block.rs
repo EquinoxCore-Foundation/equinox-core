@@ -418,7 +418,7 @@ mod tests {
             .recipient_address
             .starts_with("teqx"));
         assert_eq!(mainnet_genesis.transactions[0].chain_id, 9333);
-        assert_eq!(testnet_genesis.transactions[0].chain_id, 19333);
+        assert_eq!(testnet_genesis.transactions[0].chain_id, 9333);
     }
 }
 

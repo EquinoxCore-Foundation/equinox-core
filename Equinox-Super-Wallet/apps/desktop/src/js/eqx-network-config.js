@@ -21,8 +21,8 @@
       id: "testnet",
       name: "Equinox Testnet",
       symbol: "tEQX",
-      chainId: 19333,
-      chainHex: "0x4b85",
+      chainId: 9333,
+      chainHex: "0x2475",
       defaultRpcUrl: "http://127.0.0.1:19333",
       p2pPort: 19332,
       addressPrefix: "teqx",
@@ -146,10 +146,10 @@
             reason: "Rejected Testnet address (teqx...) on Equinox Mainnet."
           };
         }
-        if (lower.indexOf("eqx") !== 0) {
+        if (lower.indexOf("eqx") !== 0 && trimmed.charAt(0) !== "E") {
           return {
             valid: false,
-            reason: "Invalid Equinox Mainnet address: expected prefix 'eqx'."
+            reason: "Invalid Equinox Mainnet address: expected prefix 'eqx' or 'E'."
           };
         }
       } else {
@@ -159,10 +159,10 @@
             reason: "Rejected Mainnet address (eqx...) on Equinox Testnet."
           };
         }
-        if (lower.indexOf("teqx") !== 0) {
+        if (lower.indexOf("teqx") !== 0 && trimmed.charAt(0) !== "E") {
           return {
             valid: false,
-            reason: "Invalid Equinox Testnet address: expected prefix 'teqx'."
+            reason: "Invalid Equinox Testnet address: expected prefix 'teqx' or 'E'."
           };
         }
       }

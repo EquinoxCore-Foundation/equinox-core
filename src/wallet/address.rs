@@ -47,9 +47,11 @@ fn decode_base58check(encoded: &str, expected_version: u8) -> Result<Hash160, St
     Ok(h160)
 }
 
-/// Decodes any supported Equinox address (`eqx...`, `teqx...`, or legacy `E...`)
-/// into its `(Network, Hash160)` pair while strictly verifying the 4-byte checksum.
-pub fn decode_address_payload(address: &str) -> Result<(Network, Hash160), String> {
+/// Decodes any supported Equinox address (`eqx...`, `teqx...`, or standard `E...`)
+/// into its `(Option<Network>, Hash160)` pair while strictly verifying the 4-byte checksum.
+/// Explicit `eqx...` and `teqx...` prefixes bind to Mainnet and Testnet respectively;
+/// standard unprefixed `E...` (0x21) addresses are valid on both networks.
+fn decode_address_with_scope(address: &str) -> Result<(Option<Network>, Hash160), String> {
     let trimmed = address.trim();
     if trimmed.is_empty() {
         return Err("Empty address".to_string());
@@ -57,16 +59,23 @@ pub fn decode_address_payload(address: &str) -> Result<(Network, Hash160), Strin
 
     if let Some(body) = trimmed.strip_prefix(TESTNET_ADDRESS_PREFIX) {
         let h160 = decode_base58check(body, TESTNET_ADDRESS_VERSION_BYTE)?;
-        return Ok((Network::Testnet, h160));
+        return Ok((Some(Network::Testnet), h160));
     }
 
     if let Some(body) = trimmed.strip_prefix(MAINNET_ADDRESS_PREFIX) {
         let h160 = decode_base58check(body, MAINNET_ADDRESS_VERSION_BYTE)?;
-        return Ok((Network::Mainnet, h160));
+        return Ok((Some(Network::Mainnet), h160));
     }
 
     let h160 = decode_base58check(trimmed, ADDRESS_VERSION_BYTE)?;
-    Ok((Network::Mainnet, h160))
+    Ok((None, h160))
+}
+
+/// Decodes any supported Equinox address (`eqx...`, `teqx...`, or legacy `E...`)
+/// into its `(Network, Hash160)` pair while strictly verifying the 4-byte checksum.
+pub fn decode_address_payload(address: &str) -> Result<(Network, Hash160), String> {
+    let (scope, h160) = decode_address_with_scope(address)?;
+    Ok((scope.unwrap_or(Network::Mainnet), h160))
 }
 
 /// পাবলিক কি থেকে Base58Check এনকোডেড Equinox ওয়ালেট অ্যাড্রেস তৈরি করে (সর্বদা 'E' দিয়ে শুরু হবে)
@@ -122,8 +131,12 @@ pub fn is_valid_address(address: &str) -> bool {
 }
 
 /// Validates an address and ensures it belongs to the specified network (`Mainnet` vs `Testnet`).
+/// Accepts `teqx...` on Testnet, `eqx...` on Mainnet, and standard unprefixed `E...` on both.
 pub fn is_valid_address_for_network(address: &str, network: Network) -> bool {
-    matches!(decode_address_payload(address), Ok((addr_net, _)) if addr_net == network)
+    matches!(
+        decode_address_with_scope(address),
+        Ok((Some(addr_net), _)) if addr_net == network
+    ) || matches!(decode_address_with_scope(address), Ok((None, _)))
 }
 
 /// কঠোর স্ট্রিং অ্যাড্রেস ভ্যালিডেশন
@@ -160,13 +173,15 @@ pub fn verify_address_ownership_for_network(
     pubkey: &PublicKeyBytes,
     network: Network,
 ) -> Result<bool, String> {
-    let (addr_net, decoded_h160) = decode_address_payload(address)
+    let (scope, decoded_h160) = decode_address_with_scope(address)
         .map_err(|_| format!("অবৈধ অ্যাড্রেস: {}", address))?;
-    if addr_net != network {
-        return Err(format!(
-            "Address network mismatch: expected {}",
-            network.as_str()
-        ));
+    if let Some(addr_net) = scope {
+        if addr_net != network {
+            return Err(format!(
+                "Address network mismatch: expected {}",
+                network.as_str()
+            ));
+        }
     }
     let expected_h160 = hash160(pubkey);
     Ok(constant_time_eq(&decoded_h160, &expected_h160))
@@ -209,6 +224,9 @@ mod tests {
         assert!(!is_valid_address_for_network(&main_addr, Network::Testnet));
         assert!(is_valid_address_for_network(&test_addr, Network::Testnet));
         assert!(!is_valid_address_for_network(&test_addr, Network::Mainnet));
+        let standard_e_addr = pubkey_to_address(&kp.public_key());
+        assert!(is_valid_address_for_network(&standard_e_addr, Network::Testnet));
+        assert!(is_valid_address_for_network(&standard_e_addr, Network::Mainnet));
 
         assert!(verify_address_ownership(&main_addr, &kp.public_key()).unwrap());
         assert!(verify_address_ownership(&test_addr, &kp.public_key()).unwrap());

@@ -7,15 +7,18 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use equinox_consensus::MAX_SUPPLY_ATOMIC;
-use equinox_crypto::address::decode_and_verify_address;
+use equinox_consensus::{
+    calculate_block_subsidy, ATOMIC_UNITS_PER_EQX, GENESIS_PREMINE_ATOMIC, MAX_SUPPLY_ATOMIC,
+    MINEABLE_SUPPLY_ATOMIC,
+};
 use equinox_network::protocol::WireMessage;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::genesis::{from_hex, to_hex};
-use crate::runtime::{NodeState, PeerBroadcaster, SharedNode};
+use crate::runtime::{NetworkMode, NodeState, PeerBroadcaster, SharedNode};
 use crate::script::format_eqx_handle;
-use crate::tx::SignedTransaction;
+use crate::tx::{OutputPayload, SignedTransaction};
 
 const MAX_HTTP_BYTES: usize = 262_144;
 
@@ -64,6 +67,8 @@ fn route_http_request(
                     "status": "ok",
                     "network": st.mode.name(),
                     "chain_id": st.mode.chain_id(),
+                    "faucet_enabled": st.mode == NetworkMode::Testnet,
+                    "height": st.storage.tip_height(),
                     "tip_height": st.storage.tip_height(),
                     "finalized_height": st.bft.finalized_height,
                     "tip_hash": to_hex(&st.storage.tip_hash()),
@@ -72,6 +77,18 @@ fn route_http_request(
                 })
             };
             return ("200 OK", health.to_string(), true);
+        }
+
+        if path == "/api/v1/supply" || path == "/api/v1/circulating_supply" {
+            let supply_txt = {
+                let st = node.lock().unwrap();
+                NodeState::format_eqx(st.circulating_supply_atomic())
+            };
+            return ("200 OK", supply_txt, true);
+        }
+
+        if path == "/api/v1/total_supply" || path == "/api/v1/max_supply" {
+            return ("200 OK", NodeState::format_eqx(MAX_SUPPLY_ATOMIC), true);
         }
 
         let info = dispatch_rpc(
@@ -84,6 +101,62 @@ fn route_http_request(
 
     let reply = dispatch_rpc(body, node, broadcaster);
     ("200 OK", reply.to_string(), true)
+}
+
+fn extract_first_string_param(params: &Value) -> Option<String> {
+    match params {
+        Value::Array(arr) => arr.first()?.as_str().map(|s| s.to_string()),
+        Value::String(s) => Some(s.clone()),
+        Value::Object(map) => map
+            .get("address")
+            .or_else(|| map.get("raw_tx"))
+            .or_else(|| map.get("txid"))
+            .or_else(|| map.get("token"))
+            .or_else(|| map.get("query"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_first_u64_param(params: &Value) -> Option<u64> {
+    match params {
+        Value::Array(arr) => arr.first()?.as_u64(),
+        Value::Number(n) => n.as_u64(),
+        Value::Object(map) => map.get("height").and_then(|v| v.as_u64()),
+        _ => None,
+    }
+}
+
+fn extract_second_u64_param(params: &Value) -> Option<u64> {
+    match params {
+        Value::Array(arr) => arr.get(1)?.as_u64(),
+        Value::Object(map) => map.get("amount").and_then(|v| v.as_u64()),
+        _ => None,
+    }
+}
+
+fn sum_tx_output_atomic(tx: &SignedTransaction) -> u128 {
+    tx.outputs
+        .iter()
+        .filter_map(|out| match &out.payload {
+            OutputPayload::Lock(_) => Some(out.value_atomic),
+            OutputPayload::Anchor(_) => None,
+        })
+        .fold(0u128, |acc, v| acc.saturating_add(v))
+}
+
+fn normalize_rpc_method(method: &str) -> &str {
+    match method {
+        "getblockcount" => "eqx_blockNumber",
+        "getbalance" => "eqx_getBalance",
+        "listunspent" => "eqx_getAddressUtxos",
+        "gettransaction" => "eqx_getTransactionByHash",
+        "sendrawtransaction" | "eth_sendRawTransaction" => "eqx_sendRawTransaction",
+        "validateaddress" => "eqx_validateAddress",
+        "getblockchaininfo" | "eqx_getNodeStatus" => "eqx_getChainInfo",
+        other => other,
+    }
 }
 
 fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaster>) -> Value {
@@ -99,32 +172,137 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
     };
 
     let id = req.get("id").cloned().unwrap_or(Value::Null);
-    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let method = normalize_rpc_method(raw_method);
     let params = req.get("params").cloned().unwrap_or(json!([]));
 
     let mut broadcast_tx: Option<Vec<u8>> = None;
 
     let reply = {
         let mut st = node.lock().unwrap();
+        let active_chain_id = st.mode.chain_id();
+        let faucet_enabled = st.mode == NetworkMode::Testnet;
+
+        if matches!(
+            method,
+            "eqx_faucet" | "eqx_testMint" | "eqx_faucetMint"
+        ) && !faucet_enabled
+        {
+            return json!({
+                "jsonrpc": "2.0",
+                "error": {
+                    "code": -32601,
+                    "message": format!(
+                        "Faucet endpoint '{}' is strictly disabled on mainnet (faucet_enabled == false)",
+                        method
+                    )
+                },
+                "id": id
+            });
+        }
+
         match method {
-            "eqx_getChainInfo" => {
-                let query_addr = params
-                    .get(0)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&st.miner_address);
-                let bal = st.balances.get(query_addr).copied().unwrap_or(0);
+            "eth_chainId" => json!({
+                "jsonrpc": "2.0",
+                "result": format!("0x{:x}", active_chain_id),
+                "id": id
+            }),
+            "eqx_chainId" => json!({
+                "jsonrpc": "2.0",
+                "result": active_chain_id,
+                "id": id
+            }),
+            "net_version" => json!({
+                "jsonrpc": "2.0",
+                "result": active_chain_id.to_string(),
+                "id": id
+            }),
+            "eth_blockNumber" | "eqx_blockNumber" => json!({
+                "jsonrpc": "2.0",
+                "result": format!("0x{:x}", st.storage.tip_height()),
+                "id": id
+            }),
+            "eth_gasPrice" | "eqx_minFee" => json!({
+                "jsonrpc": "2.0",
+                "result": format!("0x{:x}", st.mempool.min_fee_atomic()),
+                "id": id
+            }),
+            "eqx_getFeeEstimate" => {
+                let base_fee = st.mempool.min_fee_atomic();
+                let mempool_len = st.mempool.len();
+                let load_pct = (mempool_len.min(100)) as u64;
+                let standard = base_fee;
+                let fast = base_fee.saturating_mul(2);
+                let economy = base_fee;
+                json!({
+                    "jsonrpc": "2.0",
+                    "result": {
+                        "fast_fee_atomic": fast as u64,
+                        "standard_fee_atomic": standard as u64,
+                        "economy_fee_atomic": economy as u64,
+                        "mempool_load_percent": load_pct,
+                        "min_relay_fee_atomic": base_fee as u64
+                    },
+                    "id": id
+                })
+            }
+            "eqx_validateAddress" => {
+                let addr_str = extract_first_string_param(&params).unwrap_or_default();
+                let trimmed = addr_str.trim();
+                let valid = st.decode_network_address(trimmed).is_ok();
+                json!({
+                    "jsonrpc": "2.0",
+                    "result": {
+                        "isvalid": valid,
+                        "address": trimmed,
+                        "network": st.mode.name(),
+                        "chain_id": active_chain_id
+                    },
+                    "id": id
+                })
+            }
+            "eqx_getChainInfo" | "eqx_getMetrics" | "eqx_getExplorerStats" => {
+                let query_addr = extract_first_string_param(&params)
+                    .unwrap_or_else(|| st.miner_address.clone());
+                let bal = match st.decode_network_address(&query_addr) {
+                    Ok(h160) => st.balance_for_hash160(&h160),
+                    Err(_) => st.balances.get(&query_addr).copied().unwrap_or(0),
+                };
+                let tip_h = st.storage.tip_height();
+                let tip_hash = to_hex(&st.storage.tip_hash());
+                let state_root = to_hex(&st.storage.compute_state_root());
+                let peers = st.slots.total_connected();
+                let pending = st.mempool.len();
+                let utxo_count = st.storage.utxo_count();
                 json!({
                     "jsonrpc": "2.0",
                     "result": {
                         "network": st.mode.name(),
-                        "chain_id": st.mode.chain_id(),
-                        "height": st.storage.tip_height(),
-                        "tip_hash": to_hex(&st.storage.tip_hash()),
-                        "state_root": to_hex(&st.storage.compute_state_root()),
-                        "peers": st.slots.total_connected(),
-                        "pending_txns": st.mempool.len(),
+                        "chain_id": active_chain_id,
+                        "faucet_enabled": faucet_enabled,
+                        "token_name": "Equinox",
+                        "symbol": "EQX",
+                        "decimals": 8,
+                        "height": tip_h,
+                        "tip_height": tip_h,
+                        "best_height": tip_h,
+                        "block_height": tip_h,
+                        "finalized_height": st.bft.finalized_height,
+                        "tip_hash": tip_hash,
+                        "state_root": state_root,
+                        "peers": peers,
+                        "connected_peers": peers,
+                        "active_peers": peers,
+                        "pending_txns": pending,
+                        "mempool_tx_count": pending,
+                        "utxo_count": utxo_count,
+                        "total_txns": st.total_txns,
+                        "total_addresses": st.balances.len(),
                         "registered_names": st.name_registry.len(),
                         "anchored_proofs": st.document_proofs.len(),
+                        "circulating_supply_atomic": st.circulating_supply_atomic().to_string(),
+                        "max_supply_atomic": MAX_SUPPLY_ATOMIC.to_string(),
+                        "target_block_secs": 15,
                         "miner_address": st.miner_address,
                         "dao_address": st.dao_address,
                         "balance": bal as u64,
@@ -133,26 +311,6 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                     "id": id
                 })
             }
-            "eqx_getMetrics" => json!({
-                "jsonrpc": "2.0",
-                "result": {
-                    "network": st.mode.name(),
-                    "chain_id": st.mode.chain_id(),
-                    "tip_height": st.storage.tip_height(),
-                    "finalized_height": st.bft.finalized_height,
-                    "tip_hash": to_hex(&st.storage.tip_hash()),
-                    "total_txns": st.total_txns,
-                    "pending_txns": st.mempool.len(),
-                    "utxo_count": st.storage.utxo_count(),
-                    "total_addresses": st.balances.len(),
-                    "registered_names": st.name_registry.len(),
-                    "anchored_proofs": st.document_proofs.len(),
-                    "circulating_supply_atomic": st.circulating_supply_atomic().to_string(),
-                    "max_supply_atomic": MAX_SUPPLY_ATOMIC.to_string(),
-                    "connected_peers": st.slots.total_connected()
-                },
-                "id": id
-            }),
             "eqx_getMempoolInfo" => json!({
                 "jsonrpc": "2.0",
                 "result": {
@@ -162,10 +320,10 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                 "id": id
             }),
             "eqx_resolveName" => {
-                let query = params.get(0).and_then(|v| v.as_str()).unwrap_or("");
-                match st.resolve_name(query) {
+                let query_str = extract_first_string_param(&params).unwrap_or_default();
+                match st.resolve_name(&query_str) {
                     Ok(Some(rec)) => {
-                        let bal = st.balances.get(&rec.owner_address).copied().unwrap_or(0);
+                        let bal = st.balance_for_hash160(&rec.owner_h160);
                         json!({
                             "jsonrpc": "2.0",
                             "result": {
@@ -183,7 +341,7 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                     }
                     Ok(None) => json!({
                         "jsonrpc": "2.0",
-                        "result": { "found": false, "query": query },
+                        "result": { "found": false, "query": query_str },
                         "id": id
                     }),
                     Err(msg) => json!({
@@ -194,8 +352,8 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                 }
             }
             "eqx_verifyProof" => {
-                let hash_hex = params.get(0).and_then(|v| v.as_str()).unwrap_or("");
-                match from_hex(hash_hex) {
+                let hash_hex = extract_first_string_param(&params).unwrap_or_default();
+                match from_hex(&hash_hex) {
                     Ok(bytes) if bytes.len() == 32 => {
                         let doc_hash: [u8; 32] = bytes.try_into().unwrap();
                         if let Some(rec) = st.document_proofs.get(&doc_hash) {
@@ -226,29 +384,83 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                     }),
                 }
             }
-            "eqx_getBalance" => {
-                let input = params.get(0).and_then(|v| v.as_str()).unwrap_or("");
-                let resolved_addr = if input.starts_with('@') || input.ends_with(".eqx") {
-                    match st.resolve_name(input) {
-                        Ok(Some(rec)) => Ok(rec.owner_address.clone()),
+            "eqx_getBalance" | "eth_getBalance" => {
+                let input = extract_first_string_param(&params).unwrap_or_default();
+                let trimmed = input.trim();
+                let resolved = if trimmed.starts_with('@') || trimmed.ends_with(".eqx") {
+                    match st.resolve_name(trimmed) {
+                        Ok(Some(rec)) => Ok((rec.owner_address.clone(), rec.owner_h160)),
                         Ok(None) => Err("Unregistered @name.eqx handle".to_string()),
                         Err(e) => Err(e),
                     }
-                } else if input.starts_with('E') && input.len() == 34 {
-                    Ok(input.to_string())
                 } else {
-                    Err("Invalid 34-char EQX address or @name.eqx handle".to_string())
+                    st.decode_network_address(trimmed)
+                        .map(|h160| (st.format_address(&h160), h160))
                 };
 
-                match resolved_addr {
-                    Ok(addr) => {
-                        let bal = st.balances.get(&addr).copied().unwrap_or(0);
+                match resolved {
+                    Ok((addr, h160)) => {
+                        let bal = st.balance_for_hash160(&h160);
+                        let utxo_count = st.utxos_for_hash160(&h160).len();
+                        if raw_method == "eth_getBalance" {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "result": format!("0x{:x}", bal),
+                                "id": id
+                            })
+                        } else {
+                            let formatted = NodeState::format_eqx(bal);
+                            json!({
+                                "jsonrpc": "2.0",
+                                "result": {
+                                    "address": addr,
+                                    "balance_atomic": bal.to_string(),
+                                    "balance_eqx": formatted,
+                                    "spendable_atomic": bal as u64,
+                                    "locked_atomic": 0u64,
+                                    "total_atomic": bal as u64,
+                                    "spendable_eqx": formatted,
+                                    "locked_eqx": "0.00000000",
+                                    "utxo_count": utxo_count,
+                                    "block_height": st.storage.tip_height()
+                                },
+                                "id": id
+                            })
+                        }
+                    }
+                    Err(msg) => json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32602, "message": msg },
+                        "id": id
+                    }),
+                }
+            }
+            "eqx_getAddressUtxos" => {
+                let addr = extract_first_string_param(&params).unwrap_or_default();
+                let trimmed = addr.trim();
+                match st.decode_network_address(trimmed) {
+                    Ok(h160) => {
+                        let tip_h = st.storage.tip_height();
+                        let list: Vec<Value> = st
+                            .utxos_for_hash160(&h160)
+                            .into_iter()
+                            .map(|(op, val)| {
+                                json!({
+                                    "txid": to_hex(&op.txid),
+                                    "vout": op.vout,
+                                    "value_atomic": val.to_string(),
+                                    "amount_atomic": val as u64,
+                                    "amount_eqx": NodeState::format_eqx(val),
+                                    "spendable": true
+                                })
+                            })
+                            .collect();
                         json!({
                             "jsonrpc": "2.0",
                             "result": {
-                                "address": addr,
-                                "balance_atomic": bal.to_string(),
-                                "balance_eqx": NodeState::format_eqx(bal)
+                                "address": st.format_address(&h160),
+                                "block_height": tip_h,
+                                "utxos": list
                             },
                             "id": id
                         })
@@ -261,8 +473,8 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                 }
             }
             "eqx_getUtxos" => {
-                let addr = params.get(0).and_then(|v| v.as_str()).unwrap_or("");
-                match decode_and_verify_address(addr) {
+                let addr = extract_first_string_param(&params).unwrap_or_default();
+                match st.decode_network_address(addr.trim()) {
                     Ok(h160) => {
                         let list: Vec<Value> = st
                             .utxos_for_hash160(&h160)
@@ -277,15 +489,234 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                             .collect();
                         json!({ "jsonrpc": "2.0", "result": list, "id": id })
                     }
-                    Err(_) => json!({
+                    Err(msg) => json!({
                         "jsonrpc": "2.0",
-                        "error": { "code": -32602, "message": "Invalid Base58Check EQX address" },
+                        "error": { "code": -32602, "message": msg },
                         "id": id
                     }),
                 }
             }
+            "eqx_getTransactionByHash" => {
+                let Some(tx_hex) = extract_first_string_param(&params) else {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32602, "message": "Missing TxHash parameter" },
+                        "id": id
+                    });
+                };
+                let Ok(bytes) = from_hex(&tx_hex) else {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32602, "message": "Invalid hex TxHash" },
+                        "id": id
+                    });
+                };
+                if bytes.len() != 32 {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32602, "message": "TxHash must be 32 bytes" },
+                        "id": id
+                    });
+                }
+                let target_txid: [u8; 32] = bytes.try_into().unwrap();
+                if let Some(entry) = st.mempool.get_transaction(&target_txid) {
+                    let out_sum = sum_tx_output_atomic(&entry.tx);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "result": {
+                            "txid": to_hex(&target_txid),
+                            "status": "PENDING_MEMPOOL",
+                            "confirmations": 0,
+                            "block_height": Value::Null,
+                            "fee_atomic": entry.fee_atomic as u64,
+                            "total_output_atomic": out_sum as u64
+                        },
+                        "id": id
+                    })
+                } else {
+                    let best_h = st.storage.tip_height();
+                    let fin_h = st.bft.finalized_height;
+                    let mut found: Option<Value> = None;
+                    for (&h, blk) in &st.blocks_by_height {
+                        for tx in &blk.txs {
+                            if tx.txid() == target_txid {
+                                let confs = best_h.saturating_sub(h) + 1;
+                                let out_sum = sum_tx_output_atomic(tx);
+                                found = Some(json!({
+                                    "txid": to_hex(&target_txid),
+                                    "status": if h <= fin_h { "FINALIZED" } else { "CONFIRMED" },
+                                    "confirmations": confs,
+                                    "block_height": h,
+                                    "block_hash": to_hex(&blk.pow_hash()),
+                                    "total_output_atomic": out_sum as u64,
+                                    "timestamp": blk.timestamp
+                                }));
+                                break;
+                            }
+                        }
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                    match found {
+                        Some(res) => json!({ "jsonrpc": "2.0", "result": res, "id": id }),
+                        None => json!({
+                            "jsonrpc": "2.0",
+                            "error": { "code": -32004, "message": "Transaction not found" },
+                            "id": id
+                        }),
+                    }
+                }
+            }
+            "eqx_getBlockByHeight" => {
+                let height = extract_first_u64_param(&params).unwrap_or_else(|| st.storage.tip_height());
+                if height == 0 {
+                    if let Some(gen) = st.recent_blocks.first().filter(|b| b.height == 0) {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "result": {
+                                "height": 0,
+                                "hash": gen.hash_hex,
+                                "prev_block_hash": to_hex(&[0u8; 32]),
+                                "merkle_root": to_hex(&[0u8; 32]),
+                                "timestamp": gen.timestamp,
+                                "nonce": gen.nonce,
+                                "tx_count": gen.tx_count
+                            },
+                            "id": id
+                        })
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "error": { "code": -32004, "message": "Block #0 not found" },
+                            "id": id
+                        })
+                    }
+                } else if let Some(blk) = st.blocks_by_height.get(&height) {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "result": {
+                            "height": blk.height,
+                            "hash": to_hex(&blk.pow_hash()),
+                            "prev_block_hash": to_hex(&blk.prev_hash),
+                            "merkle_root": to_hex(&blk.merkle_root),
+                            "timestamp": blk.timestamp,
+                            "nonce": blk.nonce,
+                            "tx_count": 1 + blk.txs.len()
+                        },
+                        "id": id
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32004, "message": format!("Block #{} not found", height) },
+                        "id": id
+                    })
+                }
+            }
+            "eqx_getSupplyInfo" | "eqx_getSupplyReport" => {
+                let target_height =
+                    extract_first_u64_param(&params).unwrap_or_else(|| st.storage.tip_height());
+                let total_minted = st.circulating_supply_atomic();
+                let remaining_mineable =
+                    MINEABLE_SUPPLY_ATOMIC.saturating_sub(st.already_mined_atomic);
+                let current_reward = calculate_block_subsidy(st.already_mined_atomic)
+                    .map(|s| s.total_subsidy)
+                    .unwrap_or(0);
+                json!({
+                    "jsonrpc": "2.0",
+                    "result": {
+                        "token_name": "Equinox",
+                        "symbol": "EQX",
+                        "decimals": 8,
+                        "block_height": target_height,
+                        "total_minted_atomic": total_minted as u64,
+                        "circulating_atomic": total_minted as u64,
+                        "genesis_premine_atomic": GENESIS_PREMINE_ATOMIC as u64,
+                        "current_block_reward_atomic": current_reward as u64,
+                        "remaining_mineable_atomic": remaining_mineable as u64,
+                        "max_supply_atomic": MAX_SUPPLY_ATOMIC as u64,
+                        "state_merkle_root": to_hex(&st.storage.compute_state_root())
+                    },
+                    "id": id
+                })
+            }
+            "eqx_faucet" | "eqx_testMint" | "eqx_faucetMint" => {
+                let Some(addr_str) = extract_first_string_param(&params) else {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32602, "message": "Missing faucet recipient address" },
+                        "id": id
+                    });
+                };
+                let amount_atomic = extract_second_u64_param(&params)
+                    .map(|v| (v as u128).max(1))
+                    .unwrap_or(10 * ATOMIC_UNITS_PER_EQX);
+                match st.faucet_mint(&addr_str, amount_atomic) {
+                    Ok((txid, canonical)) => json!({
+                        "jsonrpc": "2.0",
+                        "result": {
+                            "ok": true,
+                            "network": st.mode.name(),
+                            "chain_id": active_chain_id,
+                            "address": canonical,
+                            "amount_atomic": amount_atomic as u64,
+                            "amount_eqx": NodeState::format_eqx(amount_atomic),
+                            "txid": to_hex(&txid)
+                        },
+                        "id": id
+                    }),
+                    Err(msg) => json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32602, "message": msg },
+                        "id": id
+                    }),
+                }
+            }
+            "eqx_swiftPreValidate" => {
+                let sender = params.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()).unwrap_or("");
+                let recipient = params.as_array().and_then(|a| a.get(1)).and_then(|v| v.as_str()).unwrap_or("");
+                let amount_atomic = params.as_array().and_then(|a| a.get(2)).and_then(|v| v.as_u64()).unwrap_or(0);
+                let asset = params.as_array().and_then(|a| a.get(3)).and_then(|v| v.as_str()).unwrap_or("EQX");
+
+                let sender_valid = st.decode_network_address(sender.trim()).is_ok();
+                let recipient_valid = st.decode_network_address(recipient.trim()).is_ok()
+                    || (recipient.starts_with("0x") && recipient.len() == 42)
+                    || (recipient.starts_with("bc1") && recipient.len() >= 42)
+                    || (recipient.starts_with('T') && recipient.len() == 34)
+                    || (recipient.len() >= 32 && recipient.len() <= 48);
+
+                let est_fee = st.mempool.min_fee_atomic() as u64;
+                let state_root = to_hex(&st.storage.compute_state_root());
+                let now_ts = crate::runtime::now_secs();
+                let uetr_seed = format!("{}:{}:{}:{}:{}", sender, recipient, amount_atomic, now_ts, state_root);
+                let h: [u8; 32] = Sha256::digest(uetr_seed.as_bytes()).into();
+                let uetr = format!(
+                    "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-8{:01x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    h[0], h[1], h[2], h[3], h[4], h[5], h[6] & 0x0f, h[7], h[8] & 0x0f, h[9], h[10], h[11], h[12], h[13], h[14], h[15]
+                );
+
+                json!({
+                    "jsonrpc": "2.0",
+                    "result": {
+                        "protocol": "EQUINOX_SWIFT_ISO20022_NON_CUSTODIAL",
+                        "uetr": uetr,
+                        "bic_routing_code": "EQXINB2LXXX",
+                        "chain_id": active_chain_id,
+                        "asset": asset,
+                        "sender_valid": sender_valid,
+                        "recipient_valid": recipient_valid,
+                        "amount_atomic": amount_atomic,
+                        "amount_formatted": NodeState::format_eqx(amount_atomic as u128),
+                        "network_fee_atomic": est_fee,
+                        "state_merkle_root": state_root,
+                        "pre_validation_status": if recipient_valid && amount_atomic > 0 { "READY_FOR_CLIENT_SIGNATURE" } else { "REJECTED_INVALID_PARAMETERS" }
+                    },
+                    "id": id
+                })
+            }
             "eqx_sendRawTransaction" => {
-                let raw_hex = match params.get(0).and_then(|v| v.as_str()) {
+                let raw_hex = match extract_first_string_param(&params) {
                     Some(h) => h,
                     None => {
                         return json!({
@@ -295,7 +726,7 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                         });
                     }
                 };
-                let raw_bytes = match from_hex(raw_hex) {
+                let raw_bytes = match from_hex(&raw_hex) {
                     Ok(b) => b,
                     Err(e) => {
                         return json!({
@@ -618,6 +1049,7 @@ mod tests {
         assert_eq!(json_health["status"], "ok");
         assert_eq!(json_health["network"], "equinox-testnet");
         assert_eq!(json_health["chain_id"], 9333);
+        assert_eq!(json_health["faucet_enabled"], true);
 
         let raw_health = format_http_response(status_health, &body_health, inc_health);
         assert!(raw_health.starts_with("HTTP/1.1 200 OK\r\n"));
@@ -648,6 +1080,151 @@ mod tests {
         assert!(inc_post);
         let json_post: Value = serde_json::from_str(&body_post).unwrap();
         assert_eq!(json_post["result"]["network"], "equinox-testnet");
+        assert_eq!(json_post["result"]["chain_id"], 9333);
+
+        cleanup(&wal);
+    }
+
+    #[test]
+    fn test_rpc_parity_chain_id_address_prefix_and_methods() {
+        use equinox_crypto::address::{
+            encode_address_for_network, encode_mainnet_address, hash160, AddressNetwork,
+        };
+        use equinox_crypto::signer::SecretSeed;
+        use equinox_storage::types::OutPoint;
+        use crate::tx::TxOutput;
+
+        let (node, bc, wal) = test_node("parity");
+        let seed = SecretSeed::generate();
+        let pk = seed.public_key_bytes();
+        let wallet_e_addr = encode_mainnet_address(&pk);
+        let testnet_teqx_addr = encode_address_for_network(&pk, AddressNetwork::Testnet);
+        let mainnet_eqx_addr = encode_address_for_network(&pk, AddressNetwork::Mainnet);
+        assert!(wallet_e_addr.starts_with('E'));
+        assert!(testnet_teqx_addr.starts_with("teqx"));
+        assert!(mainnet_eqx_addr.starts_with("eqx"));
+
+        let rpc = |payload: Value| -> Value {
+            let body = payload.to_string();
+            let (_, resp_str, _) = route_http_request(
+                "POST / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                body.as_bytes(),
+                &node,
+                &bc,
+            );
+            serde_json::from_str(&resp_str).unwrap()
+        };
+
+        // 1. Public Testnet Chain ID = 9333 / 0x2475
+        assert_eq!(rpc(json!({"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}))["result"], "0x2475");
+        assert_eq!(rpc(json!({"jsonrpc":"2.0","method":"eqx_chainId","params":[],"id":2}))["result"], 9333);
+        assert_eq!(rpc(json!({"jsonrpc":"2.0","method":"net_version","params":[],"id":3}))["result"], "9333");
+
+        // 2. Address prefix validation: both teqx... and standard E... accepted on Testnet; eqx... rejected
+        let val_teqx = rpc(json!({"jsonrpc":"2.0","method":"eqx_validateAddress","params":[testnet_teqx_addr],"id":4}));
+        assert_eq!(val_teqx["result"]["isvalid"], true);
+        assert_eq!(val_teqx["result"]["chain_id"], 9333);
+
+        let val_e = rpc(json!({"jsonrpc":"2.0","method":"validateaddress","params":[wallet_e_addr],"id":5}));
+        assert_eq!(val_e["result"]["isvalid"], true);
+
+        let val_main_on_test = rpc(json!({"jsonrpc":"2.0","method":"validateaddress","params":[mainnet_eqx_addr],"id":6}));
+        assert_eq!(val_main_on_test["result"]["isvalid"], false);
+
+        // 3. Faucet mint with both E... and teqx... succeeds; eqx... rejected
+        let faucet_bad = rpc(json!({"jsonrpc":"2.0","method":"eqx_faucet","params":[mainnet_eqx_addr, 50_000_000],"id":7}));
+        assert!(faucet_bad["error"].is_object());
+
+        let faucet_ok = rpc(json!({"jsonrpc":"2.0","method":"eqx_faucet","params":[testnet_teqx_addr, 500_000_000],"id":8}));
+        assert_eq!(faucet_ok["result"]["ok"], true);
+        assert_eq!(faucet_ok["result"]["chain_id"], 9333);
+        assert_eq!(faucet_ok["result"]["address"], testnet_teqx_addr);
+
+        let faucet_e_ok = rpc(json!({"jsonrpc":"2.0","method":"eqx_faucet","params":[wallet_e_addr, 100_000_000],"id":9}));
+        assert_eq!(faucet_e_ok["result"]["ok"], true);
+        assert_eq!(faucet_e_ok["result"]["address"], wallet_e_addr);
+
+        // 4. eqx_getBalance, eth_getBalance, eqx_getAddressUtxos, listunspent, eqx_getUtxos
+        let bal_res = rpc(json!({"jsonrpc":"2.0","method":"getbalance","params":[wallet_e_addr],"id":10}));
+        assert_eq!(bal_res["result"]["balance_atomic"], "600000000");
+        assert_eq!(bal_res["result"]["spendable_atomic"], 600_000_000);
+        assert_eq!(bal_res["result"]["utxo_count"], 2);
+
+        let eth_bal = rpc(json!({"jsonrpc":"2.0","method":"eth_getBalance","params":[testnet_teqx_addr],"id":11}));
+        assert_eq!(eth_bal["result"], "0x23c34600");
+
+        let utxos_res = rpc(json!({"jsonrpc":"2.0","method":"eqx_getAddressUtxos","params":[testnet_teqx_addr],"id":12}));
+        let utxos_arr = utxos_res["result"]["utxos"].as_array().unwrap();
+        assert_eq!(utxos_arr.len(), 2);
+        let utxo_txid = utxos_arr[0]["txid"].as_str().unwrap().to_string();
+
+        let listunspent_res = rpc(json!({"jsonrpc":"2.0","method":"listunspent","params":[wallet_e_addr],"id":13}));
+        assert_eq!(listunspent_res["result"]["utxos"].as_array().unwrap().len(), 2);
+
+        let legacy_utxos = rpc(json!({"jsonrpc":"2.0","method":"eqx_getUtxos","params":[wallet_e_addr],"id":14}));
+        assert_eq!(legacy_utxos["result"].as_array().unwrap().len(), 2);
+
+        // 5. Full field compatibility across eqx_getNodeStatus, eqx_getChainInfo, and eqx_getMetrics
+        for method in ["eqx_getNodeStatus", "eqx_getChainInfo", "eqx_getMetrics"] {
+            let status_res = rpc(json!({"jsonrpc":"2.0","method":method,"params":[],"id":15}));
+            let res = &status_res["result"];
+            assert_eq!(res["chain_id"], 9333, "missing chain_id in {}", method);
+            assert!(res["tip_height"].is_u64(), "missing tip_height in {}", method);
+            assert!(res["best_height"].is_u64(), "missing best_height in {}", method);
+            assert!(res["finalized_height"].is_u64(), "missing finalized_height in {}", method);
+            assert!(res["connected_peers"].is_u64(), "missing connected_peers in {}", method);
+            assert!(res["active_peers"].is_u64(), "missing active_peers in {}", method);
+            assert!(res["pending_txns"].is_u64(), "missing pending_txns in {}", method);
+            assert!(res["mempool_tx_count"].is_u64(), "missing mempool_tx_count in {}", method);
+            assert!(res["utxo_count"].is_u64(), "missing utxo_count in {}", method);
+            assert_eq!(res["tip_height"], res["best_height"]);
+            assert_eq!(res["connected_peers"], res["active_peers"]);
+            assert_eq!(res["pending_txns"], res["mempool_tx_count"]);
+        }
+
+        // 6. Block, supply, fee, & pre-validate endpoints
+        assert_eq!(rpc(json!({"jsonrpc":"2.0","method":"getblockcount","params":[],"id":16}))["result"], "0x0");
+        assert_eq!(rpc(json!({"jsonrpc":"2.0","method":"eqx_blockNumber","params":[],"id":17}))["result"], "0x0");
+        assert_eq!(rpc(json!({"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":18}))["result"], "0x0");
+        assert!(rpc(json!({"jsonrpc":"2.0","method":"eqx_getFeeEstimate","params":[],"id":19}))["result"]["min_relay_fee_atomic"].as_u64().unwrap() > 0);
+        assert_eq!(rpc(json!({"jsonrpc":"2.0","method":"eqx_getBlockByHeight","params":[0],"id":20}))["result"]["height"], 0);
+        assert_eq!(rpc(json!({"jsonrpc":"2.0","method":"eqx_getSupplyInfo","params":[],"id":21}))["result"]["symbol"], "EQX");
+        assert_eq!(rpc(json!({"jsonrpc":"2.0","method":"getblockchaininfo","params":[],"id":22}))["result"]["faucet_enabled"], true);
+
+        let swift = rpc(json!({"jsonrpc":"2.0","method":"eqx_swiftPreValidate","params":[wallet_e_addr, testnet_teqx_addr, 100_000_000, "EQX"],"id":23}));
+        assert_eq!(swift["result"]["sender_valid"], true);
+        assert_eq!(swift["result"]["recipient_valid"], true);
+        assert_eq!(swift["result"]["chain_id"], 9333);
+        assert_eq!(swift["result"]["pre_validation_status"], "READY_FOR_CLIENT_SIGNATURE");
+
+        // 7. Send signed tx with Testnet chain_id 9333 via eth_sendRawTransaction & query via gettransaction
+        let txid_bytes: [u8; 32] = from_hex(&utxo_txid).unwrap().try_into().unwrap();
+        let recipient_seed = SecretSeed::generate();
+        let recipient_h160 = hash160(&recipient_seed.public_key_bytes());
+        let signed = SignedTransaction::sign_transfer(
+            &seed,
+            9333,
+            vec![OutPoint { txid: txid_bytes, vout: 0 }],
+            vec![TxOutput::p2pkh(400_000_000, recipient_h160)],
+        )
+        .unwrap();
+        let raw_hex = format!("0X{}", to_hex(&signed.encode_bytes()));
+        let send_res = rpc(json!({"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":[raw_hex],"id":24}));
+        assert_eq!(send_res["result"]["status"], "accepted_in_mempool");
+        let sent_txid = send_res["result"]["txid"].as_str().unwrap();
+
+        let tx_res = rpc(json!({"jsonrpc":"2.0","method":"gettransaction","params":[sent_txid],"id":25}));
+        assert_eq!(tx_res["result"]["status"], "PENDING_MEMPOOL");
+
+        // 8. REST supply endpoints
+        let (sup_status, sup_body, _) = route_http_request(
+            "GET /api/v1/total_supply HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"",
+            &node,
+            &bc,
+        );
+        assert_eq!(sup_status, "200 OK");
+        assert_eq!(sup_body, "21000000.00000000");
 
         cleanup(&wal);
     }

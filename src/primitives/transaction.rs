@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn test_cross_network_transaction_replay_protection() {
-        use crate::config::{NetworkConfig, MAINNET_CHAIN_ID, TESTNET_CHAIN_ID};
+        use crate::config::{NetworkConfig, MAINNET_CHAIN_ID};
         use crate::wallet::address::pubkey_to_address_for_network;
 
         let mainnet_cfg = NetworkConfig::mainnet();
@@ -391,17 +391,18 @@ mod tests {
         let recipient = pubkey_to_address_for_network(&kp.public_key(), &testnet_cfg);
         let op = OutPoint::new([0x77u8; 32], 0);
 
+        const FOREIGN_CHAIN_ID: u64 = 19333;
         let mut tx = Transaction::new_for_chain(
             vec![TxInput::new(op, kp.public_key())],
             vec![TxOutput::new(5 * COIN, recipient)],
             1_730_000_015,
             10_000,
-            testnet_cfg.chain_id,
+            FOREIGN_CHAIN_ID,
         );
-        tx.sign_input_for_chain(0, &kp, TESTNET_CHAIN_ID).unwrap();
+        tx.sign_input_for_chain(0, &kp, FOREIGN_CHAIN_ID).unwrap();
 
-        // Valid on Testnet (19333), rejected on Mainnet (9333)
-        assert!(tx.verify_signatures_for_chain(TESTNET_CHAIN_ID));
+        // Valid on foreign chain (19333), rejected on Mainnet/Public Testnet (9333)
+        assert!(tx.verify_signatures_for_chain(FOREIGN_CHAIN_ID));
         assert!(!tx.verify_signatures_for_chain(MAINNET_CHAIN_ID));
 
         // Even if an attacker mutates tx.chain_id to Mainnet's 9333, signature verification fails

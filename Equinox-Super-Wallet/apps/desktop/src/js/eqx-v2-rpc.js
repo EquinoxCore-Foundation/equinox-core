@@ -9,7 +9,7 @@
       id: "testnet",
       name: "Equinox Testnet",
       symbol: "tEQX",
-      chainId: 19333,
+      chainId: 9333,
       rpcUrl: "http://127.0.0.1:19333",
       addressPrefix: "teqx",
       faucetEnabled: true
@@ -90,7 +90,7 @@
       '  <strong style="font-size:14px;color:#00e5a0;">Equinox v2 Live RPC</strong>',
       '  <select id="eqx-v2-net-select" style="padding:4px 8px;border-radius:8px;border:1px solid #30363d;background:#161b22;color:#fff;font-size:11px;font-weight:700;">',
       '    <option value="mainnet">Mainnet (9333)</option>',
-      '    <option value="testnet">Testnet (19333)</option>',
+      '    <option value="testnet">Testnet (9333)</option>',
       '  </select>',
       '  <button id="eqx-v2-close" type="button" style="background:none;border:none;color:#8b949e;font-size:18px;cursor:pointer;">&times;</button>',
       '</div>',

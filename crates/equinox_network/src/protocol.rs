@@ -4,6 +4,7 @@ use crate::NetworkError;
 
 pub const WIRE_MAGIC: [u8; 4] = *b"EQXP";
 pub const CHAIN_ID_MAINNET: u64 = 9333;
+pub const CHAIN_ID_TESTNET: u64 = 9333;
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_WIRE_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SYNC_PAYLOAD_BYTES: usize = 60_000; // Fits safely inside 65,519-byte Noise frame

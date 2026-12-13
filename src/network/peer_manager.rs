@@ -602,9 +602,17 @@ mod tests {
         assert_eq!(res_magic, Err(PeerManagerError::InvalidMagicBytes));
         assert!(mainnet_pm.ban_manager.is_banned("198.51.100.10", now));
 
-        // 2. Spoofed frame using Mainnet magic bytes but Testnet chain_id (19333) is rejected
+        // 2. Spoofed frame using Mainnet magic bytes but foreign chain_id (19333) is rejected
+        let foreign_version = P2PMessage::Version {
+            protocol_version: PROTOCOL_VERSION,
+            chain_id: 19333,
+            best_height: 10,
+            finalized_checkpoint: 5,
+            node_id: [0x22u8; 32],
+            listen_port: testnet_cfg.p2p_port,
+        };
         let spoofed_magic_frame =
-            PeerManager::encode_wire_frame_with_magic(&testnet_version, mainnet_cfg.magic_bytes)
+            PeerManager::encode_wire_frame_with_magic(&foreign_version, mainnet_cfg.magic_bytes)
                 .unwrap();
         let res_chain = mainnet_pm.process_handshake_frame(
             "198.51.100.11:19332",
@@ -618,7 +626,7 @@ mod tests {
             res_chain,
             Err(PeerManagerError::ChainIdMismatch {
                 expected: mainnet_cfg.chain_id,
-                got: testnet_cfg.chain_id,
+                got: 19333,
             })
         );
         assert!(mainnet_pm.ban_manager.is_banned("198.51.100.11", now));

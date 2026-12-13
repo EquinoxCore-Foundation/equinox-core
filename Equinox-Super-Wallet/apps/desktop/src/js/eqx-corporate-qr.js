@@ -41,7 +41,7 @@
             id: "testnet",
             name: "Equinox Testnet",
             symbol: "tEQX",
-            chainId: 19333,
+            chainId: 9333,
             rpcUrl: "http://127.0.0.1:19333",
             addressPrefix: "teqx",
             faucetEnabled: true

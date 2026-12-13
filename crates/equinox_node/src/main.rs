@@ -23,7 +23,10 @@ use equinox_consensus::{
     calculate_block_subsidy, AsertConfig, BftFinalityGuard, U256, CHAIN_ID_MAINNET,
     MAX_SUPPLY_ATOMIC,
 };
-use equinox_crypto::address::{encode_mainnet_address, hash160};
+use equinox_crypto::address::{
+    encode_address_for_network, encode_from_hash160_for_network, encode_mainnet_address, hash160,
+    AddressNetwork,
+};
 use equinox_crypto::keystore::{EncryptedKeystore, KdfConfig};
 use equinox_crypto::signer::{verify_canonical, SecretSeed, DOMAIN_TX_MAINNET};
 use equinox_network::protocol::WireMessage;
@@ -32,7 +35,8 @@ use equinox_storage::engine::UtxoStorageEngine;
 use equinox_storage::types::OutPoint;
 
 use crate::genesis::{
-    build_mainnet_genesis_batch, public_testnet_genesis_vault_spec, to_hex, GenesisVaultSpec,
+    build_mainnet_genesis_batch, to_hex, GenesisVaultSpec, TESTNET_DEVELOPER_VAULT_H160,
+    TESTNET_FOUNDER_VAULT_H160, TESTNET_LIQUIDITY_VAULT_H160, TESTNET_MARKETING_VAULT_H160,
 };
 use crate::miner::spawn_cpu_miner;
 use crate::p2p_tcp::{spawn_outbound_peer, spawn_p2p_listener};
@@ -44,7 +48,25 @@ use crate::tx::{SignedTransaction, TxOutput};
 fn run_end_to_end_verification() -> Result<(), String> {
     println!("=== Equinox Core (EQX) Mainnet v1.0.0 Full-Stack Verification ===");
 
-    let spec = public_testnet_genesis_vault_spec(1_795_000_000);
+    let spec = GenesisVaultSpec {
+        founder_address: encode_from_hash160_for_network(
+            &TESTNET_FOUNDER_VAULT_H160,
+            AddressNetwork::Mainnet,
+        ),
+        liquidity_address: encode_from_hash160_for_network(
+            &TESTNET_LIQUIDITY_VAULT_H160,
+            AddressNetwork::Mainnet,
+        ),
+        developer_address: encode_from_hash160_for_network(
+            &TESTNET_DEVELOPER_VAULT_H160,
+            AddressNetwork::Mainnet,
+        ),
+        marketing_address: encode_from_hash160_for_network(
+            &TESTNET_MARKETING_VAULT_H160,
+            AddressNetwork::Mainnet,
+        ),
+        timestamp_utc: 1_795_000_000,
+    };
     let genesis = build_mainnet_genesis_batch(&spec)?;
 
     let nanos = SystemTime::now()
@@ -160,7 +182,7 @@ fn run_ceremony_preview() -> Result<(), String> {
     let mut addrs = Vec::with_capacity(4);
     for (label, eqx) in labels {
         let seed = SecretSeed::generate();
-        let addr = encode_mainnet_address(&seed.public_key_bytes());
+        let addr = encode_address_for_network(&seed.public_key_bytes(), AddressNetwork::Mainnet);
         println!("{} -> {} ({} EQX)", label, addr, eqx);
         addrs.push(addr);
     }

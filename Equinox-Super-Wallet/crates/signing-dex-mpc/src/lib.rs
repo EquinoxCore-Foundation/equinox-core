@@ -302,7 +302,9 @@ impl ChainTransactionSigner {
                 }
             }
             9333 => {
-                if let Some(b) = trimmed.strip_prefix("eqx") {
+                if let Some(b) = trimmed.strip_prefix("teqx") {
+                    (b, 0x6fu8)
+                } else if let Some(b) = trimmed.strip_prefix("eqx") {
                     (b, 0x21u8)
                 } else {
                     (trimmed, 0x21u8)

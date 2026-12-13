@@ -10,11 +10,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use equinox_consensus::{
     calculate_block_subsidy, validate_block_timestamp, AsertConfig, BftFinalityGuard, U256,
-    ATOMIC_UNITS_PER_EQX, CHAIN_ID_MAINNET, GENESIS_PREMINE_ATOMIC, MAX_SUPPLY_ATOMIC,
-    MEDIAN_TIME_PAST_WINDOW,
+    ATOMIC_UNITS_PER_EQX, CHAIN_ID_MAINNET, CHAIN_ID_TESTNET as CONSENSUS_CHAIN_ID_TESTNET,
+    GENESIS_PREMINE_ATOMIC, MAX_SUPPLY_ATOMIC, MEDIAN_TIME_PAST_WINDOW,
 };
 use equinox_crypto::address::{
-    decode_and_verify_address, encode_from_hash160, encode_mainnet_address,
+    decode_and_verify_address_for_network, encode_address_for_network, encode_from_hash160,
+    encode_from_hash160_for_network, encode_mainnet_address, AddressNetwork,
 };
 use equinox_crypto::signer::SecretSeed;
 use equinox_network::banlist::BanManager;
@@ -29,7 +30,7 @@ use crate::block::{
     compute_tx_merkle_root, has_duplicate_txs, FullBlock, MAX_BLOCK_BYTES, MAX_SINGLE_TX_BYTES,
 };
 use crate::genesis::{
-    build_mainnet_genesis_batch, public_testnet_genesis_vault_spec, to_hex,
+    build_genesis_batch_for_chain, public_testnet_genesis_vault_spec, to_hex,
     DEVELOPER_VAULT_ATOMIC, FOUNDER_VAULT_ATOMIC, LIQUIDITY_VAULT_ATOMIC, MARKETING_VAULT_ATOMIC,
 };
 use crate::mempool::{Mempool, DEFAULT_MAX_MEMPOOL_TXS, DEFAULT_MIN_FEE_ATOMIC};
@@ -41,7 +42,7 @@ use crate::tx::{OutputPayload, SignedTransaction};
 
 /// Safety switch: remains false during public Testnet until final offline Mainnet Ceremony.
 pub const MAINNET_ACTIVATED: bool = false;
-pub const CHAIN_ID_TESTNET: u64 = 9333;
+pub const CHAIN_ID_TESTNET: u64 = CONSENSUS_CHAIN_ID_TESTNET;
 pub const TESTNET_NOISE_PROLOGUE: &[u8] = b"EQX_TESTNET_9333_NOISE_XX_V1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +63,13 @@ impl NetworkMode {
         match self {
             NetworkMode::Testnet => CHAIN_ID_TESTNET,
             NetworkMode::Mainnet => CHAIN_ID_MAINNET,
+        }
+    }
+
+    pub fn address_network(self) -> AddressNetwork {
+        match self {
+            NetworkMode::Testnet => AddressNetwork::Testnet,
+            NetworkMode::Mainnet => AddressNetwork::Mainnet,
         }
     }
 
@@ -150,6 +158,8 @@ pub struct NodeState {
     pub blocks_by_height: BTreeMap<u64, FullBlock>,
     pub blocks_path: PathBuf,
     pub recent_blocks: Vec<BlockSummary>,
+    pub faucet_nonce: u64,
+    pub faucet_minted_atomic: u128,
 }
 
 pub type SharedNode = Arc<Mutex<NodeState>>;
@@ -265,7 +275,7 @@ impl NodeState {
 
         let genesis_ts = 1_795_000_000u64;
         let spec = public_testnet_genesis_vault_spec(genesis_ts);
-        let genesis = build_mainnet_genesis_batch(&spec)?;
+        let genesis = build_genesis_batch_for_chain(&spec, mode.chain_id(), mode.address_network())?;
 
         let wal_ref = wal_path.as_ref();
         let blocks_path = wal_ref.with_extension("blocks");
@@ -289,21 +299,33 @@ impl NodeState {
 
         let (miner_address, miner_h160) = match custom_miner_addr {
             Some(addr) => {
-                let h = decode_and_verify_address(&addr)
+                let h = decode_and_verify_address_for_network(&addr, mode.address_network())
                     .map_err(|_| format!("Invalid --miner address: {}", addr))?;
-                (addr, h)
+                let canonical = match mode {
+                    NetworkMode::Testnet => encode_from_hash160(&h),
+                    NetworkMode::Mainnet => {
+                        encode_from_hash160_for_network(&h, AddressNetwork::Mainnet)
+                    }
+                };
+                (canonical, h)
             }
             None => {
                 let fresh = SecretSeed::generate();
-                let addr = encode_mainnet_address(&fresh.public_key_bytes());
-                let h = decode_and_verify_address(&addr)
+                let addr = match mode {
+                    NetworkMode::Testnet => encode_mainnet_address(&fresh.public_key_bytes()),
+                    NetworkMode::Mainnet => encode_address_for_network(
+                        &fresh.public_key_bytes(),
+                        AddressNetwork::Mainnet,
+                    ),
+                };
+                let h = decode_and_verify_address_for_network(&addr, mode.address_network())
                     .map_err(|_| "Failed to decode generated miner address".to_string())?;
                 (addr, h)
             }
         };
 
         let dao_address = spec.developer_address.clone();
-        let dao_h160 = decode_and_verify_address(&dao_address)
+        let dao_h160 = decode_and_verify_address_for_network(&dao_address, mode.address_network())
             .map_err(|_| "Invalid DAO treasury address".to_string())?;
 
         let mut balances = HashMap::new();
@@ -361,6 +383,8 @@ impl NodeState {
             blocks_by_height: BTreeMap::new(),
             blocks_path: blocks_path.clone(),
             recent_blocks: vec![genesis_summary],
+            faucet_nonce: 0,
+            faucet_minted_atomic: 0,
         };
 
         if tip_h > 0 {
@@ -396,7 +420,7 @@ impl NodeState {
                             NameRecord {
                                 name: name.clone(),
                                 owner_h160: *owner_h160,
-                                owner_address: encode_from_hash160(owner_h160),
+                                owner_address: self.format_address(owner_h160),
                                 registered_height: height,
                                 expires_height: height.saturating_add(NAME_LEASE_BLOCKS),
                                 txid_hex: txid_hex.clone(),
@@ -744,7 +768,7 @@ impl NodeState {
             .map_err(|e| format!("WAL commit failed: {:?}", e))?;
 
         for (op, spent_entry) in spent_details {
-            let owner_addr = encode_from_hash160(&spent_entry.script_hash160);
+            let owner_addr = self.format_address(&spent_entry.script_hash160);
             if let Some(bal) = self.balances.get_mut(&owner_addr) {
                 *bal = bal.saturating_sub(spent_entry.value_atomic);
             }
@@ -753,7 +777,7 @@ impl NodeState {
             }
         }
         for (op, new_entry) in creates {
-            let owner_addr = encode_from_hash160(&new_entry.script_hash160);
+            let owner_addr = self.format_address(&new_entry.script_hash160);
             *self.balances.entry(owner_addr).or_insert(0) += new_entry.value_atomic;
             self.utxo_index
                 .entry(new_entry.script_hash160)
@@ -813,9 +837,80 @@ impl NodeState {
         Ok((summary, block))
     }
 
+    pub fn format_address(&self, h160: &[u8; 20]) -> String {
+        match self.mode {
+            NetworkMode::Testnet => encode_from_hash160(h160),
+            NetworkMode::Mainnet => {
+                encode_from_hash160_for_network(h160, AddressNetwork::Mainnet)
+            }
+        }
+    }
+
+    pub fn decode_network_address(&self, addr: &str) -> Result<[u8; 20], String> {
+        decode_and_verify_address_for_network(addr, self.mode.address_network()).map_err(|_| {
+            format!(
+                "Invalid Equinox {} address: {}",
+                self.mode.name(),
+                addr.trim()
+            )
+        })
+    }
+
+    pub fn balance_for_hash160(&self, h160: &[u8; 20]) -> u128 {
+        let canonical = self.format_address(h160);
+        self.balances.get(&canonical).copied().unwrap_or(0)
+    }
+
+    pub fn faucet_mint(
+        &mut self,
+        recipient_addr: &str,
+        amount_atomic: u128,
+    ) -> Result<([u8; 32], String), String> {
+        if self.mode == NetworkMode::Mainnet {
+            return Err("Faucet is strictly disabled on mainnet".to_string());
+        }
+        let h160 = self.decode_network_address(recipient_addr)?;
+        let canonical = self.format_address(&h160);
+        let current_supply = self.circulating_supply_atomic();
+        let new_supply = current_supply
+            .checked_add(amount_atomic)
+            .ok_or_else(|| "Faucet amount overflow".to_string())?;
+        if new_supply > MAX_SUPPLY_ATOMIC {
+            return Err("Faucet mint would exceed 21M MAX_SUPPLY cap".to_string());
+        }
+
+        self.faucet_nonce = self.faucet_nonce.wrapping_add(1);
+        let mut h = Sha256::new();
+        h.update(b"EQX_TESTNET_FAUCET_UTXO_V1");
+        h.update(&self.mode.chain_id().to_le_bytes());
+        h.update(&self.faucet_nonce.to_le_bytes());
+        h.update(canonical.as_bytes());
+        let txid: [u8; 32] = h.finalize().into();
+
+        let op = OutPoint { txid, vout: 0 };
+        let entry = UtxoEntry {
+            value_atomic: amount_atomic,
+            script_hash160: h160,
+            height: self.storage.tip_height(),
+            is_coinbase: false,
+        };
+        self.storage
+            .insert_testnet_faucet_utxo(op, entry)
+            .map_err(|e| format!("Failed to mint faucet UTXO: {:?}", e))?;
+        self.utxo_index
+            .entry(h160)
+            .or_default()
+            .push((op, amount_atomic));
+        *self.balances.entry(canonical).or_insert(0) += amount_atomic;
+        self.faucet_minted_atomic = self.faucet_minted_atomic.saturating_add(amount_atomic);
+
+        Ok((txid, recipient_addr.trim().to_string()))
+    }
+
     pub fn circulating_supply_atomic(&self) -> u128 {
         GENESIS_PREMINE_ATOMIC
             .saturating_add(self.already_mined_atomic)
+            .saturating_add(self.faucet_minted_atomic)
             .min(MAX_SUPPLY_ATOMIC)
     }
 

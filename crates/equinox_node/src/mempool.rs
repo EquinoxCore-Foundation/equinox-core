@@ -55,6 +55,10 @@ impl Mempool {
         self.min_fee_atomic
     }
 
+    pub fn get_transaction(&self, txid: &[u8; 32]) -> Option<&MempoolEntry> {
+        self.pending.get(txid)
+    }
+
     pub fn validate_and_insert(
         &mut self,
         tx: SignedTransaction,

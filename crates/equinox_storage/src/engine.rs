@@ -84,6 +84,23 @@ impl UtxoStorageEngine {
         None
     }
 
+    /// Inserts a non-Mainnet (Testnet faucet) UTXO directly into the UTXO ledger without advancing block height.
+    pub fn insert_testnet_faucet_utxo(
+        &mut self,
+        op: OutPoint,
+        entry: UtxoEntry,
+    ) -> Result<(), StorageError> {
+        if self.sync_on_commit {
+            return Err(StorageError::CorruptSnapshot);
+        }
+        if self.utxo_set.contains_key(&op) {
+            return Err(StorageError::DuplicateOutput(op));
+        }
+        self.utxo_set.insert(op, entry);
+        self.hot_cache.put(op, entry);
+        Ok(())
+    }
+
     /// All-or-nothing atomic UTXO commit: validates entire block before writing WAL or mutating RAM.
     pub fn apply_block_batch(&mut self, batch: &WriteBatch) -> Result<(), StorageError> {
         if batch.height != self.next_expected_height {

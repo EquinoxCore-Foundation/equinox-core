@@ -54,6 +54,17 @@ impl JsonRpcResponse {
     }
 }
 
+fn is_valid_eqx_addr_format(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if let Some(body) = trimmed.strip_prefix("teqx") {
+        return (26..=35).contains(&body.len());
+    }
+    if let Some(body) = trimmed.strip_prefix("eqx") {
+        return (26..=35).contains(&body.len());
+    }
+    trimmed.starts_with('E') && trimmed.len() == 34
+}
+
 pub struct EquinoxRpcServer {
     pub metrics: ChainMetrics,
     pub balances: HashMap<String, u128>,
@@ -111,11 +122,11 @@ impl EquinoxRpcServer {
             "eqx_getBalance" => {
                 let addr = req.params.get(0).and_then(|v| v.as_str());
                 match addr {
-                    Some(a) if a.starts_with('E') && a.len() == 34 => {
+                    Some(a) if is_valid_eqx_addr_format(a) => {
                         let bal = self.balances.get(a).copied().unwrap_or(0);
                         JsonRpcResponse::ok(req.id, json!({ "address": a, "balance_atomic": bal.to_string() }))
                     }
-                    _ => JsonRpcResponse::err(req.id, ERR_INVALID_PARAMS, "Expected valid 34-char EQX address"),
+                    _ => JsonRpcResponse::err(req.id, ERR_INVALID_PARAMS, "Expected valid EQX address"),
                 }
             }
             "eqx_subscribe" => {
@@ -125,7 +136,7 @@ impl EquinoxRpcServer {
                     Some("pendingTransactions") => SubscriptionTopic::PendingTransactions,
                     Some("addressActivity") => {
                         match req.params.get(1).and_then(|v| v.as_str()) {
-                            Some(a) if a.starts_with('E') => SubscriptionTopic::AddressActivity(a.to_string()),
+                            Some(a) if is_valid_eqx_addr_format(a) => SubscriptionTopic::AddressActivity(a.to_string()),
                             _ => return JsonRpcResponse::err(req.id, ERR_INVALID_PARAMS, "Missing valid address for addressActivity"),
                         }
                     }

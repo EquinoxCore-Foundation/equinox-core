@@ -25,7 +25,7 @@ class MultiChainAddresses {
     required this.solanaAddress,
     required this.eqxAddress,
     required this.bitcoinAddress,
-    this.chainId = 19333,
+    this.chainId = 9333,
     this.addressPrefix = 'teqx',
   });
 }

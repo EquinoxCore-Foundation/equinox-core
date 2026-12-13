@@ -3,7 +3,9 @@
 use equinox_consensus::{
     ATOMIC_UNITS_PER_EQX, CHAIN_ID_MAINNET, GENESIS_PREMINE_ATOMIC, TARGET_BLOCK_SPACING_SECS,
 };
-use equinox_crypto::address::{decode_and_verify_address, encode_from_hash160};
+use equinox_crypto::address::{
+    decode_and_verify_address_for_network, encode_from_hash160, AddressNetwork,
+};
 use equinox_storage::types::{OutPoint, UtxoEntry, WriteBatch};
 use sha2::{Digest, Sha256};
 
@@ -62,6 +64,14 @@ pub struct GenesisAllocationResult {
 }
 
 pub fn build_mainnet_genesis_batch(spec: &GenesisVaultSpec) -> Result<GenesisAllocationResult, String> {
+    build_genesis_batch_for_chain(spec, CHAIN_ID_MAINNET, AddressNetwork::Mainnet)
+}
+
+pub fn build_genesis_batch_for_chain(
+    spec: &GenesisVaultSpec,
+    chain_id: u64,
+    address_network: AddressNetwork,
+) -> Result<GenesisAllocationResult, String> {
     let total = FOUNDER_VAULT_ATOMIC
         .checked_add(LIQUIDITY_VAULT_ATOMIC)
         .and_then(|v| v.checked_add(DEVELOPER_VAULT_ATOMIC))
@@ -79,13 +89,13 @@ pub fn build_mainnet_genesis_batch(spec: &GenesisVaultSpec) -> Result<GenesisAll
         (&spec.marketing_address, MARKETING_VAULT_ATOMIC, 3u32),
     ];
 
-    // Ensure all 4 vault addresses are valid Base58Check 'E...' addresses and distinct
+    // Ensure all 4 vault addresses are valid Base58Check addresses for the active network and distinct
     let mut hashes = Vec::with_capacity(4);
     for (addr, _, _) in &allocations {
-        let h160 = decode_and_verify_address(addr)
+        let h160 = decode_and_verify_address_for_network(addr, address_network)
             .map_err(|_| format!("Invalid Base58Check EQX address: {}", addr))?;
         if hashes.contains(&h160) {
-            return Err("All 4 mainnet genesis vaults must use distinct addresses".to_string());
+            return Err("All 4 genesis vaults must use distinct addresses".to_string());
         }
         hashes.push(h160);
     }
@@ -106,7 +116,7 @@ pub fn build_mainnet_genesis_batch(spec: &GenesisVaultSpec) -> Result<GenesisAll
     // Deterministic Genesis TXID & Block #0 Hash
     let mut tx_hasher = Sha256::new();
     tx_hasher.update(b"EQX_MAINNET_GENESIS_TX_V2");
-    tx_hasher.update(&CHAIN_ID_MAINNET.to_le_bytes());
+    tx_hasher.update(&chain_id.to_le_bytes());
     tx_hasher.update(&spec.timestamp_utc.to_le_bytes());
     tx_hasher.update(&founder_lock.encode_bytes());
     for (idx, (_, amount, _)) in allocations.iter().enumerate() {
@@ -117,7 +127,7 @@ pub fn build_mainnet_genesis_batch(spec: &GenesisVaultSpec) -> Result<GenesisAll
 
     let mut blk_hasher = Sha256::new();
     blk_hasher.update(b"EQX_MAINNET_BLOCK_0_V1");
-    blk_hasher.update(&CHAIN_ID_MAINNET.to_le_bytes());
+    blk_hasher.update(&chain_id.to_le_bytes());
     blk_hasher.update(&spec.timestamp_utc.to_le_bytes());
     blk_hasher.update(&genesis_txid);
     let block_hash: [u8; 32] = blk_hasher.finalize().into();
@@ -159,7 +169,11 @@ pub fn to_hex(bytes: &[u8]) -> String {
 }
 
 pub fn from_hex(hex: &str) -> Result<Vec<u8>, String> {
-    let clean = hex.trim().strip_prefix("0x").unwrap_or(hex.trim());
+    let trimmed = hex.trim();
+    let clean = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
     if clean.len() % 2 != 0 {
         return Err("Hex string must have even length".to_string());
     }

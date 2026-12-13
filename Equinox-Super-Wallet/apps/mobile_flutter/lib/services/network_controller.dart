@@ -50,8 +50,8 @@ class EquinoxNetworkConfig {
     network: EquinoxNetwork.testnet,
     name: 'Equinox Testnet',
     symbol: 'tEQX',
-    chainId: 19333,
-    chainIdHex: '0x4b85',
+    chainId: 9333,
+    chainIdHex: '0x2475',
     defaultRpcUrl: 'http://127.0.0.1:19333',
     addressPrefix: 'teqx',
     addressVersionByte: 0x6f,
@@ -127,7 +127,7 @@ class EquinoxNetworkConfig {
   static EquinoxNetwork? tryParseChainId(String raw) {
     final normalized = raw.trim().toLowerCase();
     if (normalized == '0x2475' || normalized == '9333') {
-      return EquinoxNetwork.mainnet;
+      return EquinoxNetwork.testnet;
     }
     if (normalized == '0x4b85' || normalized == '19333') {
       return EquinoxNetwork.testnet;
@@ -135,7 +135,7 @@ class EquinoxNetworkConfig {
     return null;
   }
 
-  /// Validates that [address] matches this network's prefix (`eqx` vs `teqx`)
+  /// Validates that [address] matches this network's prefix (`eqx` vs `teqx`, or standard `E`)
   /// and rejects cross-network addresses with a clear error message.
   String? validateRecipientAddressError(String address) {
     final trimmed = address.trim();
@@ -146,18 +146,18 @@ class EquinoxNetworkConfig {
     if (isMainnet) {
       if (lower.startsWith('teqx')) {
         return 'Rejected Testnet address (teqx...) on Equinox Mainnet. '
-            'Switch to Testnet or enter an eqx... Mainnet address.';
+            'Switch to Testnet or enter an eqx... or E... Mainnet address.';
       }
-      if (!lower.startsWith('eqx')) {
-        return 'Invalid Equinox Mainnet recipient address: expected prefix "eqx".';
+      if (!lower.startsWith('eqx') && !trimmed.startsWith('E')) {
+        return 'Invalid Equinox Mainnet recipient address: expected prefix "eqx" or "E".';
       }
     } else {
       if (lower.startsWith('eqx')) {
         return 'Rejected Mainnet address (eqx...) on Equinox Testnet. '
-            'Switch to Mainnet or enter a teqx... Testnet address.';
+            'Switch to Mainnet or enter a teqx... or E... Testnet address.';
       }
-      if (!lower.startsWith('teqx')) {
-        return 'Invalid Equinox Testnet recipient address: expected prefix "teqx".';
+      if (!lower.startsWith('teqx') && !trimmed.startsWith('E')) {
+        return 'Invalid Equinox Testnet recipient address: expected prefix "teqx" or "E".';
       }
     }
     if (trimmed.length < 10) {

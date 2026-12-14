@@ -1,6 +1,12 @@
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:equinox_super_wallet/eqx_multichain_vault.dart';
+import 'package:equinox_super_wallet/services/equinox_rpc_service.dart';
+import 'package:equinox_super_wallet/services/network_controller.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -134,5 +140,171 @@ void main() {
     final addresses = await EqxMultiChainVault.deriveAddresses(testMnemonic);
 
     expect(addresses.evmAddress, '0x9858EfFD232B4033E47d90003D41EC34EcaEda94');
+  });
+
+  test(
+      'fetchEqxBalance parses balance_eqx, spendable_eqx/atomic schemas, and falls back to standard E... address when teqx... reports zero',
+      () async {
+    final testnetAddrs = await EqxMultiChainVault.deriveAddresses(
+      testMnemonic,
+      networkConfig: EquinoxNetworkConfig.testnet,
+    );
+    expect(testnetAddrs.eqxAddress, startsWith('teqx'));
+    expect(testnetAddrs.standardEqxAddress, startsWith('E'));
+
+    // 1. Standard balance_eqx response on teqx...
+    final directClient = MockClient((req) async {
+      final body = jsonDecode(req.body) as Map<String, dynamic>;
+      expect(body['method'], 'eqx_getBalance');
+      final queried = (body['params'] as List).first as String;
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': body['id'],
+          'result': {
+            'address': queried,
+            'balance_eqx': '10.00000000',
+            'balance_atomic': '1000000000',
+          },
+        }),
+        200,
+      );
+    });
+    final directBal = await EqxMultiChainVault.fetchEqxBalance(
+      testnetAddrs,
+      networkConfig: EquinoxNetworkConfig.testnet,
+      httpClient: directClient,
+    );
+    expect(directBal.symbol, 'tEQX');
+    expect(directBal.balance, '10.00000000');
+    expect(directBal.address, testnetAddrs.eqxAddress);
+
+    // 2. Fallback to standard E... address when teqx... returns 0.00000000
+    //    and node returns spendable_eqx / spendable_atomic schema.
+    final queriedAddresses = <String>[];
+    final fallbackClient = MockClient((req) async {
+      final body = jsonDecode(req.body) as Map<String, dynamic>;
+      final queried = (body['params'] as List).first as String;
+      queriedAddresses.add(queried);
+      if (queried == testnetAddrs.eqxAddress) {
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': body['id'],
+            'result': {
+              'address': queried,
+              'balance_eqx': '0.00000000',
+              'balance_atomic': '0',
+            },
+          }),
+          200,
+        );
+      }
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': body['id'],
+          'result': {
+            'address': queried,
+            'spendable_eqx': '25.50000000',
+            'spendable_atomic': 2550000000,
+          },
+        }),
+        200,
+      );
+    });
+    final fallbackBal = await EqxMultiChainVault.fetchEqxBalance(
+      testnetAddrs,
+      networkConfig: EquinoxNetworkConfig.testnet,
+      httpClient: fallbackClient,
+    );
+    expect(
+      queriedAddresses,
+      [testnetAddrs.eqxAddress, testnetAddrs.standardEqxAddress],
+    );
+    expect(fallbackBal.balance, '25.50000000');
+
+    // 3. Atomic-only response formats cleanly to 8 decimals.
+    final atomicClient = MockClient((req) async {
+      final body = jsonDecode(req.body) as Map<String, dynamic>;
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': body['id'],
+          'result': {
+            'total_atomic': '123456789',
+          },
+        }),
+        200,
+      );
+    });
+    final atomicBal = await EqxMultiChainVault.fetchEqxBalance(
+      testnetAddrs,
+      networkConfig: EquinoxNetworkConfig.testnet,
+      httpClient: atomicClient,
+    );
+    expect(atomicBal.balance, '1.23456789');
+
+    // 4. Live Render node payload combining String and num atomic/eqx fields.
+    final liveNodeClient = MockClient((req) async {
+      final body = jsonDecode(req.body) as Map<String, dynamic>;
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': body['id'],
+          'result': {
+            'balance_atomic': '2000000000',
+            'balance_eqx': '20.00000000',
+            'spendable_atomic': 2000000000,
+            'spendable_eqx': '20.00000000',
+            'total_atomic': 2000000000,
+            'utxo_count': 2,
+          },
+        }),
+        200,
+      );
+    });
+    final liveBal = await EqxMultiChainVault.fetchEqxBalance(
+      testnetAddrs,
+      networkConfig: EquinoxNetworkConfig.testnet,
+      httpClient: liveNodeClient,
+    );
+    expect(liveBal.balance, '20.00000000');
+
+    final rpcService = EquinoxRpcService(
+      networkConfig: EquinoxNetworkConfig.testnet,
+      httpClient: liveNodeClient,
+    );
+    final rpcBal = await rpcService.getBalance(testnetAddrs.eqxAddress);
+    expect(rpcBal['balance_eqx'], '20.00000000');
+
+    // 5. EquinoxRpcService.parseBalanceEqx handles numeric and string variants.
+    expect(
+      EquinoxRpcService.parseBalanceEqx({'balance_atomic': 2000000000}),
+      '20.00000000',
+    );
+    expect(
+      EquinoxRpcService.parseBalanceEqx({'spendable_atomic': '2000000000'}),
+      '20.00000000',
+    );
+    expect(
+      EquinoxRpcService.parseBalanceEqx({'total_atomic': 2000000000.0}),
+      '20.00000000',
+    );
+    expect(
+      EquinoxRpcService.parseBalanceEqx({'balance_eqx': 20}),
+      '20.00000000',
+    );
+    expect(
+      EquinoxRpcService.parseBalanceEqx({'spendable_eqx': 12.5}),
+      '12.50000000',
+    );
+    expect(
+      EquinoxRpcService.parseBalanceEqx({
+        'balance_eqx': '0.00000000',
+        'spendable_atomic': 2000000000,
+      }),
+      '20.00000000',
+    );
   });
 }

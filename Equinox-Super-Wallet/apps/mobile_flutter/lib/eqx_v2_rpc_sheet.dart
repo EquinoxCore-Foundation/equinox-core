@@ -1,16 +1,24 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'services/biometric_service.dart';
-import 'services/network_controller.dart';
 import 'package:http/http.dart' as http;
 import 'eqx_multichain_sheet.dart';
+import 'eqx_multichain_vault.dart';
+import 'services/biometric_service.dart';
+import 'services/equinox_rpc_service.dart';
+import 'services/network_controller.dart';
 import 'widgets/network_switcher_pill.dart';
 
 class EqxV2RpcClient {
   final String endpointUrl;
   final EquinoxNetworkConfig? networkConfig;
+  final http.Client? httpClient;
 
-  const EqxV2RpcClient(this.endpointUrl, {this.networkConfig});
+  const EqxV2RpcClient(
+    this.endpointUrl, {
+    this.networkConfig,
+    this.httpClient,
+  });
 
   static String normalizeEndpoint(
     String raw, {
@@ -27,36 +35,45 @@ class EqxV2RpcClient {
     final uri = Uri.parse(
       normalizeEndpoint(endpointUrl, networkConfig: networkConfig),
     );
-    final response = await http
-        .post(
-          uri,
-          headers: const {'Content-Type': 'application/json'},
-          body: jsonEncode({
-            'jsonrpc': '2.0',
-            'method': method,
-            'params': params,
-            'id': DateTime.now().millisecondsSinceEpoch,
-          }),
-        )
-        .timeout(NetworkController.defaultRpcRequestTimeout);
+    final client = httpClient ?? http.Client();
+    final ownsClient = httpClient == null;
+    try {
+      final response = await client
+          .post(
+            uri,
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'jsonrpc': '2.0',
+              'method': method,
+              'params': params,
+              'id': DateTime.now().millisecondsSinceEpoch,
+            }),
+          )
+          .timeout(NetworkController.defaultRpcRequestTimeout);
 
-    if (response.statusCode != 200) {
-      throw Exception('HTTP ${response.statusCode}: ${response.body}');
+      if (response.statusCode != 200) {
+        throw Exception('HTTP ${response.statusCode}: ${response.body}');
+      }
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw Exception('Invalid JSON-RPC response');
+      }
+      if (decoded['error'] != null) {
+        final err = decoded['error'];
+        final msg =
+            err is Map ? (err['message'] ?? err.toString()) : err.toString();
+        throw Exception(msg.toString());
+      }
+      final result = decoded['result'];
+      if (result is Map<String, dynamic>) {
+        return result;
+      }
+      return {'value': result};
+    } finally {
+      if (ownsClient) {
+        client.close();
+      }
     }
-    final decoded = jsonDecode(response.body);
-    if (decoded is! Map<String, dynamic>) {
-      throw Exception('Invalid JSON-RPC response');
-    }
-    if (decoded['error'] != null) {
-      final err = decoded['error'];
-      final msg = err is Map ? (err['message'] ?? err.toString()) : err.toString();
-      throw Exception(msg.toString());
-    }
-    final result = decoded['result'];
-    if (result is Map<String, dynamic>) {
-      return result;
-    }
-    return {'value': result};
   }
 }
 
@@ -169,11 +186,13 @@ class EqxV2QuickBar extends StatelessWidget {
 class EqxV2UtilitySheet extends StatefulWidget {
   final String? initialEndpoint;
   final int initialTab;
+  final http.Client? httpClient;
 
   const EqxV2UtilitySheet({
     super.key,
     this.initialEndpoint,
     this.initialTab = 0,
+    this.httpClient,
   });
 
   @override
@@ -209,9 +228,28 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
       ),
     );
     NetworkController.instance.addListener(_onNetworkChanged);
+    if (EqxMultiChainVault.isUnlocked) {
+      unawaited(_prefillFaucetAddress());
+    }
     if (_tabIndex == 2 && NetworkController.instance.backgroundPollingEnabled) {
       _loadMetrics();
     }
+  }
+
+  Future<void> _prefillFaucetAddress() async {
+    final config = NetworkController.instance.config;
+    final requestEpoch = NetworkController.instance.cacheEpoch;
+    try {
+      final seed = await EqxMultiChainVault.requireUnlockedSeed();
+      final addrs =
+          await EqxMultiChainVault.deriveAddresses(seed, networkConfig: config);
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
+      if (_faucetAddrCtrl.text.trim().isEmpty) {
+        _faucetAddrCtrl.text = addrs.eqxAddress;
+      }
+    } catch (_) {}
   }
 
   @override
@@ -243,7 +281,11 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
       _metricsResult = null;
       _txResult = null;
       _faucetResult = null;
+      _faucetAddrCtrl.clear();
     });
+    if (EqxMultiChainVault.isUnlocked) {
+      unawaited(_prefillFaucetAddress());
+    }
     if (_tabIndex == 2 && controller.backgroundPollingEnabled) {
       _loadMetrics();
     }
@@ -252,6 +294,7 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
   EqxV2RpcClient get _client => EqxV2RpcClient(
         _rpcCtrl.text,
         networkConfig: NetworkController.instance.config,
+        httpClient: widget.httpClient,
       );
 
   Future<void> _saveCustomRpc() async {
@@ -301,6 +344,7 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
         return;
       }
       setState(() => _faucetResult = res);
+      NetworkController.instance.notifyBalanceUpdated();
     } catch (e) {
       if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
         return;
@@ -333,12 +377,15 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
           throw FormatException(addrErr);
         }
         final bal = await _client.call('eqx_getBalance', [query]);
+        final parsedEqx = EquinoxRpcService.parseBalanceEqx(bal);
         res = {
           'found': true,
           'handle': 'Direct ${netConfig.symbol} Address',
           'owner_address': bal['address'] ?? query,
-          'balance_eqx': bal['balance_eqx'],
-          'balance_atomic': bal['balance_atomic'],
+          'balance_eqx':
+              parsedEqx ?? bal['balance_eqx'] ?? bal['spendable_eqx'],
+          'balance_atomic':
+              bal['balance_atomic'] ?? bal['spendable_atomic'] ?? bal['total_atomic'],
         };
       }
       if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
@@ -433,6 +480,7 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
         return;
       }
       setState(() => _txResult = res);
+      NetworkController.instance.notifyBalanceUpdated();
     } catch (e) {
       if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
         return;
@@ -763,6 +811,8 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
             const SizedBox(height: 10),
             _infoCard({
               'Faucet Status': '${_faucetResult!['status'] ?? 'ok'}',
+              if (_faucetResult!['amount_eqx'] != null)
+                'Amount': '${_faucetResult!['amount_eqx']} ${netConfig.symbol}',
               'TXID': '${_faucetResult!['txid'] ?? ''}',
             }),
           ],

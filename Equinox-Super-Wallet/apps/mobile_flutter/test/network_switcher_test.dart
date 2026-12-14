@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:equinox_super_wallet/eqx_clean_wallet_tab.dart';
 import 'package:equinox_super_wallet/eqx_easy_pay_sheet.dart';
 import 'package:equinox_super_wallet/eqx_launchpad_tab.dart';
 import 'package:equinox_super_wallet/eqx_multichain_vault.dart';
@@ -527,6 +528,230 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.text('Online • Chain 9333 • #128'), findsOneWidget);
     expect(find.text('Equinox Node Offline'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
+  testWidgets(
+      'Dashboard displays live tEQX balance and refreshes when faucet notification fires',
+      (tester) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(450, 900));
+
+    var balanceAtomic = 0;
+    final mockClient = MockClient((req) async {
+      final decoded = jsonDecode(req.body) as Map<String, dynamic>;
+      final method = decoded['method'] as String;
+      if (method == 'eqx_getBalance') {
+        final whole = balanceAtomic ~/ 100000000;
+        final frac = (balanceAtomic % 100000000).toString().padLeft(8, '0');
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': {
+              'address': (decoded['params'] as List).first,
+              'balance_atomic': '$balanceAtomic',
+              'balance_eqx': '$whole.$frac',
+            },
+          }),
+          200,
+        );
+      }
+      if (method == 'eqx_getMetrics') {
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': {'chain_id': 9333, 'tip_height': 12},
+          }),
+          200,
+        );
+      }
+      if (method == 'eqx_faucet') {
+        balanceAtomic += 1000000000;
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': {'ok': true, 'amount_eqx': '10.00000000'},
+          }),
+          200,
+        );
+      }
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': decoded['id'],
+          'error': {'code': -32601, 'message': 'Method not found'},
+        }),
+        200,
+      );
+    });
+
+    await EqxMultiChainVault.createVault(
+      mnemonic: testMnemonic,
+      password: 'correct-horse-battery',
+    );
+
+    final controller = NetworkController.instance;
+    controller.resetForTesting(
+      network: EquinoxNetwork.testnet,
+      backgroundPollingEnabled: true,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: EqxCleanWalletTab(eqxHttpClient: mockClient)),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('0.00000000'), findsWidgets);
+
+    // Simulate a faucet claim via RPC console / notifyBalanceUpdated.
+    balanceAtomic = 1000000000;
+    controller.notifyBalanceUpdated();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('10.00000000'), findsOneWidget);
+    expect(find.text('0.00000000'), findsNothing);
+
+    // Claim directly from the Dashboard Testnet Faucet button.
+    await tester.tap(find.byKey(const ValueKey('wallet-testnet-faucet-btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('20.00000000'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
+  testWidgets(
+      'Claiming Testnet tEQX Faucet from EqxV2UtilitySheet auto-refreshes Dashboard balance on close',
+      (tester) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(450, 900));
+
+    var balanceAtomic = 0;
+    final mockClient = MockClient((req) async {
+      final decoded = jsonDecode(req.body) as Map<String, dynamic>;
+      final method = decoded['method'] as String;
+      if (method == 'eqx_getBalance') {
+        final whole = balanceAtomic ~/ 100000000;
+        final frac = (balanceAtomic % 100000000).toString().padLeft(8, '0');
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': {
+              'balance_atomic': '$balanceAtomic',
+              'balance_eqx': '$whole.$frac',
+              'spendable_atomic': balanceAtomic,
+              'spendable_eqx': '$whole.$frac',
+              'total_atomic': balanceAtomic,
+              'utxo_count': balanceAtomic > 0 ? 2 : 0,
+            },
+          }),
+          200,
+        );
+      }
+      if (method == 'eqx_getMetrics') {
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': {'chain_id': 9333, 'tip_height': 24},
+          }),
+          200,
+        );
+      }
+      if (method == 'eqx_faucet') {
+        balanceAtomic = 2000000000;
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': {
+              'ok': true,
+              'status': 'ok',
+              'amount_eqx': '20.00000000',
+              'txid': '0xfaucet20',
+            },
+          }),
+          200,
+        );
+      }
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': decoded['id'],
+          'error': {'code': -32601, 'message': 'Method not found'},
+        }),
+        200,
+      );
+    });
+
+    await EqxMultiChainVault.createVault(
+      mnemonic: testMnemonic,
+      password: 'correct-horse-battery',
+    );
+
+    final controller = NetworkController.instance;
+    controller.resetForTesting(
+      network: EquinoxNetwork.testnet,
+      backgroundPollingEnabled: true,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Stack(
+            children: [
+              EqxCleanWalletTab(eqxHttpClient: mockClient),
+              Builder(
+                builder: (ctx) => Align(
+                  alignment: Alignment.bottomRight,
+                  child: TextButton(
+                    key: const ValueKey('open-rpc-sheet-test-btn'),
+                    onPressed: () {
+                      showModalBottomSheet<void>(
+                        context: ctx,
+                        isScrollControlled: true,
+                        builder: (_) => EqxV2UtilitySheet(
+                          initialTab: 2,
+                          httpClient: mockClient,
+                        ),
+                      );
+                    },
+                    child: const Text('Open RPC'),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('0.00000000'), findsWidgets);
+
+    await tester.tap(find.byKey(const ValueKey('open-rpc-sheet-test-btn')));
+    await tester.pumpAndSettle();
+
+    final faucetBtn = find.byKey(const ValueKey('rpc-testnet-faucet-btn'));
+    await tester.ensureVisible(faucetBtn);
+    await tester.tap(faucetBtn);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // Close the RPC sheet popup and verify Dashboard already reflects 20.00000000.
+    Navigator.of(tester.element(faucetBtn)).pop();
+    await tester.pumpAndSettle();
+    expect(find.text('20.00000000'), findsOneWidget);
+    expect(find.text('0.00000000'), findsNothing);
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();

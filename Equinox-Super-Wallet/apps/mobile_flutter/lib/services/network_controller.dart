@@ -226,6 +226,7 @@ class NetworkController extends ChangeNotifier {
   List<Map<String, dynamic>> _cachedUtxos = [];
   List<Map<String, dynamic>> _cachedTransactions = [];
   int _cacheEpoch = 0;
+  int _balanceRevision = 0;
   bool _initialized = false;
   bool _backgroundPollingEnabled = true;
   bool _nodeOnline = false;
@@ -236,6 +237,7 @@ class NetworkController extends ChangeNotifier {
 
   EquinoxNetwork get activeNetwork => _activeNetwork;
   int get cacheEpoch => _cacheEpoch;
+  int get balanceRevision => _balanceRevision;
   bool get isInitialized => _initialized;
   bool get backgroundPollingEnabled => _backgroundPollingEnabled;
   bool get nodeOnline => _nodeOnline;
@@ -274,6 +276,13 @@ class NetworkController extends ChangeNotifier {
     _liveChainId = null;
     _liveTipHeight = null;
     _nodeHealthError = null;
+  }
+
+  /// Signals listeners (such as the Dashboard) to re-fetch live balances
+  /// without clearing network health state or switching epochs.
+  void notifyBalanceUpdated() {
+    _balanceRevision += 1;
+    notifyListeners();
   }
 
   static int? _parseIntField(dynamic raw) {
@@ -547,6 +556,7 @@ class NetworkController extends ChangeNotifier {
     _customRpcOverrides[EquinoxNetwork.testnet] =
         customRpcOverrides?[EquinoxNetwork.testnet];
     _cacheEpoch = 0;
+    _balanceRevision = 0;
     _initialized = false;
     _backgroundPollingEnabled = backgroundPollingEnabled;
     clearSessionCaches();

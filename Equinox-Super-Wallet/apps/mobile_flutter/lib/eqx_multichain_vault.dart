@@ -10,12 +10,14 @@ import 'package:http/http.dart' as http;
 import 'package:pointycastle/export.dart';
 import 'package:web3dart/web3dart.dart';
 import 'services/biometric_service.dart';
+import 'services/equinox_rpc_service.dart';
 import 'services/network_controller.dart';
 
 class MultiChainAddresses {
   final String evmAddress;
   final String solanaAddress;
   final String eqxAddress;
+  final String standardEqxAddress;
   final String bitcoinAddress;
   final int chainId;
   final String addressPrefix;
@@ -24,6 +26,7 @@ class MultiChainAddresses {
     required this.evmAddress,
     required this.solanaAddress,
     required this.eqxAddress,
+    this.standardEqxAddress = '',
     required this.bitcoinAddress,
     this.chainId = 9333,
     this.addressPrefix = 'teqx',
@@ -349,11 +352,17 @@ class EqxMultiChainVault {
       versionByte: netConfig.addressVersionByte,
       hash20: eqxHash,
     );
+    final standardEqxAddr = _encodeNetworkPrefixedAddress(
+      prefix: '',
+      versionByte: 0x21,
+      hash20: eqxHash,
+    );
 
     return MultiChainAddresses(
       evmAddress: evmAddr,
       solanaAddress: solAddr,
       eqxAddress: eqxAddr,
+      standardEqxAddress: standardEqxAddr,
       bitcoinAddress: btcAddr,
       chainId: netConfig.chainId,
       addressPrefix: netConfig.addressPrefix,
@@ -465,6 +474,7 @@ class EqxMultiChainVault {
     MultiChainAddresses addrs, {
     String? eqxRpcUrl,
     EquinoxNetworkConfig? networkConfig,
+    http.Client? eqxHttpClient,
   }) async {
     final netConfig = networkConfig ?? NetworkController.instance.config;
     final targetEqxRpcUrl = eqxRpcUrl ?? netConfig.rpcUrl;
@@ -491,7 +501,12 @@ class EqxMultiChainVault {
         6,
       ),
       _fetchSolanaBalance(addrs.solanaAddress),
-      _fetchEqxBalance(addrs.eqxAddress, targetEqxRpcUrl, netConfig),
+      fetchEqxBalance(
+        addrs,
+        eqxRpcUrl: targetEqxRpcUrl,
+        networkConfig: netConfig,
+        httpClient: eqxHttpClient,
+      ),
       _fetchBitcoinBalance(addrs.bitcoinAddress),
       Future.value(
         ChainBalance(
@@ -504,6 +519,23 @@ class EqxMultiChainVault {
       ),
     ]);
     return results;
+  }
+
+  static Future<ChainBalance> fetchEqxBalance(
+    MultiChainAddresses addrs, {
+    String? eqxRpcUrl,
+    EquinoxNetworkConfig? networkConfig,
+    http.Client? httpClient,
+  }) {
+    final netConfig = networkConfig ?? NetworkController.instance.config;
+    final targetEqxRpcUrl = eqxRpcUrl ?? netConfig.rpcUrl;
+    return _fetchEqxBalance(
+      addrs.eqxAddress,
+      targetEqxRpcUrl,
+      netConfig,
+      standardAddress: addrs.standardEqxAddress,
+      httpClient: httpClient,
+    );
   }
 
   static Future<ChainBalance> _fetchEvmBalance(
@@ -716,39 +748,75 @@ class EqxMultiChainVault {
     );
   }
 
+  static Future<String?> _queryEqxBalanceForAddress(
+    http.Client client,
+    String rpcUrl,
+    String address,
+  ) async {
+    final trimmed = address.trim();
+    if (trimmed.isEmpty) return null;
+    final res = await client
+        .post(
+          Uri.parse(rpcUrl),
+          headers: const {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'jsonrpc': '2.0',
+            'id': 1,
+            'method': 'eqx_getBalance',
+            'params': [trimmed],
+          }),
+        )
+        .timeout(NetworkController.defaultRpcRequestTimeout);
+    if (res.statusCode != 200) {
+      return null;
+    }
+    final decoded = jsonDecode(res.body);
+    if (decoded is! Map<String, dynamic> ||
+        decoded.containsKey('error') ||
+        decoded['result'] is! Map<String, dynamic>) {
+      return null;
+    }
+    return EquinoxRpcService.parseBalanceEqx(
+      decoded['result'] as Map<String, dynamic>,
+    );
+  }
+
   static Future<ChainBalance> _fetchEqxBalance(
     String address,
     String rpcUrl,
-    EquinoxNetworkConfig netConfig,
-  ) async {
+    EquinoxNetworkConfig netConfig, {
+    String standardAddress = '',
+    http.Client? httpClient,
+  }) async {
+    final client = httpClient ?? http.Client();
+    final ownsClient = httpClient == null;
     try {
-      final res = await http
-          .post(
-            Uri.parse(rpcUrl),
-            headers: const {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'jsonrpc': '2.0',
-              'id': 1,
-              'method': 'eqx_getBalance',
-              'params': [address],
-            }),
-          )
-          .timeout(NetworkController.defaultRpcRequestTimeout);
-      if (res.statusCode == 200) {
-        final decoded = jsonDecode(res.body);
-        if (decoded is! Map<String, dynamic> ||
-            decoded.containsKey('error') ||
-            decoded['result'] is! Map<String, dynamic>) {
-          throw const FormatException('Invalid eqx_getBalance response.');
-        }
-        final rawBalance =
-            (decoded['result'] as Map<String, dynamic>)['balance_eqx'];
-        final bal = rawBalance?.toString();
-        if (bal == null ||
-            !RegExp(r'^\d+(?:\.\d+)?$').hasMatch(bal) ||
-            double.tryParse(bal)?.isFinite != true) {
-          throw const FormatException('Invalid EQX balance result.');
-        }
+      String? bal;
+      try {
+        bal = await _queryEqxBalanceForAddress(client, rpcUrl, address);
+      } catch (_) {}
+
+      final parsedPrimary = bal == null ? null : double.tryParse(bal);
+      final shouldCheckStandard = standardAddress.trim().isNotEmpty &&
+          standardAddress.trim() != address.trim() &&
+          (parsedPrimary == null || parsedPrimary == 0);
+      if (shouldCheckStandard) {
+        try {
+          final stdBal = await _queryEqxBalanceForAddress(
+            client,
+            rpcUrl,
+            standardAddress,
+          );
+          if (stdBal != null) {
+            final parsedStd = double.tryParse(stdBal) ?? 0;
+            if (bal == null || parsedStd > 0) {
+              bal = stdBal;
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (bal != null) {
         return ChainBalance(
           chainName: netConfig.name,
           symbol: netConfig.symbol,
@@ -757,7 +825,11 @@ class EqxMultiChainVault {
           status: 'Live RPC (${netConfig.chainId})',
         );
       }
-    } catch (_) {}
+    } finally {
+      if (ownsClient) {
+        client.close();
+      }
+    }
     return ChainBalance(
       chainName: netConfig.name,
       symbol: netConfig.symbol,

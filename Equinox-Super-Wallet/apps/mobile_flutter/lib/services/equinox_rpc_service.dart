@@ -1,6 +1,7 @@
 import 'dart:convert';
-import 'dart:io';
 import 'dart:typed_data';
+
+import 'package:http/http.dart' as http;
 
 import '../eqx_multichain_vault.dart';
 import 'eqx_ed25519.dart';
@@ -14,12 +15,15 @@ class EquinoxRpcService {
     this.bearerToken,
     this.connectTimeout = NetworkController.defaultRpcConnectTimeout,
     this.requestTimeout = NetworkController.defaultRpcRequestTimeout,
-  }) : _overrideConfig = networkConfig;
+    http.Client? httpClient,
+  })  : _overrideConfig = networkConfig,
+        _httpClient = httpClient;
 
   final EquinoxNetworkConfig? _overrideConfig;
   final String? bearerToken;
   final Duration connectTimeout;
   final Duration requestTimeout;
+  final http.Client? _httpClient;
 
   EquinoxNetworkConfig get networkConfig =>
       _overrideConfig ?? NetworkController.instance.config;
@@ -29,6 +33,104 @@ class EquinoxRpcService {
   String get addressPrefix => networkConfig.addressPrefix;
 
   static const String _tokenAuthDomain = 'EQUINOX_TOKEN_TX_V1:';
+  static const int atomicUnitsPerEqx = 100000000;
+
+  static String formatAtomicToEqx(BigInt atomic) {
+    final divisor = BigInt.from(atomicUnitsPerEqx);
+    final whole = atomic ~/ divisor;
+    final fraction = (atomic % divisor).toString().padLeft(8, '0');
+    return '$whole.$fraction';
+  }
+
+  static BigInt? _tryParseBigInt(dynamic raw) {
+    if (raw == null) return null;
+    if (raw is int) return raw >= 0 ? BigInt.from(raw) : null;
+    if (raw is num) {
+      if (!raw.isFinite || raw < 0) return null;
+      return BigInt.from(raw.truncate());
+    }
+    if (raw is String) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) return null;
+      final direct = BigInt.tryParse(trimmed);
+      if (direct != null) return direct >= BigInt.zero ? direct : null;
+      final asDouble = double.tryParse(trimmed);
+      if (asDouble != null &&
+          asDouble.isFinite &&
+          asDouble >= 0 &&
+          asDouble == asDouble.truncateToDouble()) {
+        return BigInt.from(asDouble.truncate());
+      }
+    }
+    return null;
+  }
+
+  static String? _tryNormalizeDecimalEqx(dynamic raw) {
+    if (raw == null) return null;
+    if (raw is num) {
+      if (!raw.isFinite || raw < 0) return null;
+      return raw.toStringAsFixed(8);
+    }
+    if (raw is String) {
+      final trimmed = raw.trim();
+      if (!RegExp(r'^\d+(?:\.\d+)?$').hasMatch(trimmed)) return null;
+      final parsed = double.tryParse(trimmed);
+      if (parsed == null || !parsed.isFinite || parsed < 0) return null;
+      if (!trimmed.contains('.')) {
+        return '$trimmed.00000000';
+      }
+      final parts = trimmed.split('.');
+      if (parts[1].length < 8) {
+        return '${parts[0]}.${parts[1].padRight(8, '0')}';
+      }
+      return trimmed;
+    }
+    return null;
+  }
+
+  /// Parses `eqx_getBalance` RPC result supporting both `String` and `num`
+  /// values across `balance_atomic`, `spendable_atomic`, `total_atomic`,
+  /// `balance_eqx`, and `spendable_eqx` (`1 EQX = 100,000,000 atomic`).
+  static String? parseBalanceEqx(Map<String, dynamic> result) {
+    BigInt? bestAtomic;
+    for (final raw in [
+      result['balance_atomic'],
+      result['spendable_atomic'],
+      result['total_atomic'],
+    ]) {
+      final parsed = _tryParseBigInt(raw);
+      if (parsed != null && (bestAtomic == null || parsed > bestAtomic)) {
+        bestAtomic = parsed;
+      }
+    }
+
+    String? bestFormatted;
+    double bestFormattedVal = -1;
+    for (final raw in [
+      result['balance_eqx'],
+      result['spendable_eqx'],
+    ]) {
+      final normalized = _tryNormalizeDecimalEqx(raw);
+      if (normalized != null) {
+        final val = double.tryParse(normalized) ?? 0;
+        if (bestFormatted == null || val > bestFormattedVal) {
+          bestFormatted = normalized;
+          bestFormattedVal = val;
+        }
+      }
+    }
+
+    if (bestAtomic != null && bestAtomic > BigInt.zero) {
+      return formatAtomicToEqx(bestAtomic);
+    }
+    if (bestFormatted != null && bestFormattedVal > 0) {
+      return bestFormatted;
+    }
+    if (bestAtomic != null) {
+      return formatAtomicToEqx(bestAtomic);
+    }
+    return bestFormatted;
+  }
 
   static String _toHex(List<int> bytes) =>
       bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
@@ -191,47 +293,49 @@ class EquinoxRpcService {
   }
 
   Future<JsonMap> _call(String method, Object params) async {
-    final client = HttpClient()..connectionTimeout = connectTimeout;
+    final client = _httpClient ?? http.Client();
+    final ownsClient = _httpClient == null;
     try {
-      return await () async {
-        final request = await client.postUrl(Uri.parse(rpcUrl));
-        request.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
-        final token = bearerToken?.trim() ?? '';
-        if (token.isNotEmpty) {
-          request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
-        }
-        final payload = jsonEncode({
-          'jsonrpc': '2.0',
-          'id': DateTime.now().millisecondsSinceEpoch,
-          'method': method,
-          'params': params,
-        });
-        request.write(payload);
-        final response = await request.close();
-        final body = await response.transform(utf8.decoder).join();
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-          try {
-            final decodedErr = jsonDecode(body);
-            if (decodedErr is Map && decodedErr['error'] != null) {
-              return Map<String, dynamic>.from(decodedErr);
-            }
-          } catch (_) {}
-          return <String, dynamic>{
-            'error': <String, dynamic>{
-              'code': response.statusCode,
-              'message': 'HTTP ${response.statusCode}',
-            },
-          };
-        }
-        final decoded = jsonDecode(body);
-        if (decoded is Map) {
-          return Map<String, dynamic>.from(decoded);
-        }
-        return <String, dynamic>{'error': 'Invalid JSON-RPC response'};
-      }()
+      final headers = <String, String>{
+        'Content-Type': 'application/json',
+      };
+      final token = bearerToken?.trim() ?? '';
+      if (token.isNotEmpty) {
+        headers['Authorization'] = 'Bearer $token';
+      }
+      final payload = jsonEncode({
+        'jsonrpc': '2.0',
+        'id': DateTime.now().millisecondsSinceEpoch,
+        'method': method,
+        'params': params,
+      });
+      final response = await client
+          .post(Uri.parse(rpcUrl), headers: headers, body: payload)
           .timeout(requestTimeout);
+      final body = response.body;
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        try {
+          final decodedErr = jsonDecode(body);
+          if (decodedErr is Map && decodedErr['error'] != null) {
+            return Map<String, dynamic>.from(decodedErr);
+          }
+        } catch (_) {}
+        return <String, dynamic>{
+          'error': <String, dynamic>{
+            'code': response.statusCode,
+            'message': 'HTTP ${response.statusCode}',
+          },
+        };
+      }
+      final decoded = jsonDecode(body);
+      if (decoded is Map) {
+        return Map<String, dynamic>.from(decoded);
+      }
+      return <String, dynamic>{'error': 'Invalid JSON-RPC response'};
     } finally {
-      client.close(force: true);
+      if (ownsClient) {
+        client.close();
+      }
     }
   }
 
@@ -433,6 +537,26 @@ class EquinoxRpcService {
       return Map<String, dynamic>.from(data);
     }
     return <String, dynamic>{'ok': false, 'error': 'Unexpected RPC response'};
+  }
+
+  Future<JsonMap> getBalance(String address) async {
+    final res = await _call('eqx_getBalance', <dynamic>[address.trim()]);
+    if (res['error'] != null) {
+      final err = res['error'];
+      throw StateError(
+        err is Map ? '${err['message'] ?? err}' : err.toString(),
+      );
+    }
+    final data = res['result'];
+    if (data is Map) {
+      final map = Map<String, dynamic>.from(data);
+      final parsedEqx = parseBalanceEqx(map);
+      if (parsedEqx != null) {
+        map['balance_eqx'] = parsedEqx;
+      }
+      return map;
+    }
+    throw StateError('Invalid eqx_getBalance response');
   }
 
   Future<JsonMap> requestTestnetFaucet({required String recipientAddress}) async {

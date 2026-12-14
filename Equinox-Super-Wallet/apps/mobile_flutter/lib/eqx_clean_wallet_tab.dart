@@ -4,6 +4,7 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 
 import 'eqx_clean_merchant_tab.dart';
 import 'eqx_easy_pay_sheet.dart';
@@ -41,7 +42,9 @@ class _MarketSpot {
 }
 
 class EqxCleanWalletTab extends StatefulWidget {
-  const EqxCleanWalletTab({super.key});
+  const EqxCleanWalletTab({super.key, this.eqxHttpClient});
+
+  final http.Client? eqxHttpClient;
 
   @override
   State<EqxCleanWalletTab> createState() => _EqxCleanWalletTabState();
@@ -62,6 +65,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   bool _claimingFaucet = false;
   bool _opIsBuy = true;
   int _lastNetworkEpoch = NetworkController.instance.cacheEpoch;
+  int _lastBalanceRevision = NetworkController.instance.balanceRevision;
+  int _eqxBalanceVersion = 0;
   String _chartSymbol = 'BTC';
   String _opAsset = 'BTC';
   final TextEditingController _opAmountCtrl = TextEditingController(text: '250');
@@ -115,55 +120,191 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   void _onNetworkChanged() {
     if (!mounted) return;
     final controller = NetworkController.instance;
-    if (controller.cacheEpoch == _lastNetworkEpoch) {
-      setState(() {});
+    if (controller.cacheEpoch != _lastNetworkEpoch) {
+      _lastNetworkEpoch = controller.cacheEpoch;
+      _lastBalanceRevision = controller.balanceRevision;
+      final shouldPoll = controller.backgroundPollingEnabled;
+      setState(() {
+        _addrs = null;
+        _balances = [];
+        _loading = shouldPoll;
+      });
+      if (shouldPoll) {
+        _loadRealVault();
+      }
       return;
     }
-    _lastNetworkEpoch = controller.cacheEpoch;
-    final shouldPoll = controller.backgroundPollingEnabled;
-    setState(() {
-      _addrs = null;
-      _balances = [];
-      _loading = shouldPoll;
-    });
-    if (shouldPoll) {
-      _loadRealVault();
+    if (controller.balanceRevision != _lastBalanceRevision) {
+      _lastBalanceRevision = controller.balanceRevision;
+      if (controller.backgroundPollingEnabled) {
+        unawaited(_refreshEqxBalanceOnly());
+      }
+      return;
     }
+    setState(() {});
+  }
+
+  Future<Set<String>?> _safeLoadVisibleAssetIds() async {
+    try {
+      return await EqxMultiChainVault.loadVisibleAssetIds();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Set<String> _buildVisibleAssetIds(
+    List<ChainBalance> list,
+    Set<String>? savedVisibleAssetIds,
+    EquinoxNetworkConfig config,
+  ) {
+    return {
+      ...(savedVisibleAssetIds ??
+          list.map((balance) => balance.assetId).toSet()),
+      ...list
+          .where((balance) => balance.symbol == config.symbol)
+          .map((balance) => balance.assetId),
+    };
+  }
+
+  void _applyEqxBalance(
+    ChainBalance eqxBalance,
+    EquinoxNetworkConfig config, {
+    Set<String>? savedVisibleAssetIds,
+  }) {
+    _eqxBalanceVersion += 1;
+    final updated = List<ChainBalance>.from(_balances);
+    final idx = updated.indexWhere(
+      (b) => b.symbol == config.symbol || b.symbol == 'EQX',
+    );
+    if (idx >= 0) {
+      updated[idx] = eqxBalance;
+    } else {
+      updated.add(eqxBalance);
+    }
+    _balances = updated;
+    if (_visibleAssetIds.isEmpty) {
+      _visibleAssetIds = _buildVisibleAssetIds(
+        updated,
+        savedVisibleAssetIds,
+        config,
+      );
+    } else {
+      _visibleAssetIds = {..._visibleAssetIds, eqxBalance.assetId};
+    }
+  }
+
+  Future<MultiChainAddresses> _ensureAddresses(
+    EquinoxNetworkConfig config,
+  ) async {
+    final existing = _addrs;
+    if (existing != null &&
+        existing.addressPrefix == config.addressPrefix &&
+        existing.chainId == config.chainId) {
+      return existing;
+    }
+    final seed = await EqxMultiChainVault.requireUnlockedSeed();
+    return EqxMultiChainVault.deriveAddresses(seed, networkConfig: config);
+  }
+
+  Future<void> _refreshEqxBalanceOnly() async {
+    final controller = NetworkController.instance;
+    final config = controller.config;
+    final requestEpoch = controller.cacheEpoch;
+    try {
+      final addrs = await _ensureAddresses(config);
+      final eqxBalance = await EqxMultiChainVault.fetchEqxBalance(
+        addrs,
+        networkConfig: config,
+        httpClient: widget.eqxHttpClient,
+      );
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
+      setState(() {
+        _addrs = addrs;
+        _applyEqxBalance(eqxBalance, config);
+        _loading = false;
+      });
+    } catch (_) {}
   }
 
   Future<void> _loadRealVault() async {
     final controller = NetworkController.instance;
     final config = controller.config;
     final requestEpoch = controller.cacheEpoch;
-    if (!_loading) {
+    if (!_loading && _balances.isEmpty) {
       setState(() => _loading = true);
     }
     if (controller.backgroundPollingEnabled && !controller.checkingNodeHealth) {
-      unawaited(controller.refreshNodeHealth());
+      unawaited(controller.refreshNodeHealth(httpClient: widget.eqxHttpClient));
     }
     try {
       final seed = await EqxMultiChainVault.requireUnlockedSeed();
       final addrs =
           await EqxMultiChainVault.deriveAddresses(seed, networkConfig: config);
-      final list = await EqxMultiChainVault.fetchAllBalances(
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
+      setState(() => _addrs = addrs);
+
+      final startEqxVersion = _eqxBalanceVersion;
+      final savedVisibleAssetIdsFuture = _safeLoadVisibleAssetIds();
+      final allBalancesFuture = EqxMultiChainVault.fetchAllBalances(
         addrs,
         networkConfig: config,
+        eqxHttpClient: widget.eqxHttpClient,
       );
-      final savedVisibleAssetIds =
-          await EqxMultiChainVault.loadVisibleAssetIds();
+
+      final eqxBalance = await EqxMultiChainVault.fetchEqxBalance(
+        addrs,
+        networkConfig: config,
+        httpClient: widget.eqxHttpClient,
+      );
+      final savedVisibleAssetIds = await savedVisibleAssetIdsFuture;
       if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
         return;
       }
       setState(() {
         _addrs = addrs;
-        _balances = list;
-        _visibleAssetIds = {
-          ...(savedVisibleAssetIds ??
-              list.map((balance) => balance.assetId).toSet()),
-          ...list
-              .where((balance) => balance.symbol == config.symbol)
-              .map((balance) => balance.assetId),
-        };
+        if (_eqxBalanceVersion == startEqxVersion) {
+          _applyEqxBalance(
+            eqxBalance,
+            config,
+            savedVisibleAssetIds: savedVisibleAssetIds,
+          );
+        }
+        _loading = false;
+      });
+
+      final versionAfterFastEqx = _eqxBalanceVersion;
+      final list = await allBalancesFuture;
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
+      final merged = List<ChainBalance>.from(list);
+      if (_eqxBalanceVersion != versionAfterFastEqx) {
+        final newerEqx = _balances
+            .where((b) => b.symbol == config.symbol || b.symbol == 'EQX')
+            .firstOrNull;
+        if (newerEqx != null) {
+          final eqxIdx = merged.indexWhere(
+            (b) => b.symbol == config.symbol || b.symbol == 'EQX',
+          );
+          if (eqxIdx >= 0) {
+            merged[eqxIdx] = newerEqx;
+          } else {
+            merged.add(newerEqx);
+          }
+        }
+      }
+      setState(() {
+        _addrs = addrs;
+        _balances = merged;
+        _visibleAssetIds = _buildVisibleAssetIds(
+          merged,
+          savedVisibleAssetIds,
+          config,
+        );
         _loading = false;
       });
     } catch (_) {
@@ -257,13 +398,17 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     final config = NetworkController.instance.config;
     final requestEpoch = NetworkController.instance.cacheEpoch;
     if (!config.faucetEnabled) return;
-    final address = _addrs?.eqxAddress ?? '';
-    if (address.isEmpty) return;
 
     setState(() => _claimingFaucet = true);
     try {
-      await EquinoxRpcService(networkConfig: config)
-          .requestTestnetFaucet(recipientAddress: address);
+      final addrs = await _ensureAddresses(config);
+      final address = addrs.eqxAddress;
+      if (address.isEmpty) return;
+
+      await EquinoxRpcService(
+        networkConfig: config,
+        httpClient: widget.eqxHttpClient,
+      ).requestTestnetFaucet(recipientAddress: address);
       if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
         return;
       }
@@ -273,7 +418,22 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
           backgroundColor: const Color(0xFF059669),
         ),
       );
-      await _loadRealVault();
+      final eqxBalance = await EqxMultiChainVault.fetchEqxBalance(
+        addrs,
+        networkConfig: config,
+        httpClient: widget.eqxHttpClient,
+      );
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
+      setState(() {
+        _addrs = addrs;
+        _applyEqxBalance(eqxBalance, config);
+        _loading = false;
+      });
+      if (_balances.length <= 1) {
+        unawaited(_loadRealVault());
+      }
     } catch (e) {
       if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
         return;

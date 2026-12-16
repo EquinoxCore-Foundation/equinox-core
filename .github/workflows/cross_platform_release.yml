@@ -1,13 +1,14 @@
 name: Equinox Cross-Platform Binary Release & Checksums
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: equinox-cross-platform-nodes-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-binaries:
@@ -63,20 +64,36 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Package Configs and Generate SHA-256 checksums.txt
+      - name: Package Configs and Generate SHA-256 equinox-node-checksums.txt
         shell: bash
         run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          mkdir -p release-assets
           cd release-assets
-          zip -j mainnet.zip ../configs/mainnet.toml
-          zip -j testnet.zip ../configs/testnet.toml
-          sha256sum equinox-node-* mainnet.zip testnet.zip > checksums.txt
-          cat checksums.txt
+          if [ -f "../configs/mainnet.toml" ]; then
+            zip -j equinox-mainnet-config.zip ../configs/mainnet.toml
+          fi
+          if [ -f "../configs/testnet.toml" ]; then
+            zip -j equinox-testnet-config.zip ../configs/testnet.toml
+          fi
+
+          mapfile -t ASSET_FILES < <(find . -maxdepth 1 -type f ! -name 'equinox-node-checksums.txt' -printf '%f\n' | sort)
+          if [ ${#ASSET_FILES[@]} -eq 0 ]; then
+            echo "Error: no files found in release-assets" >&2
+            exit 1
+          fi
+          rm -f equinox-node-checksums.txt
+          sha256sum "${ASSET_FILES[@]}" > equinox-node-checksums.txt
+          cat equinox-node-checksums.txt
 
       - name: Upload Complete Release Bundle Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Equinox-Node-CrossPlatform-Release-Bundle
-          path: release-assets/*
+          path: release-assets/
+          if-no-files-found: error
 
       - name: Publish GitHub Release (on v* tags)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -84,15 +101,24 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
+          mapfile -t RELEASE_FILES < <(find release-assets -maxdepth 1 -type f | sort)
+          if [ ${#RELEASE_FILES[@]} -eq 0 ]; then
+            echo "Error: no release files found to upload for tag $TAG" >&2
+            exit 1
+          fi
+
+          FLAGS=(--generate-notes)
+          if [[ "$TAG" == *"-testnet"* || "$TAG" == *"-rc"* || "$TAG" == *"-alpha"* || "$TAG" == *"-beta"* ]]; then
+            FLAGS+=(--prerelease)
+          fi
+
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
+            gh release upload "$TAG" "${RELEASE_FILES[@]}" --clobber
           else
-            FLAGS="--generate-notes"
-            if [[ "$TAG" == *"-testnet"* || "$TAG" == *"-rc"* ]]; then
-              FLAGS="$FLAGS --prerelease"
-            fi
-            gh release create "$TAG" release-assets/* \
+            gh release create "$TAG" "${RELEASE_FILES[@]}" \
               --title "Equinox Core ($TAG)" \
-              $FLAGS
+              "${FLAGS[@]}" \
+              || gh release upload "$TAG" "${RELEASE_FILES[@]}" --clobber
           fi

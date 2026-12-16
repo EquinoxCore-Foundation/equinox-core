@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: equinox-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-windows:
     name: Windows x64 (Node EXE + Super Wallet EXE)
@@ -28,12 +32,15 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE/dist" | Out-Null
           Copy-Item "crates/equinox_node/target/release/equinox_node.exe" "$env:GITHUB_WORKSPACE/dist/equinox-core-windows-x64.exe" -Force
+          Copy-Item "crates/equinox_node/target/release/equinox_node.exe" "$env:GITHUB_WORKSPACE/dist/equinox-node-windows-amd64.exe" -Force
 
       - name: Upload Windows Node Binary
         uses: actions/upload-artifact@v4
         with:
           name: equinox-core-windows-x64
-          path: dist/equinox-core-windows-x64.exe
+          path: |
+            dist/equinox-core-windows-x64.exe
+            dist/equinox-node-windows-amd64.exe
 
       - name: Ensure unzip is installed
         shell: pwsh
@@ -131,13 +138,16 @@ jobs:
           cargo build --release --manifest-path crates/equinox_node/Cargo.toml
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp "crates/equinox_node/target/release/equinox_node" "$GITHUB_WORKSPACE/dist/equinox-core-linux-x64"
-          chmod +x "$GITHUB_WORKSPACE/dist/equinox-core-linux-x64"
+          cp "crates/equinox_node/target/release/equinox_node" "$GITHUB_WORKSPACE/dist/equinox-node-linux-amd64"
+          chmod +x "$GITHUB_WORKSPACE/dist/equinox-core-linux-x64" "$GITHUB_WORKSPACE/dist/equinox-node-linux-amd64"
 
       - name: Upload Linux Node Binary
         uses: actions/upload-artifact@v4
         with:
           name: equinox-core-linux-x64
-          path: dist/equinox-core-linux-x64
+          path: |
+            dist/equinox-core-linux-x64
+            dist/equinox-node-linux-amd64
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -290,6 +300,9 @@ jobs:
     needs: [build-windows, build-linux, build-android, build-extension]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
       - name: Download All Release Artifacts
         uses: actions/download-artifact@v4
         with:
@@ -299,10 +312,17 @@ jobs:
       - name: Verify Binaries and Generate SHA256SUMS.txt
         shell: bash
         run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          mkdir -p release-assets
           cd release-assets
+
           EXPECTED_FILES=(
             "equinox-core-windows-x64.exe"
+            "equinox-node-windows-amd64.exe"
             "equinox-core-linux-x64"
+            "equinox-node-linux-amd64"
             "Equinox-Super-Wallet-Windows-x64.exe"
             "Equinox-Super-Wallet-Linux-x64"
             "Equinox-Super-Wallet.apk"
@@ -314,15 +334,32 @@ jobs:
               exit 1
             fi
           done
-          chmod +x equinox-core-linux-x64 Equinox-Super-Wallet-Linux-x64
-          sha256sum "${EXPECTED_FILES[@]}" > SHA256SUMS.txt
+
+          if [ -f "../configs/mainnet.toml" ]; then
+            zip -j mainnet.zip ../configs/mainnet.toml
+          fi
+          if [ -f "../configs/testnet.toml" ]; then
+            zip -j testnet.zip ../configs/testnet.toml
+          fi
+
+          chmod +x equinox-core-linux-x64 equinox-node-linux-amd64 Equinox-Super-Wallet-Linux-x64
+
+          mapfile -t ASSET_FILES < <(find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort)
+          if [ ${#ASSET_FILES[@]} -eq 0 ]; then
+            echo "Error: no regular files found in release-assets for checksum generation" >&2
+            exit 1
+          fi
+
+          rm -f SHA256SUMS.txt
+          sha256sum "${ASSET_FILES[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload Complete Release Bundle Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Equinox-Release-Bundle
-          path: release-assets/*
+          path: release-assets/
+          if-no-files-found: error
 
       - name: Publish GitHub Release (on v* tags)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -330,13 +367,26 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          FLAGS="--generate-notes"
-          if [[ "$TAG" == *"-testnet"* || "$TAG" == *"-rc"* || "$TAG" == *"-alpha"* || "$TAG" == *"-beta"* ]]; then
-            FLAGS="$FLAGS --prerelease"
+          mapfile -t RELEASE_FILES < <(find release-assets -maxdepth 1 -type f | sort)
+          if [ ${#RELEASE_FILES[@]} -eq 0 ]; then
+            echo "Error: no release files found to upload for tag $TAG" >&2
+            exit 1
           fi
-          if ! gh release upload "$TAG" release-assets/* --clobber 2>/dev/null; then
-            gh release create "$TAG" release-assets/* \
+
+          FLAGS=(--generate-notes)
+          if [[ "$TAG" == *"-testnet"* || "$TAG" == *"-rc"* || "$TAG" == *"-alpha"* || "$TAG" == *"-beta"* ]]; then
+            FLAGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading and overwriting assets (--clobber)..."
+            gh release upload "$TAG" "${RELEASE_FILES[@]}" --clobber
+          else
+            echo "Creating GitHub Release $TAG..."
+            gh release create "$TAG" "${RELEASE_FILES[@]}" \
               --title "Equinox Core & Super Wallet ($TAG)" \
-              $FLAGS || gh release upload "$TAG" release-assets/* --clobber
+              "${FLAGS[@]}" \
+              || gh release upload "$TAG" "${RELEASE_FILES[@]}" --clobber
           fi

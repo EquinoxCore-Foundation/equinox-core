@@ -1,13 +1,34 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'eqx_i18n.dart';
+import 'eqx_multichain_vault.dart';
+import 'services/biometric_service.dart';
+import 'services/equinox_rpc_service.dart';
 import 'services/network_controller.dart';
 import 'widgets/network_switcher_pill.dart';
 
 class EqxEasyPaySheet extends StatefulWidget {
-  const EqxEasyPaySheet({super.key, this.initialAsset});
+  const EqxEasyPaySheet({
+    super.key,
+    this.initialAsset,
+    this.initialAmount,
+    this.initialRecipient,
+    this.initialNote,
+    this.initialTab = 0,
+    this.intentSourceLabel,
+    this.httpClient,
+  });
 
   final String? initialAsset;
+  final String? initialAmount;
+  final String? initialRecipient;
+  final String? initialNote;
+  final int initialTab;
+  final String? intentSourceLabel;
+  final http.Client? httpClient;
 
   @override
   State<EqxEasyPaySheet> createState() => _EqxEasyPaySheetState();
@@ -17,6 +38,15 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
   int _tab = 0; // 0 = Send, 1 = Pay Link, 2 = Split Bill
   late String _asset;
   int _splitPeople = 2;
+  int _lastNetworkEpoch = NetworkController.instance.cacheEpoch;
+
+  bool _loadingLiveMeta = false;
+  bool _sending = false;
+  String? _senderAddress;
+  String? _liveBalanceEqx;
+  EquinoxFeeEstimate? _feeEstimate;
+  String? _sendError;
+  EquinoxSendResult? _lastSendResult;
 
   final TextEditingController _recipientCtrl = TextEditingController();
   final TextEditingController _amountCtrl =
@@ -33,8 +63,42 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
   @override
   void initState() {
     super.initState();
-    _asset = widget.initialAsset ?? 'USDC';
+    _tab = widget.initialTab.clamp(0, 2);
+    _asset = _normalizeSupportedAsset(widget.initialAsset);
+    if (widget.initialRecipient != null &&
+        widget.initialRecipient!.trim().isNotEmpty) {
+      _recipientCtrl.text = widget.initialRecipient!.trim();
+    }
+    if (widget.initialAmount != null &&
+        widget.initialAmount!.trim().isNotEmpty) {
+      _amountCtrl.text = widget.initialAmount!.trim();
+    }
+    if (widget.initialNote != null && widget.initialNote!.trim().isNotEmpty) {
+      _noteCtrl.text = widget.initialNote!.trim();
+    }
     NetworkController.instance.addListener(_onNetworkChanged);
+    if (_isLiveTestnetSend &&
+        NetworkController.instance.backgroundPollingEnabled) {
+      unawaited(_loadLiveTestnetData());
+    }
+  }
+
+  static String _normalizeSupportedAsset(String? raw) {
+    final trimmed = (raw ?? '').trim();
+    if (trimmed.isEmpty) return 'USDC';
+    switch (trimmed.toUpperCase()) {
+      case 'USDC':
+      case 'TUSDC':
+        return 'USDC';
+      case 'USDT':
+      case 'TUSDT':
+        return 'USDT';
+      case 'EQX':
+      case 'TEQX':
+        return NetworkController.instance.symbol;
+      default:
+        return NetworkController.instance.symbol;
+    }
   }
 
   @override
@@ -50,18 +114,37 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
 
   void _onNetworkChanged() {
     if (!mounted) return;
+    final controller = NetworkController.instance;
+    final epochChanged = controller.cacheEpoch != _lastNetworkEpoch;
     setState(() {
       if (_asset == 'EQX' || _asset == 'tEQX') {
-        _asset = NetworkController.instance.symbol;
+        _asset = controller.symbol;
+      }
+      if (epochChanged) {
+        _lastNetworkEpoch = controller.cacheEpoch;
+        _senderAddress = null;
+        _liveBalanceEqx = null;
+        _feeEstimate = null;
+        _sendError = null;
+        _lastSendResult = null;
       }
     });
+    if (_isLiveTestnetSend && controller.backgroundPollingEnabled) {
+      unawaited(_loadLiveTestnetData());
+    }
   }
 
   bool get _isEquinoxAsset => _asset == 'EQX' || _asset == 'tEQX';
+  bool get _isLiveTestnetSend =>
+      NetworkController.instance.isTestnet && _asset == 'tEQX';
 
   String? _recipientPrefixError() {
     final recipient = _recipientCtrl.text.trim();
     if (recipient.isEmpty) return null;
+    if (_isEquinoxAsset &&
+        (recipient.startsWith('@') || recipient.endsWith('.eqx'))) {
+      return null;
+    }
     final lower = recipient.toLowerCase();
     if (_isEquinoxAsset ||
         lower.startsWith('eqx') ||
@@ -69,6 +152,129 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
       return NetworkController.instance.validateRecipientAddress(recipient);
     }
     return null;
+  }
+
+  Future<void> _loadLiveTestnetData() async {
+    if (!_isLiveTestnetSend) return;
+    final controller = NetworkController.instance;
+    final config = controller.config;
+    final requestEpoch = controller.cacheEpoch;
+    if (!_loadingLiveMeta && mounted) {
+      setState(() => _loadingLiveMeta = true);
+    }
+    try {
+      String? senderAddr;
+      String? liveBal;
+      if (EqxMultiChainVault.isUnlocked) {
+        final seed = await EqxMultiChainVault.requireUnlockedSeed();
+        final addrs = await EqxMultiChainVault.deriveAddresses(
+          seed,
+          networkConfig: config,
+        );
+        senderAddr = addrs.eqxAddress;
+        final bal = await EqxMultiChainVault.fetchEqxBalance(
+          addrs,
+          networkConfig: config,
+          httpClient: widget.httpClient,
+        );
+        liveBal = bal.balance;
+      }
+      final rpc = EquinoxRpcService(
+        networkConfig: config,
+        httpClient: widget.httpClient,
+      );
+      final fee = await rpc.getFeeEstimate().catchError(
+            (_) => EquinoxFeeEstimate(
+              standardFeeAtomic: EquinoxRpcService.defaultMinFeeAtomic,
+              fastFeeAtomic:
+                  EquinoxRpcService.defaultMinFeeAtomic * BigInt.from(2),
+              minRelayFeeAtomic: EquinoxRpcService.defaultMinFeeAtomic,
+            ),
+          );
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
+      setState(() {
+        _senderAddress = senderAddr ?? _senderAddress;
+        _liveBalanceEqx = liveBal ?? _liveBalanceEqx;
+        _feeEstimate = fee;
+      });
+    } catch (_) {
+      // Keep default fee estimate display if node cannot be reached.
+    } finally {
+      if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
+        setState(() => _loadingLiveMeta = false);
+      }
+    }
+  }
+
+  Future<void> _submitLiveTestnetSend() async {
+    final recipient = _recipientCtrl.text.trim();
+    if (recipient.isEmpty) {
+      _toast(EqxI18n.t('invalid_rec'), isError: true);
+      return;
+    }
+    final guardError = _recipientPrefixError();
+    if (guardError != null) {
+      _toast(guardError, isError: true);
+      return;
+    }
+    final BigInt amountAtomic;
+    try {
+      amountAtomic = EquinoxRpcService.parseDecimalEqxToAtomic(_amountCtrl.text);
+    } on FormatException catch (e) {
+      _toast(e.message, isError: true);
+      return;
+    }
+
+    final config = NetworkController.instance.config;
+    final requestEpoch = NetworkController.instance.cacheEpoch;
+    setState(() {
+      _sending = true;
+      _sendError = null;
+      _lastSendResult = null;
+    });
+    try {
+      if (!await BiometricService.authenticateIfEnabled(
+        reason: 'Authenticate to sign and broadcast this Testnet tEQX send.',
+      )) {
+        throw StateError('Transaction signing was not authorized.');
+      }
+      final rpc = EquinoxRpcService(
+        networkConfig: config,
+        httpClient: widget.httpClient,
+      );
+      final result = await rpc.sendEquinoxTransfer(
+        recipientAddressOrHandle: recipient,
+        amountAtomic: amountAtomic,
+        feeAtomicOverride: _feeEstimate?.standardFeeAtomic,
+      );
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
+      setState(() {
+        _lastSendResult = result;
+        _sendError = null;
+      });
+      NetworkController.instance.notifyBalanceUpdated();
+      _toast(
+        'Sent ${EquinoxRpcService.formatAtomicToEqx(result.sentAtomic)} ${config.symbol} • TXID ${result.txid}',
+      );
+      if (NetworkController.instance.backgroundPollingEnabled) {
+        unawaited(_loadLiveTestnetData());
+      }
+    } catch (e) {
+      if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
+        return;
+      }
+      final msg = e.toString().replaceFirst(RegExp(r'^Bad state:\s*'), '');
+      setState(() => _sendError = msg);
+      _toast(msg, isError: true);
+    } finally {
+      if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
+        setState(() => _sending = false);
+      }
+    }
   }
 
   void _toast(String msg, {bool isError = false}) {
@@ -82,10 +288,17 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
   }
 
   String _buildPayLink(double amount, String note) {
+    final safeNote = Uri.encodeComponent(note.trim());
+    if (_isLiveTestnetSend &&
+        _senderAddress != null &&
+        _senderAddress!.isNotEmpty) {
+      final chain = NetworkController.instance.chainId;
+      final amtStr = amount.toStringAsFixed(8);
+      return 'equinox:$_senderAddress?amount=$amtStr&chain=$chain${safeNote.isNotEmpty ? '&memo=$safeNote' : ''}';
+    }
     final handle = _myHandleCtrl.text.trim().isEmpty
         ? 'user@equinox'
         : _myHandleCtrl.text.trim();
-    final safeNote = Uri.encodeComponent(note.trim());
     return 'https://pay.equinox.app/$handle?asset=$_asset&amt=${amount.toStringAsFixed(2)}&note=$safeNote';
   }
 
@@ -139,7 +352,9 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
                               ),
                             ),
                             Text(
-                              EqxI18n.t('subtitle'),
+                              _isLiveTestnetSend
+                                  ? 'Live Testnet tEQX • Sign & Broadcast on Chain ${NetworkController.instance.chainId}'
+                                  : EqxI18n.t('subtitle'),
                               style: const TextStyle(
                                   color: Color(0xFF00E5A0), fontSize: 11),
                             ),
@@ -180,6 +395,45 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
                   const TestnetModeBanner(),
                   if (NetworkController.instance.isTestnet)
                     const SizedBox(height: 10),
+                  if (widget.intentSourceLabel != null &&
+                      widget.intentSourceLabel!.trim().isNotEmpty) ...[
+                    Container(
+                      key: const ValueKey('easy-pay-intent-banner'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF38BDF8).withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color:
+                              const Color(0xFF38BDF8).withValues(alpha: 0.45),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(
+                            Icons.auto_awesome_rounded,
+                            color: Color(0xFF38BDF8),
+                            size: 14,
+                          ),
+                          const SizedBox(width: 7),
+                          Expanded(
+                            child: Text(
+                              'Prefilled via ${widget.intentSourceLabel}',
+                              style: const TextStyle(
+                                color: Color(0xFFE0F2FE),
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
                   Row(
                     children: [
                       'USDC',
@@ -189,7 +443,18 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
                       final active = _asset == sym;
                       return Expanded(
                         child: GestureDetector(
-                          onTap: () => setState(() => _asset = sym),
+                          onTap: () {
+                            setState(() {
+                              _asset = sym;
+                              _sendError = null;
+                              _lastSendResult = null;
+                            });
+                            if (_isLiveTestnetSend &&
+                                NetworkController
+                                    .instance.backgroundPollingEnabled) {
+                              unawaited(_loadLiveTestnetData());
+                            }
+                          },
                           child: Container(
                             margin: const EdgeInsets.symmetric(horizontal: 4),
                             padding: const EdgeInsets.symmetric(vertical: 8),
@@ -279,9 +544,50 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
     final hasRecipient = _recipientCtrl.text.trim().isNotEmpty;
     final prefixError = _recipientPrefixError();
     final netConfig = NetworkController.instance.config;
+    final liveTestnet = _isLiveTestnetSend;
+    final feeAtomic =
+        _feeEstimate?.standardFeeAtomic ?? EquinoxRpcService.defaultMinFeeAtomic;
+    final feeEqx = EquinoxRpcService.formatAtomicToEqx(feeAtomic);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (liveTestnet) ...[
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            margin: const EdgeInsets.only(bottom: 10),
+            decoration: BoxDecoration(
+              color: const Color(0xFF111827),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: NetworkColors.testnetCyberCyan.withValues(alpha: 0.35),
+              ),
+            ),
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                Text(
+                  'Available ${netConfig.symbol}',
+                  style: const TextStyle(color: Colors.white70, fontSize: 11.5),
+                ),
+                Text(
+                  _loadingLiveMeta && _liveBalanceEqx == null
+                      ? 'Syncing...'
+                      : '${_liveBalanceEqx ?? '—'} ${netConfig.symbol}',
+                  style: const TextStyle(
+                    color: NetworkColors.testnetCyberCyan,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         TextField(
           key: const ValueKey('easy-pay-recipient-input'),
           controller: _recipientCtrl,
@@ -289,7 +595,7 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
           style: const TextStyle(color: Colors.white, fontSize: 14),
           decoration: _inputDec(
             _isEquinoxAsset
-                ? 'Recipient ${netConfig.name} address (${netConfig.addressPrefix}...)'
+                ? 'Recipient ${netConfig.name} address (${netConfig.addressPrefix}..., E..., or @name.eqx)'
                 : EqxI18n.t('recipient_hint'),
             Icons.alternate_email,
           ),
@@ -324,7 +630,7 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
               ],
             ),
           ),
-        ] else if (hasRecipient) ...[
+        ] else if (hasRecipient && !liveTestnet) ...[
           const SizedBox(height: 8),
           Container(
             padding: const EdgeInsets.all(10),
@@ -352,6 +658,7 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
         ],
         const SizedBox(height: 10),
         TextField(
+          key: const ValueKey('easy-pay-amount-input'),
           controller: _amountCtrl,
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
           onChanged: (_) => setState(() {}),
@@ -361,37 +668,148 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
               Icons.payments_outlined),
         ),
         const SizedBox(height: 10),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: const Color(0xFFF59E0B).withValues(alpha: 0.1),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-                color: const Color(0xFFF59E0B).withValues(alpha: 0.4)),
+        if (liveTestnet)
+          Container(
+            key: const ValueKey('easy-pay-live-fee-box'),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: const Color(0xFF00E5A0).withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                  color: const Color(0xFF00E5A0).withValues(alpha: 0.35)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  width: double.infinity,
+                  child: Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      const Text(
+                        'Estimated Network Fee',
+                        style: TextStyle(
+                          color: Color(0xFFA7F3D0),
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        '$feeEqx ${netConfig.symbol} ($feeAtomic atomic)',
+                        style: const TextStyle(
+                          color: Color(0xFF00E5A0),
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Signed locally with vault Ed25519 key (v2 UTXO + change) and broadcast to ${netConfig.rpcUrl}',
+                  style: const TextStyle(color: Colors.white60, fontSize: 10.5),
+                ),
+              ],
+            ),
+          )
+        else
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF59E0B).withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                  color: const Color(0xFFF59E0B).withValues(alpha: 0.4)),
+            ),
+            child: Text(
+              EqxI18n.t('fee_unavailable'),
+              style: const TextStyle(color: Color(0xFFFCD34D), fontSize: 12),
+            ),
           ),
-          child: Text(
-            EqxI18n.t('fee_unavailable'),
-            style: const TextStyle(color: Color(0xFFFCD34D), fontSize: 12),
+        if (_sendError != null) ...[
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: const Color(0xFF3B1219),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Colors.redAccent),
+            ),
+            child: Text(
+              _sendError!,
+              style: const TextStyle(color: Color(0xFFFCA5A5), fontSize: 11.5),
+            ),
           ),
-        ),
+        ],
+        if (_lastSendResult != null) ...[
+          const SizedBox(height: 8),
+          Container(
+            key: const ValueKey('easy-pay-send-confirmation'),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: const Color(0xFF052E24),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFF00E5A0)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Broadcast Confirmed (${_lastSendResult!.status})',
+                  style: const TextStyle(
+                    color: Color(0xFF00E5A0),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                SelectableText(
+                  'TXID: ${_lastSendResult!.txid}',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 11,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Fee: ${EquinoxRpcService.formatAtomicToEqx(_lastSendResult!.feeAtomic)} ${netConfig.symbol} • Change: ${EquinoxRpcService.formatAtomicToEqx(_lastSendResult!.changeAtomic)} ${netConfig.symbol}',
+                  style: const TextStyle(color: Colors.white70, fontSize: 10.5),
+                ),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 8),
         ElevatedButton(
-          onPressed: () {
-            if (_recipientCtrl.text.trim().isEmpty) {
-              _toast(EqxI18n.t('invalid_rec'), isError: true);
-              return;
-            }
-            final guardError = _recipientPrefixError();
-            if (guardError != null) {
-              _toast(guardError, isError: true);
-              return;
-            }
-            if (_parsedAmount <= 0) {
-              _toast(EqxI18n.t('invalid_amt'), isError: true);
-              return;
-            }
-            _toast(EqxI18n.t('send_done'), isError: true);
-          },
+          key: const ValueKey('easy-pay-submit-btn'),
+          onPressed: _sending
+              ? null
+              : () {
+                  if (liveTestnet) {
+                    unawaited(_submitLiveTestnetSend());
+                    return;
+                  }
+                  if (_recipientCtrl.text.trim().isEmpty) {
+                    _toast(EqxI18n.t('invalid_rec'), isError: true);
+                    return;
+                  }
+                  final guardError = _recipientPrefixError();
+                  if (guardError != null) {
+                    _toast(guardError, isError: true);
+                    return;
+                  }
+                  if (_parsedAmount <= 0) {
+                    _toast(EqxI18n.t('invalid_amt'), isError: true);
+                    return;
+                  }
+                  _toast(EqxI18n.t('send_done'), isError: true);
+                },
           style: ElevatedButton.styleFrom(
             backgroundColor: const Color(0xFF00E5A0),
             foregroundColor: const Color(0xFF090E1A),
@@ -400,7 +818,11 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
                 RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
           ),
           child: Text(
-            EqxI18n.t('send_btn'),
+            liveTestnet
+                ? (_sending
+                    ? 'Signing & Broadcasting...'
+                    : 'Send ${netConfig.symbol}')
+                : EqxI18n.t('send_btn'),
             style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
           ),
         ),
@@ -452,14 +874,23 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
         ),
         const SizedBox(height: 8),
         Text(
-          EqxI18n.t('link_preview_notice'),
-          style: const TextStyle(color: Color(0xFFF59E0B), fontSize: 11),
+          _isLiveTestnetSend
+              ? 'Live Equinox Testnet request URI (Chain ${NetworkController.instance.chainId})'
+              : EqxI18n.t('link_preview_notice'),
+          style: TextStyle(
+            color: _isLiveTestnetSend
+                ? const Color(0xFF00E5A0)
+                : const Color(0xFFF59E0B),
+            fontSize: 11,
+          ),
         ),
         const SizedBox(height: 14),
         ElevatedButton.icon(
           onPressed: () {
             Clipboard.setData(ClipboardData(text: link));
-            _toast(EqxI18n.t('link_copied'));
+            _toast(_isLiveTestnetSend
+                ? 'Live $_asset payment request link copied.'
+                : EqxI18n.t('link_copied'));
           },
           icon: const Icon(Icons.copy, size: 18),
           label: Text(EqxI18n.t('gen_link_btn'),
@@ -478,6 +909,9 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
 
   Widget _buildSplitView() {
     final share = _splitPeople > 0 ? (_parsedBill / _splitPeople) : 0.0;
+    final formattedShare = _isLiveTestnetSend
+        ? share.toStringAsFixed(8)
+        : share.toStringAsFixed(2);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -532,7 +966,7 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
               Text(EqxI18n.t('per_person'),
                   style: const TextStyle(color: Colors.white70)),
               Text(
-                '${share.toStringAsFixed(2)} $_asset',
+                '$formattedShare $_asset',
                 style: const TextStyle(
                     color: Color(0xFF00E5A0),
                     fontSize: 20,
@@ -543,8 +977,15 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
         ),
         const SizedBox(height: 8),
         Text(
-          EqxI18n.t('link_preview_notice'),
-          style: const TextStyle(color: Color(0xFFF59E0B), fontSize: 11),
+          _isLiveTestnetSend
+              ? 'Live Equinox Testnet split request (Chain ${NetworkController.instance.chainId})'
+              : EqxI18n.t('link_preview_notice'),
+          style: TextStyle(
+            color: _isLiveTestnetSend
+                ? const Color(0xFF00E5A0)
+                : const Color(0xFFF59E0B),
+            fontSize: 11,
+          ),
         ),
         const SizedBox(height: 14),
         ElevatedButton.icon(
@@ -556,9 +997,11 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
             final splitLink =
                 _buildPayLink(share, 'Split Bill ($_splitPeople people)');
             final msg =
-                'Split Bill: ${share.toStringAsFixed(2)} $_asset each -> $splitLink';
+                'Split Bill: $formattedShare $_asset each -> $splitLink';
             Clipboard.setData(ClipboardData(text: msg));
-            _toast(EqxI18n.t('split_copied'));
+            _toast(_isLiveTestnetSend
+                ? 'Live $_asset split request copied.'
+                : EqxI18n.t('split_copied'));
           },
           icon: const Icon(Icons.call_split, size: 18),
           label: Text(EqxI18n.t('copy_split'),
@@ -571,6 +1014,32 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
                 RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
           ),
         ),
+        if (_isLiveTestnetSend) ...[
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            key: const ValueKey('easy-pay-split-send-btn'),
+            onPressed: () {
+              if (_parsedBill <= 0) {
+                _toast(EqxI18n.t('invalid_amt'), isError: true);
+                return;
+              }
+              setState(() {
+                _amountCtrl.text = formattedShare;
+                _tab = 0;
+              });
+            },
+            icon: const Icon(Icons.send_rounded, size: 16),
+            label: Text('Pay Share Now ($formattedShare $_asset)'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: const Color(0xFF00E5A0),
+              side: const BorderSide(color: Color(0xFF00E5A0)),
+              padding: const EdgeInsets.symmetric(vertical: 13),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+            ),
+          ),
+        ],
       ],
     );
   }

@@ -1,0 +1,1656 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap};
+
+use equinox_consensus::ATOMIC_UNITS_PER_EQX;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::script::normalize_eqx_name;
+
+pub const BPS_DENOMINATOR: u128 = 10_000;
+pub const FEE_TIER_STABLE_BPS: u64 = 3; // 0.03% — Stable Pairs
+pub const FEE_TIER_STANDARD_BPS: u64 = 30; // 0.30% — Standard Pairs (Default)
+pub const FEE_TIER_HIGH_VOLATILITY_BPS: u64 = 90; // 0.90% — High Volatility / New Launches
+
+// 3-Way Proportional Fee Split: 50% LP Reserve, 33.33% Builder, 16.67% Founder Treasury
+pub const SPLIT_LP_BPS: u128 = 5_000;
+pub const SPLIT_BUILDER_BPS: u128 = 3_333;
+pub const SPLIT_FOUNDER_BPS: u128 = 1_667;
+
+// Anti-Whale Circuit Breaker: single swap cannot drain > 5% (500 bps) of pool output reserve
+pub const ANTI_WHALE_MAX_DRAIN_BPS: u128 = 500;
+// Built-in "anti_whale_2pct" hook max price impact: 2% (200 bps)
+pub const HOOK_ANTI_WHALE_2PCT_MAX_IMPACT_BPS: u64 = 200;
+
+pub const MINIMUM_LIQUIDITY_LOCK: u128 = 1_000;
+pub const MAX_RULES_PER_HOOK: usize = 16;
+pub const MAX_LIST_ADDRS_PER_RULE: usize = 64;
+pub const MAX_HOOK_LOGS: usize = 100;
+pub const MAX_TAG_BYTES: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeeTierPreset {
+    Stable,
+    Standard,
+    HighVolatility,
+}
+
+impl FeeTierPreset {
+    pub fn from_str_or_bps(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stable" | "stable_pairs" | "3" => Some(Self::Stable),
+            "standard" | "default" | "30" => Some(Self::Standard),
+            "high_volatility" | "high" | "volatile" | "new_launches" | "90" => {
+                Some(Self::HighVolatility)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn from_bps(bps: u64) -> Result<Self, String> {
+        match bps {
+            FEE_TIER_STABLE_BPS => Ok(Self::Stable),
+            FEE_TIER_STANDARD_BPS => Ok(Self::Standard),
+            FEE_TIER_HIGH_VOLATILITY_BPS => Ok(Self::HighVolatility),
+            other => Err(format!(
+                "Unsupported fee tier {} bps: supported tiers are 3 bps (stable), 30 bps (standard), 90 bps (high_volatility)",
+                other
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Standard => "standard",
+            Self::HighVolatility => "high_volatility",
+        }
+    }
+
+    pub fn fee_bps(self) -> u64 {
+        match self {
+            Self::Stable => FEE_TIER_STABLE_BPS,
+            Self::Standard => FEE_TIER_STANDARD_BPS,
+            Self::HighVolatility => FEE_TIER_HIGH_VOLATILITY_BPS,
+        }
+    }
+
+    pub fn default_config(self, dynamic_enabled: bool) -> FeeTierConfig {
+        let base = self.fee_bps();
+        FeeTierConfig {
+            tier_name: self.name().to_string(),
+            base_fee_bps: base,
+            min_fee_bps: FEE_TIER_STABLE_BPS,
+            max_fee_bps: FEE_TIER_HIGH_VOLATILITY_BPS,
+            dynamic_enabled,
+            volatility_ema_bps: 0,
+            last_spot_fp8: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeeTierConfig {
+    pub tier_name: String,
+    pub base_fee_bps: u64,
+    pub min_fee_bps: u64,
+    pub max_fee_bps: u64,
+    pub dynamic_enabled: bool,
+    pub volatility_ema_bps: u64,
+    pub last_spot_fp8: u128,
+}
+
+impl FeeTierConfig {
+    pub fn from_tier_bps(
+        tier_name: String,
+        base_fee_bps: u64,
+        dynamic_enabled: bool,
+    ) -> Result<Self, String> {
+        let preset = FeeTierPreset::from_bps(base_fee_bps)?;
+        let resolved_name = if tier_name.trim().is_empty() {
+            preset.name().to_string()
+        } else {
+            tier_name.trim().to_ascii_lowercase()
+        };
+        Ok(Self {
+            tier_name: resolved_name,
+            base_fee_bps: preset.fee_bps(),
+            min_fee_bps: FEE_TIER_STABLE_BPS,
+            max_fee_bps: FEE_TIER_HIGH_VOLATILITY_BPS,
+            dynamic_enabled,
+            volatility_ema_bps: 0,
+            last_spot_fp8: 0,
+        })
+    }
+
+    /// Computes effective fee tier in bps (snapping / clamping within supported 3 / 30 / 90 bounds when dynamic).
+    pub fn compute_effective_fee_bps(
+        &self,
+        amount_in: u128,
+        input_reserve: u128,
+        mempool_pending_count: usize,
+    ) -> u64 {
+        if !self.dynamic_enabled || input_reserve == 0 {
+            return self.base_fee_bps;
+        }
+
+        let impact_bps = amount_in
+            .saturating_mul(BPS_DENOMINATOR)
+            .checked_div(input_reserve)
+            .unwrap_or(5_000)
+            .min(5_000) as u64;
+
+        let impact_addon = impact_bps / 10;
+        let vol_addon = self.volatility_ema_bps / 5;
+        let congestion_addon = (mempool_pending_count.min(200) as u64) / 10;
+        let score = self
+            .base_fee_bps
+            .saturating_add(impact_addon)
+            .saturating_add(vol_addon)
+            .saturating_add(congestion_addon);
+
+        // Escalate dynamically across the 3 supported tiers (3 -> 30 -> 90 bps)
+        if score <= 15 && self.base_fee_bps == FEE_TIER_STABLE_BPS {
+            FEE_TIER_STABLE_BPS
+        } else if score >= 60 {
+            FEE_TIER_HIGH_VOLATILITY_BPS
+        } else if self.base_fee_bps == FEE_TIER_HIGH_VOLATILITY_BPS {
+            FEE_TIER_HIGH_VOLATILITY_BPS
+        } else {
+            FEE_TIER_STANDARD_BPS
+        }
+    }
+
+    pub fn to_json(&self, current_effective_bps: u64) -> Value {
+        json!({
+            "tier_name": self.tier_name,
+            "mode": if self.dynamic_enabled { "dynamic" } else { "static" },
+            "dynamic_enabled": self.dynamic_enabled,
+            "base_fee_bps": self.base_fee_bps,
+            "min_fee_bps": self.min_fee_bps,
+            "max_fee_bps": self.max_fee_bps,
+            "effective_fee_bps": current_effective_bps,
+            "fee_split_bps": {
+                "lp_reserve_bps": SPLIT_LP_BPS as u64,
+                "builder_bps": SPLIT_BUILDER_BPS as u64,
+                "founder_treasury_bps": SPLIT_FOUNDER_BPS as u64
+            },
+            "volatility_ema_bps": self.volatility_ema_bps,
+            "last_spot_fp8": self.last_spot_fp8.to_string()
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookPhase {
+    BeforeSwap,
+    AfterSwap,
+    Both,
+}
+
+impl HookPhase {
+    pub fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "before_swap" | "beforeswap" | "before" => Ok(Self::BeforeSwap),
+            "after_swap" | "afterswap" | "after" => Ok(Self::AfterSwap),
+            "both" | "all" => Ok(Self::Both),
+            other => Err(format!(
+                "Invalid hook phase '{}': expected before_swap, after_swap, or both",
+                other
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforeSwap => "before_swap",
+            Self::AfterSwap => "after_swap",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn matches(self, target: HookPhase) -> bool {
+        self == Self::Both || self == target
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookRule {
+    MaxSlippageBps { max_bps: u64 },
+    MaxTradeSizeBps { max_pool_bps: u64 },
+    CooldownBlocks { min_blocks: u64 },
+    AddressAllowlist { addresses: Vec<String> },
+    AddressDenylist { addresses: Vec<String> },
+    DynamicFeeOverride { min_volume_atomic: u128, fee_bps: u64 },
+    FeeSurchargeBps { delta_bps: i64 },
+    MinChainHeight { min_height: u64 },
+    CircuitBreakerBps { max_price_move_bps: u64 },
+    ProtocolCashbackBps { rebate_bps: u64 },
+    EmitEvent { tag: String },
+}
+
+impl HookRule {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::MaxSlippageBps { max_bps } => {
+                if *max_bps == 0 || *max_bps > 10_000 {
+                    return Err("MaxSlippageBps max_bps must be in 1..=10000".to_string());
+                }
+            }
+            Self::MaxTradeSizeBps { max_pool_bps } => {
+                if *max_pool_bps == 0 || *max_pool_bps > 10_000 {
+                    return Err("MaxTradeSizeBps max_pool_bps must be in 1..=10000".to_string());
+                }
+            }
+            Self::CooldownBlocks { min_blocks } => {
+                if *min_blocks == 0 || *min_blocks > 100_000 {
+                    return Err("CooldownBlocks min_blocks must be in 1..=100000".to_string());
+                }
+            }
+            Self::AddressAllowlist { addresses } | Self::AddressDenylist { addresses } => {
+                if addresses.is_empty() || addresses.len() > MAX_LIST_ADDRS_PER_RULE {
+                    return Err(format!(
+                        "Address list must contain 1..={} entries",
+                        MAX_LIST_ADDRS_PER_RULE
+                    ));
+                }
+                if addresses.iter().any(|a| a.trim().is_empty()) {
+                    return Err("Address list cannot contain empty addresses".to_string());
+                }
+            }
+            Self::DynamicFeeOverride {
+                min_volume_atomic,
+                fee_bps,
+            } => {
+                if *min_volume_atomic == 0 {
+                    return Err("DynamicFeeOverride min_volume_atomic must be > 0".to_string());
+                }
+                FeeTierPreset::from_bps(*fee_bps)?;
+            }
+            Self::FeeSurchargeBps { delta_bps } => {
+                if *delta_bps < -(FEE_TIER_HIGH_VOLATILITY_BPS as i64)
+                    || *delta_bps > (FEE_TIER_HIGH_VOLATILITY_BPS as i64)
+                {
+                    return Err(format!(
+                        "FeeSurchargeBps delta_bps must be in -{}..={}",
+                        FEE_TIER_HIGH_VOLATILITY_BPS, FEE_TIER_HIGH_VOLATILITY_BPS
+                    ));
+                }
+            }
+            Self::MinChainHeight { .. } => {}
+            Self::CircuitBreakerBps { max_price_move_bps } => {
+                if *max_price_move_bps == 0 || *max_price_move_bps > 10_000 {
+                    return Err(
+                        "CircuitBreakerBps max_price_move_bps must be in 1..=10000".to_string()
+                    );
+                }
+            }
+            Self::ProtocolCashbackBps { rebate_bps } => {
+                if *rebate_bps == 0 || *rebate_bps > 5_000 {
+                    return Err("ProtocolCashbackBps rebate_bps must be in 1..=5000".to_string());
+                }
+            }
+            Self::EmitEvent { tag } => {
+                let t = tag.trim();
+                if t.is_empty() || t.len() > MAX_TAG_BYTES {
+                    return Err(format!(
+                        "EmitEvent tag length must be 1..={} bytes",
+                        MAX_TAG_BYTES
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn from_json(v: &Value) -> Result<Self, String> {
+        let kind = v
+            .get("type")
+            .or_else(|| v.get("rule"))
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| "Missing rule 'type'".to_string())?
+            .trim()
+            .to_ascii_lowercase();
+
+        let rule = match kind.as_str() {
+            "max_slippage_bps" | "max_slippage" => {
+                let max_bps = v
+                    .get("max_bps")
+                    .and_then(|x| x.as_u64())
+                    .ok_or_else(|| "max_slippage_bps requires u64 'max_bps'".to_string())?;
+                Self::MaxSlippageBps { max_bps }
+            }
+            "max_trade_size_bps" | "whale_guard" => {
+                let max_pool_bps = v
+                    .get("max_pool_bps")
+                    .and_then(|x| x.as_u64())
+                    .ok_or_else(|| "max_trade_size_bps requires u64 'max_pool_bps'".to_string())?;
+                Self::MaxTradeSizeBps { max_pool_bps }
+            }
+            "cooldown_blocks" | "cooldown" => {
+                let min_blocks = v
+                    .get("min_blocks")
+                    .and_then(|x| x.as_u64())
+                    .ok_or_else(|| "cooldown_blocks requires u64 'min_blocks'".to_string())?;
+                Self::CooldownBlocks { min_blocks }
+            }
+            "address_allowlist" | "allowlist" => {
+                let arr = v
+                    .get("addresses")
+                    .and_then(|x| x.as_array())
+                    .ok_or_else(|| "address_allowlist requires array 'addresses'".to_string())?;
+                let addresses = arr
+                    .iter()
+                    .filter_map(|item| item.as_str().map(|s| s.trim().to_string()))
+                    .collect();
+                Self::AddressAllowlist { addresses }
+            }
+            "address_denylist" | "denylist" => {
+                let arr = v
+                    .get("addresses")
+                    .and_then(|x| x.as_array())
+                    .ok_or_else(|| "address_denylist requires array 'addresses'".to_string())?;
+                let addresses = arr
+                    .iter()
+                    .filter_map(|item| item.as_str().map(|s| s.trim().to_string()))
+                    .collect();
+                Self::AddressDenylist { addresses }
+            }
+            "dynamic_fee_override" | "fee_override" => {
+                let min_volume_atomic = v
+                    .get("min_volume_atomic")
+                    .and_then(|x| {
+                        x.as_u64()
+                            .map(|n| n as u128)
+                            .or_else(|| x.as_str().and_then(|s| s.trim().parse::<u128>().ok()))
+                    })
+                    .ok_or_else(|| {
+                        "dynamic_fee_override requires 'min_volume_atomic'".to_string()
+                    })?;
+                let fee_bps = v
+                    .get("fee_bps")
+                    .and_then(|x| x.as_u64())
+                    .ok_or_else(|| "dynamic_fee_override requires u64 'fee_bps'".to_string())?;
+                Self::DynamicFeeOverride {
+                    min_volume_atomic,
+                    fee_bps,
+                }
+            }
+            "fee_surcharge_bps" | "fee_delta_bps" => {
+                let delta_bps = v
+                    .get("delta_bps")
+                    .and_then(|x| x.as_i64())
+                    .ok_or_else(|| "fee_surcharge_bps requires i64 'delta_bps'".to_string())?;
+                Self::FeeSurchargeBps { delta_bps }
+            }
+            "min_chain_height" | "min_height" => {
+                let min_height = v
+                    .get("min_height")
+                    .and_then(|x| x.as_u64())
+                    .ok_or_else(|| "min_chain_height requires u64 'min_height'".to_string())?;
+                Self::MinChainHeight { min_height }
+            }
+            "circuit_breaker_bps" | "circuit_breaker" => {
+                let max_price_move_bps = v
+                    .get("max_price_move_bps")
+                    .and_then(|x| x.as_u64())
+                    .ok_or_else(|| {
+                        "circuit_breaker_bps requires u64 'max_price_move_bps'".to_string()
+                    })?;
+                Self::CircuitBreakerBps { max_price_move_bps }
+            }
+            "protocol_cashback_bps" | "cashback" => {
+                let rebate_bps = v
+                    .get("rebate_bps")
+                    .and_then(|x| x.as_u64())
+                    .ok_or_else(|| "protocol_cashback_bps requires u64 'rebate_bps'".to_string())?;
+                Self::ProtocolCashbackBps { rebate_bps }
+            }
+            "emit_event" | "event" => {
+                let tag = v
+                    .get("tag")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| "emit_event requires string 'tag'".to_string())?
+                    .trim()
+                    .to_string();
+                Self::EmitEvent { tag }
+            }
+            other => return Err(format!("Unsupported swap hook rule type '{}'", other)),
+        };
+
+        rule.validate()?;
+        Ok(rule)
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::MaxSlippageBps { max_bps } => {
+                json!({ "type": "max_slippage_bps", "max_bps": max_bps })
+            }
+            Self::MaxTradeSizeBps { max_pool_bps } => {
+                json!({ "type": "max_trade_size_bps", "max_pool_bps": max_pool_bps })
+            }
+            Self::CooldownBlocks { min_blocks } => {
+                json!({ "type": "cooldown_blocks", "min_blocks": min_blocks })
+            }
+            Self::AddressAllowlist { addresses } => {
+                json!({ "type": "address_allowlist", "addresses": addresses })
+            }
+            Self::AddressDenylist { addresses } => {
+                json!({ "type": "address_denylist", "addresses": addresses })
+            }
+            Self::DynamicFeeOverride {
+                min_volume_atomic,
+                fee_bps,
+            } => json!({
+                "type": "dynamic_fee_override",
+                "min_volume_atomic": min_volume_atomic.to_string(),
+                "fee_bps": fee_bps
+            }),
+            Self::FeeSurchargeBps { delta_bps } => {
+                json!({ "type": "fee_surcharge_bps", "delta_bps": delta_bps })
+            }
+            Self::MinChainHeight { min_height } => {
+                json!({ "type": "min_chain_height", "min_height": min_height })
+            }
+            Self::CircuitBreakerBps { max_price_move_bps } => {
+                json!({ "type": "circuit_breaker_bps", "max_price_move_bps": max_price_move_bps })
+            }
+            Self::ProtocolCashbackBps { rebate_bps } => {
+                json!({ "type": "protocol_cashback_bps", "rebate_bps": rebate_bps })
+            }
+            Self::EmitEvent { tag } => json!({ "type": "emit_event", "tag": tag }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwapHook {
+    pub hook_id: String,
+    pub name: String,
+    pub pool_id: String,
+    pub owner: String,
+    pub phase: HookPhase,
+    pub priority: u32,
+    pub enabled: bool,
+    pub rules: Vec<HookRule>,
+    pub execution_count: u64,
+    pub revert_count: u64,
+    pub last_executed_height: u64,
+    pub created_height: u64,
+}
+
+impl SwapHook {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "hook_id": self.hook_id,
+            "name": self.name,
+            "pool_id": self.pool_id,
+            "owner": self.owner,
+            "phase": self.phase.as_str(),
+            "priority": self.priority,
+            "enabled": self.enabled,
+            "rules": self.rules.iter().map(HookRule::to_json).collect::<Vec<_>>(),
+            "execution_count": self.execution_count,
+            "revert_count": self.revert_count,
+            "last_executed_height": self.last_executed_height,
+            "created_height": self.created_height
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwapHookExecutionLog {
+    pub hook_id: String,
+    pub pool_id: String,
+    pub phase: String,
+    pub trader: String,
+    pub allowed: bool,
+    pub effective_fee_bps: u64,
+    pub rebate_atomic: u128,
+    pub events: Vec<String>,
+    pub revert_reason: Option<String>,
+    pub block_height: u64,
+    pub timestamp: u64,
+}
+
+impl SwapHookExecutionLog {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "hook_id": self.hook_id,
+            "pool_id": self.pool_id,
+            "phase": self.phase,
+            "trader": self.trader,
+            "allowed": self.allowed,
+            "effective_fee_bps": self.effective_fee_bps,
+            "rebate_atomic": self.rebate_atomic.to_string(),
+            "events": self.events,
+            "revert_reason": self.revert_reason,
+            "block_height": self.block_height,
+            "timestamp": self.timestamp
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DexPool {
+    pub pool_id: String,
+    pub token_a: String,
+    pub token_b: String,
+    pub reserve_a: u128,
+    pub reserve_b: u128,
+    pub total_lp_shares: u128,
+    pub lp_balances: HashMap<String, u128>,
+    pub lp_locks: HashMap<String, u64>,
+    pub fee_config: FeeTierConfig,
+    pub builder_address: String,
+    pub founder_treasury_address: String,
+    pub builder_fees_a: u128,
+    pub builder_fees_b: u128,
+    pub founder_fees_a: u128,
+    pub founder_fees_b: u128,
+    pub lp_fees_a: u128,
+    pub lp_fees_b: u128,
+    pub cumulative_volume_a: u128,
+    pub cumulative_volume_b: u128,
+    pub swap_count: u64,
+    pub auto_dca_count: u64,
+}
+
+impl DexPool {
+    pub fn new(
+        pool_id: String,
+        token_a: String,
+        token_b: String,
+        fee_config: FeeTierConfig,
+        builder_address: String,
+        founder_treasury_address: String,
+    ) -> Result<Self, String> {
+        let pid = pool_id.trim().to_string();
+        let ta = token_a.trim().to_ascii_uppercase();
+        let tb = token_b.trim().to_ascii_uppercase();
+        if pid.is_empty() || ta.is_empty() || tb.is_empty() || ta == tb {
+            return Err("Invalid pool_id or distinct token_a/token_b symbols".to_string());
+        }
+        Ok(Self {
+            pool_id: pid,
+            token_a: ta,
+            token_b: tb,
+            reserve_a: 0,
+            reserve_b: 0,
+            total_lp_shares: 0,
+            lp_balances: HashMap::new(),
+            lp_locks: HashMap::new(),
+            fee_config,
+            builder_address,
+            founder_treasury_address,
+            builder_fees_a: 0,
+            builder_fees_b: 0,
+            founder_fees_a: 0,
+            founder_fees_b: 0,
+            lp_fees_a: 0,
+            lp_fees_b: 0,
+            cumulative_volume_a: 0,
+            cumulative_volume_b: 0,
+            swap_count: 0,
+            auto_dca_count: 0,
+        })
+    }
+
+    pub fn integer_sqrt_u128(n: u128) -> u128 {
+        if n < 2 {
+            return n;
+        }
+        let mut x0 = 1u128 << ((128 - n.leading_zeros() + 1) / 2);
+        loop {
+            let x1 = (x0 + n / x0) / 2;
+            if x1 >= x0 {
+                return x0;
+            }
+            x0 = x1;
+        }
+    }
+
+    pub fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+        let a_lo = a & 0xFFFF_FFFF_FFFF_FFFF;
+        let a_hi = a >> 64;
+        let b_lo = b & 0xFFFF_FFFF_FFFF_FFFF;
+        let b_hi = b >> 64;
+
+        let p0 = a_lo * b_lo;
+        let p1 = a_lo * b_hi;
+        let p2 = a_hi * b_lo;
+        let p3 = a_hi * b_hi;
+
+        let cy = ((p0 >> 64) + (p1 & 0xFFFF_FFFF_FFFF_FFFF) + (p2 & 0xFFFF_FFFF_FFFF_FFFF)) >> 64;
+        let lo = p0.wrapping_add(p1 << 64).wrapping_add(p2 << 64);
+        let hi = p3 + (p1 >> 64) + (p2 >> 64) + cy;
+        (hi, lo)
+    }
+
+    pub fn spot_price_fp8(&self) -> u128 {
+        if self.reserve_a == 0 {
+            return 0;
+        }
+        self.reserve_b
+            .saturating_mul(ATOMIC_UNITS_PER_EQX)
+            / self.reserve_a
+    }
+
+    pub fn add_liquidity(
+        &mut self,
+        provider: &str,
+        amount_a: u128,
+        amount_b: u128,
+        lock_until_height: Option<u64>,
+    ) -> Result<u128, String> {
+        let clean_provider = provider.trim();
+        if clean_provider.is_empty() || amount_a == 0 || amount_b == 0 {
+            return Err("Provider and liquidity amounts must be non-empty and > 0".to_string());
+        }
+
+        let minted_shares = if self.total_lp_shares == 0 {
+            let product = amount_a
+                .checked_mul(amount_b)
+                .ok_or_else(|| "Initial liquidity product overflow".to_string())?;
+            let gross = Self::integer_sqrt_u128(product);
+            if gross <= MINIMUM_LIQUIDITY_LOCK {
+                return Err(format!(
+                    "Initial liquidity geometric mean ({}) must exceed MINIMUM_LIQUIDITY_LOCK ({})",
+                    gross, MINIMUM_LIQUIDITY_LOCK
+                ));
+            }
+            let user_shares = gross - MINIMUM_LIQUIDITY_LOCK;
+            self.reserve_a = amount_a;
+            self.reserve_b = amount_b;
+            self.total_lp_shares = gross;
+            self.lp_balances
+                .insert("BURN_RESERVE_LOCK".to_string(), MINIMUM_LIQUIDITY_LOCK);
+            self.lp_balances
+                .insert(clean_provider.to_string(), user_shares);
+            self.fee_config.last_spot_fp8 = self.spot_price_fp8();
+            user_shares
+        } else {
+            let shares_a = amount_a
+                .checked_mul(self.total_lp_shares)
+                .ok_or_else(|| "LP share calculation overflow on token_a".to_string())?
+                / self.reserve_a;
+            let shares_b = amount_b
+                .checked_mul(self.total_lp_shares)
+                .ok_or_else(|| "LP share calculation overflow on token_b".to_string())?
+                / self.reserve_b;
+            let minted = shares_a.min(shares_b);
+            if minted == 0 {
+                return Err("Deposit amounts too small to mint 1 LP share".to_string());
+            }
+            self.reserve_a = self
+                .reserve_a
+                .checked_add(amount_a)
+                .ok_or_else(|| "Reserve A overflow".to_string())?;
+            self.reserve_b = self
+                .reserve_b
+                .checked_add(amount_b)
+                .ok_or_else(|| "Reserve B overflow".to_string())?;
+            self.total_lp_shares = self
+                .total_lp_shares
+                .checked_add(minted)
+                .ok_or_else(|| "Total LP shares overflow".to_string())?;
+            let cur = self.lp_balances.get(clean_provider).copied().unwrap_or(0);
+            self.lp_balances.insert(
+                clean_provider.to_string(),
+                cur.checked_add(minted)
+                    .ok_or_else(|| "User LP balance overflow".to_string())?,
+            );
+            minted
+        };
+
+        if let Some(unlock_h) = lock_until_height {
+            let existing = self.lp_locks.get(clean_provider).copied().unwrap_or(0);
+            self.lp_locks
+                .insert(clean_provider.to_string(), existing.max(unlock_h));
+        }
+
+        Ok(minted_shares)
+    }
+
+    pub fn remove_liquidity(
+        &mut self,
+        provider: &str,
+        lp_shares_to_burn: u128,
+        current_height: u64,
+    ) -> Result<(u128, u128), String> {
+        let clean_provider = provider.trim();
+        if clean_provider == "BURN_RESERVE_LOCK" {
+            return Err("Permanently locked minimum liquidity cannot be withdrawn".to_string());
+        }
+        if let Some(&unlock_h) = self.lp_locks.get(clean_provider) {
+            if current_height < unlock_h {
+                return Err(format!(
+                    "LP shares locked until block #{} (current height #{})",
+                    unlock_h, current_height
+                ));
+            }
+        }
+        if lp_shares_to_burn == 0 || self.total_lp_shares == 0 {
+            return Err("Invalid LP burn amount".to_string());
+        }
+        let user_shares = self.lp_balances.get(clean_provider).copied().unwrap_or(0);
+        if user_shares < lp_shares_to_burn {
+            return Err("Insufficient LP share balance".to_string());
+        }
+
+        let out_a = lp_shares_to_burn
+            .checked_mul(self.reserve_a)
+            .ok_or_else(|| "Withdrawal calculation overflow on token_a".to_string())?
+            / self.total_lp_shares;
+        let out_b = lp_shares_to_burn
+            .checked_mul(self.reserve_b)
+            .ok_or_else(|| "Withdrawal calculation overflow on token_b".to_string())?
+            / self.total_lp_shares;
+        if out_a == 0 || out_b == 0 {
+            return Err("Withdrawn token amounts round to zero".to_string());
+        }
+
+        self.reserve_a -= out_a;
+        self.reserve_b -= out_b;
+        self.total_lp_shares -= lp_shares_to_burn;
+        if let Some(bal) = self.lp_balances.get_mut(clean_provider) {
+            *bal -= lp_shares_to_burn;
+        }
+        Ok((out_a, out_b))
+    }
+
+    pub fn reserves_for_input(&self, input_token: &str) -> Result<(bool, u128, u128), String> {
+        let norm = input_token.trim().to_ascii_uppercase();
+        if norm == self.token_a {
+            Ok((true, self.reserve_a, self.reserve_b))
+        } else if norm == self.token_b {
+            Ok((false, self.reserve_b, self.reserve_a))
+        } else {
+            Err(format!(
+                "Unsupported token '{}' for pool '{}' ({}/{})",
+                input_token, self.pool_id, self.token_a, self.token_b
+            ))
+        }
+    }
+
+    pub fn compute_quote_with_fee(
+        &self,
+        input_token: &str,
+        amount_in: u128,
+        effective_fee_bps: u64,
+    ) -> Result<SwapQuoteBreakdown, String> {
+        if amount_in == 0 {
+            return Err("Swap amount_in must be > 0".to_string());
+        }
+        let (is_a_to_b, reserve_in, reserve_out) = self.reserves_for_input(input_token)?;
+        if reserve_in == 0 || reserve_out == 0 {
+            return Err("Pool has zero liquidity".to_string());
+        }
+        let fee_bps = (effective_fee_bps as u128).min(BPS_DENOMINATOR - 1);
+        let fee_multiplier = BPS_DENOMINATOR - fee_bps;
+
+        let input_after_fee = amount_in
+            .checked_mul(fee_multiplier)
+            .ok_or_else(|| "Swap fee multiplication overflow".to_string())?;
+        let numerator = input_after_fee
+            .checked_mul(reserve_out)
+            .ok_or_else(|| "Swap numerator overflow".to_string())?;
+        let denominator = reserve_in
+            .checked_mul(BPS_DENOMINATOR)
+            .ok_or_else(|| "Swap denominator overflow".to_string())?
+            .checked_add(input_after_fee)
+            .ok_or_else(|| "Swap denominator addition overflow".to_string())?;
+
+        let amount_out = numerator / denominator;
+        if amount_out == 0 || amount_out >= reserve_out {
+            return Err("Swap output is zero or drains entire reserve".to_string());
+        }
+
+        // Anti-Whale Circuit Breaker: reject any single swap draining > 5% of pool output reserve
+        let drain_lhs = amount_out
+            .checked_mul(BPS_DENOMINATOR)
+            .ok_or_else(|| "Drain check overflow".to_string())?;
+        let drain_rhs = reserve_out
+            .checked_mul(ANTI_WHALE_MAX_DRAIN_BPS)
+            .ok_or_else(|| "Drain threshold overflow".to_string())?;
+        let drain_bps = (drain_lhs / reserve_out) as u64;
+
+        // Exact 3-way split: 50% LP Reserve, 33.33% Builder, 16.67% Founder Treasury
+        let total_fee_atomic = amount_in.saturating_mul(fee_bps) / BPS_DENOMINATOR;
+        let lp_fee_atomic = total_fee_atomic.saturating_mul(SPLIT_LP_BPS) / BPS_DENOMINATOR;
+        let builder_fee_atomic =
+            total_fee_atomic.saturating_mul(SPLIT_BUILDER_BPS) / BPS_DENOMINATOR;
+        let founder_fee_atomic = total_fee_atomic
+            .saturating_sub(lp_fee_atomic)
+            .saturating_sub(builder_fee_atomic);
+
+        let external_fee_out = builder_fee_atomic.saturating_add(founder_fee_atomic);
+        let pool_in_credit = amount_in
+            .checked_sub(external_fee_out)
+            .ok_or_else(|| "External fee exceeds input".to_string())?;
+
+        let (new_a, new_b) = if is_a_to_b {
+            (
+                self.reserve_a
+                    .checked_add(pool_in_credit)
+                    .ok_or_else(|| "Reserve A overflow".to_string())?,
+                self.reserve_b
+                    .checked_sub(amount_out)
+                    .ok_or_else(|| "Reserve B underflow".to_string())?,
+            )
+        } else {
+            (
+                self.reserve_a
+                    .checked_sub(amount_out)
+                    .ok_or_else(|| "Reserve A underflow".to_string())?,
+                self.reserve_b
+                    .checked_add(pool_in_credit)
+                    .ok_or_else(|| "Reserve B overflow".to_string())?,
+            )
+        };
+
+        let spot_before = self.spot_price_fp8();
+        let spot_after = if new_a > 0 {
+            new_b.saturating_mul(ATOMIC_UNITS_PER_EQX) / new_a
+        } else {
+            0
+        };
+        let price_impact_bps = if spot_before > 0 {
+            (spot_after.abs_diff(spot_before).saturating_mul(BPS_DENOMINATOR) / spot_before) as u64
+        } else {
+            0
+        };
+
+        Ok(SwapQuoteBreakdown {
+            is_a_to_b,
+            amount_out,
+            total_fee_atomic,
+            lp_fee_atomic,
+            builder_fee_atomic,
+            founder_fee_atomic,
+            reserve_drain_bps: drain_bps,
+            exceeds_5pct_circuit_breaker: drain_lhs > drain_rhs,
+            price_impact_bps,
+            new_reserve_a: new_a,
+            new_reserve_b: new_b,
+            spot_after_fp8: spot_after,
+        })
+    }
+
+    pub fn to_json(&self, mempool_pending_count: usize) -> Value {
+        let sample_in = self.reserve_a / 100;
+        let eff_fee = self
+            .fee_config
+            .compute_effective_fee_bps(sample_in, self.reserve_a, mempool_pending_count);
+        json!({
+            "pool_id": self.pool_id,
+            "token_a": self.token_a,
+            "token_b": self.token_b,
+            "reserve_a_atomic": self.reserve_a.to_string(),
+            "reserve_b_atomic": self.reserve_b.to_string(),
+            "spot_price_fp8": self.spot_price_fp8().to_string(),
+            "total_lp_shares": self.total_lp_shares.to_string(),
+            "fee_tier": self.fee_config.to_json(eff_fee),
+            "builder_address": self.builder_address,
+            "founder_treasury_address": self.founder_treasury_address,
+            "accrued_fees": {
+                "lp_fees_a_atomic": self.lp_fees_a.to_string(),
+                "lp_fees_b_atomic": self.lp_fees_b.to_string(),
+                "builder_fees_a_atomic": self.builder_fees_a.to_string(),
+                "builder_fees_b_atomic": self.builder_fees_b.to_string(),
+                "founder_fees_a_atomic": self.founder_fees_a.to_string(),
+                "founder_fees_b_atomic": self.founder_fees_b.to_string()
+            },
+            "cumulative_volume_a_atomic": self.cumulative_volume_a.to_string(),
+            "cumulative_volume_b_atomic": self.cumulative_volume_b.to_string(),
+            "swap_count": self.swap_count,
+            "auto_dca_count": self.auto_dca_count
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SwapQuoteBreakdown {
+    pub is_a_to_b: bool,
+    pub amount_out: u128,
+    pub total_fee_atomic: u128,
+    pub lp_fee_atomic: u128,
+    pub builder_fee_atomic: u128,
+    pub founder_fee_atomic: u128,
+    pub reserve_drain_bps: u64,
+    pub exceeds_5pct_circuit_breaker: bool,
+    pub price_impact_bps: u64,
+    pub new_reserve_a: u128,
+    pub new_reserve_b: u128,
+    pub spot_after_fp8: u128,
+}
+
+#[derive(Debug, Clone)]
+pub struct SwapSimulationResult {
+    pub allowed: bool,
+    pub revert_reason: Option<String>,
+    pub pool_id: String,
+    pub hook_id: String,
+    pub auto_dca: bool,
+    pub input_token: String,
+    pub output_token: String,
+    pub base_dynamic_fee_bps: u64,
+    pub effective_fee_bps: u64,
+    pub amount_in_atomic: u128,
+    pub amount_out_atomic: u128,
+    pub total_fee_atomic: u128,
+    pub lp_fee_atomic: u128,
+    pub builder_fee_atomic: u128,
+    pub founder_fee_atomic: u128,
+    pub builder_address: String,
+    pub founder_treasury_address: String,
+    pub rebate_atomic: u128,
+    pub price_impact_bps: u64,
+    pub reserve_drain_bps: u64,
+    pub triggered_hooks: Vec<String>,
+    pub emitted_events: Vec<String>,
+    pub hook_logs: Vec<SwapHookExecutionLog>,
+    pub quote: SwapQuoteBreakdown,
+}
+
+pub fn validate_requested_hook_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("standard".to_string());
+    }
+    match trimmed {
+        "standard" | "anti_whale_2pct" | "auto_dca" => Ok(trimmed.to_string()),
+        s if s.starts_with("hook_") && s.len() > 5 => Ok(s.to_string()),
+        s if s.starts_with('@') || s.ends_with(".eqx") => {
+            let norm = normalize_eqx_name(s)?;
+            Ok(format!("@{}.eqx", norm))
+        }
+        other => Err(format!(
+            "Unsupported hook_id '{}': expected 'standard', 'anti_whale_2pct', 'auto_dca', '@name.eqx' handle, or registered hook_* ID",
+            other
+        )),
+    }
+}
+
+pub struct TestnetDexEngine {
+    pub default_builder_address: String,
+    pub default_founder_treasury_address: String,
+    pub pools: BTreeMap<String, DexPool>,
+    pub hooks: BTreeMap<String, SwapHook>,
+    pub trader_last_swap_height: HashMap<(String, String), u64>,
+    pub trader_rebates: HashMap<String, u128>,
+    pub dca_executions: HashMap<(String, String), u64>,
+    pub hook_logs: Vec<SwapHookExecutionLog>,
+    hook_nonce: u64,
+}
+
+impl TestnetDexEngine {
+    pub fn new_with_testnet_defaults(
+        default_builder_address: String,
+        default_founder_treasury_address: String,
+    ) -> Self {
+        let mut engine = Self {
+            default_builder_address: default_builder_address.clone(),
+            default_founder_treasury_address: default_founder_treasury_address.clone(),
+            pools: BTreeMap::new(),
+            hooks: BTreeMap::new(),
+            trader_last_swap_height: HashMap::new(),
+            trader_rebates: HashMap::new(),
+            dca_executions: HashMap::new(),
+            hook_logs: Vec::new(),
+            hook_nonce: 0,
+        };
+
+        // Pre-seed canonical EQX_USDT pool on Testnet with Standard (30 bps) fee tier.
+        let mut eqx_usdt = DexPool::new(
+            "EQX_USDT".to_string(),
+            "EQX".to_string(),
+            "USDT".to_string(),
+            FeeTierPreset::Standard.default_config(true),
+            default_builder_address,
+            default_founder_treasury_address,
+        )
+        .expect("default EQX_USDT pool");
+        let _ = eqx_usdt.add_liquidity(
+            "EQX_TESTNET_GENESIS_LP",
+            100_000 * ATOMIC_UNITS_PER_EQX,
+            50_000 * ATOMIC_UNITS_PER_EQX,
+            None,
+        );
+        engine.pools.insert("EQX_USDT".to_string(), eqx_usdt);
+        engine
+    }
+
+    pub fn new_empty() -> Self {
+        Self {
+            default_builder_address: String::new(),
+            default_founder_treasury_address: String::new(),
+            pools: BTreeMap::new(),
+            hooks: BTreeMap::new(),
+            trader_last_swap_height: HashMap::new(),
+            trader_rebates: HashMap::new(),
+            dca_executions: HashMap::new(),
+            hook_logs: Vec::new(),
+            hook_nonce: 0,
+        }
+    }
+
+    pub fn create_pool(
+        &mut self,
+        pool_id: &str,
+        token_a: &str,
+        token_b: &str,
+        fee_config: FeeTierConfig,
+        builder_address: Option<String>,
+        founder_treasury_address: Option<String>,
+    ) -> Result<&DexPool, String> {
+        let pid = pool_id.trim().to_string();
+        if self.pools.contains_key(&pid) {
+            return Err(format!("Pool '{}' already exists", pid));
+        }
+        let b_addr = builder_address.unwrap_or_else(|| self.default_builder_address.clone());
+        let f_addr =
+            founder_treasury_address.unwrap_or_else(|| self.default_founder_treasury_address.clone());
+        let pool = DexPool::new(
+            pid.clone(),
+            token_a.to_string(),
+            token_b.to_string(),
+            fee_config,
+            b_addr,
+            f_addr,
+        )?;
+        self.pools.insert(pid.clone(), pool);
+        Ok(self.pools.get(&pid).unwrap())
+    }
+
+    pub fn set_pool_fee_tier(
+        &mut self,
+        pool_id: &str,
+        fee_config: FeeTierConfig,
+    ) -> Result<&DexPool, String> {
+        let pool = self
+            .pools
+            .get_mut(pool_id.trim())
+            .ok_or_else(|| format!("Pool '{}' not found", pool_id))?;
+        let preserved_vol = pool.fee_config.volatility_ema_bps;
+        let preserved_spot = pool.fee_config.last_spot_fp8;
+        pool.fee_config = fee_config;
+        pool.fee_config.volatility_ema_bps = preserved_vol;
+        pool.fee_config.last_spot_fp8 = preserved_spot;
+        Ok(pool)
+    }
+
+    pub fn register_swap_hook(
+        &mut self,
+        name: &str,
+        pool_id: &str,
+        owner: &str,
+        phase: HookPhase,
+        priority: u32,
+        enabled: bool,
+        rules: Vec<HookRule>,
+        current_height: u64,
+        custom_hook_id: Option<&str>,
+    ) -> Result<SwapHook, String> {
+        let pid = pool_id.trim();
+        if !self.pools.contains_key(pid) {
+            return Err(format!("Pool '{}' not found", pid));
+        }
+        let clean_name = name.trim();
+        if clean_name.is_empty() || clean_name.len() > MAX_TAG_BYTES {
+            return Err(format!("Hook name must be 1..={} bytes", MAX_TAG_BYTES));
+        }
+        if rules.is_empty() || rules.len() > MAX_RULES_PER_HOOK {
+            return Err(format!(
+                "Hook must have 1..={} programmable rules",
+                MAX_RULES_PER_HOOK
+            ));
+        }
+        for r in &rules {
+            r.validate()?;
+        }
+
+        let hook_id = if let Some(custom) = custom_hook_id {
+            validate_requested_hook_id(custom)?
+        } else {
+            self.hook_nonce = self.hook_nonce.saturating_add(1);
+            let mut hasher = Sha256::new();
+            hasher.update(b"EQX_SWAP_HOOK_V1");
+            hasher.update(&self.hook_nonce.to_le_bytes());
+            hasher.update(pid.as_bytes());
+            hasher.update(clean_name.as_bytes());
+            hasher.update(owner.trim().as_bytes());
+            let digest: [u8; 32] = hasher.finalize().into();
+            format!(
+                "hook_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                digest[0],
+                digest[1],
+                digest[2],
+                digest[3],
+                digest[4],
+                digest[5],
+                digest[6],
+                digest[7]
+            )
+        };
+
+        let hook = SwapHook {
+            hook_id: hook_id.clone(),
+            name: clean_name.to_string(),
+            pool_id: pid.to_string(),
+            owner: owner.trim().to_string(),
+            phase,
+            priority,
+            enabled,
+            rules,
+            execution_count: 0,
+            revert_count: 0,
+            last_executed_height: 0,
+            created_height: current_height,
+        };
+        self.hooks.insert(hook_id, hook.clone());
+        Ok(hook)
+    }
+
+    pub fn set_hook_enabled(&mut self, hook_id: &str, enabled: bool) -> Result<SwapHook, String> {
+        let hook = self
+            .hooks
+            .get_mut(hook_id.trim())
+            .ok_or_else(|| format!("Swap hook '{}' not found", hook_id))?;
+        hook.enabled = enabled;
+        Ok(hook.clone())
+    }
+
+    pub fn remove_hook(&mut self, hook_id: &str) -> Result<SwapHook, String> {
+        self.hooks
+            .remove(hook_id.trim())
+            .ok_or_else(|| format!("Swap hook '{}' not found", hook_id))
+    }
+
+    fn sorted_hooks_for_pool(
+        &self,
+        pool_id: &str,
+        phase: HookPhase,
+        requested_hook_id: &str,
+    ) -> Vec<SwapHook> {
+        let mut list: Vec<SwapHook> = self
+            .hooks
+            .values()
+            .filter(|h| {
+                h.enabled
+                    && h.pool_id == pool_id
+                    && h.phase.matches(phase)
+                    && (!h.hook_id.starts_with('@') || h.hook_id == requested_hook_id)
+            })
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.hook_id.cmp(&b.hook_id)));
+        list
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn simulate_swap(
+        &self,
+        pool_id: &str,
+        input_token: &str,
+        amount_in: u128,
+        min_output_amount: u128,
+        trader: &str,
+        requested_hook_id: &str,
+        current_height: u64,
+        current_timestamp: u64,
+        mempool_pending_count: usize,
+    ) -> Result<SwapSimulationResult, String> {
+        self.simulate_swap_with_fee_tier(
+            pool_id,
+            input_token,
+            amount_in,
+            min_output_amount,
+            trader,
+            requested_hook_id,
+            None,
+            current_height,
+            current_timestamp,
+            mempool_pending_count,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn simulate_swap_with_fee_tier(
+        &self,
+        pool_id: &str,
+        input_token: &str,
+        amount_in: u128,
+        min_output_amount: u128,
+        trader: &str,
+        requested_hook_id: &str,
+        fee_tier_override_bps: Option<u64>,
+        current_height: u64,
+        current_timestamp: u64,
+        mempool_pending_count: usize,
+    ) -> Result<SwapSimulationResult, String> {
+        let pid = pool_id.trim();
+        let hook_mode = validate_requested_hook_id(requested_hook_id)?;
+        let pool = self
+            .pools
+            .get(pid)
+            .ok_or_else(|| format!("Pool '{}' not found", pid))?;
+        let (is_a_to_b, reserve_in, _) = pool.reserves_for_input(input_token)?;
+        let output_token = if is_a_to_b {
+            pool.token_b.clone()
+        } else {
+            pool.token_a.clone()
+        };
+
+        let base_dynamic_fee_bps = if let Some(override_bps) = fee_tier_override_bps {
+            let mut override_cfg = FeeTierConfig::from_tier_bps(
+                String::new(),
+                override_bps,
+                pool.fee_config.dynamic_enabled,
+            )?;
+            override_cfg.volatility_ema_bps = pool.fee_config.volatility_ema_bps;
+            override_cfg.last_spot_fp8 = pool.fee_config.last_spot_fp8;
+            override_cfg.compute_effective_fee_bps(amount_in, reserve_in, mempool_pending_count)
+        } else {
+            pool.fee_config
+                .compute_effective_fee_bps(amount_in, reserve_in, mempool_pending_count)
+        };
+        let mut effective_fee_bps = base_dynamic_fee_bps;
+        let mut triggered_hooks = vec![hook_mode.clone()];
+        let mut emitted_events = Vec::new();
+        let mut logs = Vec::new();
+        let mut revert_reason: Option<String> = None;
+        let auto_dca = hook_mode == "auto_dca";
+
+        if auto_dca {
+            emitted_events.push("hook:auto_dca:recurring_micro_swap".to_string());
+        } else if hook_mode.starts_with('@') {
+            emitted_events.push(format!("hook:custom_handle:{}", hook_mode));
+        }
+
+        let clean_trader = trader.trim();
+        let trade_size_bps = if reserve_in > 0 {
+            amount_in.saturating_mul(BPS_DENOMINATOR) / reserve_in
+        } else {
+            BPS_DENOMINATOR
+        };
+
+        // 1. Evaluate registered BeforeSwap hooks
+        let before_hooks = self.sorted_hooks_for_pool(pid, HookPhase::BeforeSwap, &hook_mode);
+        for hook in &before_hooks {
+            let mut hook_events = Vec::new();
+            let mut hook_err: Option<String> = None;
+
+            for rule in &hook.rules {
+                match rule {
+                    HookRule::MinChainHeight { min_height } => {
+                        if current_height < *min_height {
+                            hook_err = Some(format!(
+                                "Hook '{}' blocked swap before block #{} (current #{})",
+                                hook.hook_id, min_height, current_height
+                            ));
+                            break;
+                        }
+                    }
+                    HookRule::AddressDenylist { addresses } => {
+                        if !clean_trader.is_empty() && addresses.iter().any(|a| a == clean_trader) {
+                            hook_err = Some(format!(
+                                "Hook '{}' denied address '{}'",
+                                hook.hook_id, clean_trader
+                            ));
+                            break;
+                        }
+                    }
+                    HookRule::AddressAllowlist { addresses } => {
+                        if clean_trader.is_empty() || !addresses.iter().any(|a| a == clean_trader)
+                        {
+                            hook_err = Some(format!(
+                                "Hook '{}' requires allowlisted trader address",
+                                hook.hook_id
+                            ));
+                            break;
+                        }
+                    }
+                    HookRule::MaxTradeSizeBps { max_pool_bps } => {
+                        if trade_size_bps > (*max_pool_bps as u128) {
+                            hook_err = Some(format!(
+                                "Hook '{}' rejected whale trade ({} bps > max {} bps)",
+                                hook.hook_id, trade_size_bps, max_pool_bps
+                            ));
+                            break;
+                        }
+                    }
+                    HookRule::CooldownBlocks { min_blocks } => {
+                        if !clean_trader.is_empty() {
+                            if let Some(&last_h) = self
+                                .trader_last_swap_height
+                                .get(&(pid.to_string(), clean_trader.to_string()))
+                            {
+                                if current_height < last_h.saturating_add(*min_blocks) {
+                                    hook_err = Some(format!(
+                                        "Hook '{}' cooldown active until block #{} (current #{})",
+                                        hook.hook_id,
+                                        last_h.saturating_add(*min_blocks),
+                                        current_height
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    HookRule::DynamicFeeOverride {
+                        min_volume_atomic,
+                        fee_bps,
+                    } => {
+                        if amount_in >= *min_volume_atomic {
+                            effective_fee_bps = *fee_bps;
+                        }
+                    }
+                    HookRule::FeeSurchargeBps { delta_bps } => {
+                        let adjusted = (effective_fee_bps as i64).saturating_add(*delta_bps);
+                        effective_fee_bps = adjusted.clamp(
+                            FEE_TIER_STABLE_BPS as i64,
+                            FEE_TIER_HIGH_VOLATILITY_BPS as i64,
+                        ) as u64;
+                    }
+                    HookRule::EmitEvent { tag } => {
+                        let ev = format!("before_swap:{}:{}", hook.hook_id, tag);
+                        hook_events.push(ev.clone());
+                        emitted_events.push(ev);
+                    }
+                    HookRule::MaxSlippageBps { .. }
+                    | HookRule::CircuitBreakerBps { .. }
+                    | HookRule::ProtocolCashbackBps { .. } => {}
+                }
+            }
+
+            if !triggered_hooks.contains(&hook.hook_id) {
+                triggered_hooks.push(hook.hook_id.clone());
+            }
+            logs.push(SwapHookExecutionLog {
+                hook_id: hook.hook_id.clone(),
+                pool_id: pid.to_string(),
+                phase: "before_swap".to_string(),
+                trader: clean_trader.to_string(),
+                allowed: hook_err.is_none(),
+                effective_fee_bps,
+                rebate_atomic: 0,
+                events: hook_events,
+                revert_reason: hook_err.clone(),
+                block_height: current_height,
+                timestamp: current_timestamp,
+            });
+            if hook_err.is_some() {
+                revert_reason = hook_err;
+                break;
+            }
+        }
+
+        // 2. Compute AMM constant-product quote with 3-way split & 5% Anti-Whale Circuit Breaker
+        let quote = pool.compute_quote_with_fee(input_token, amount_in, effective_fee_bps)?;
+        if revert_reason.is_none() && quote.exceeds_5pct_circuit_breaker {
+            revert_reason = Some(format!(
+                "Anti-Whale circuit breaker triggered: swap drains {} bps (> max 500 bps / 5% of pool reserve)",
+                quote.reserve_drain_bps
+            ));
+        }
+        if revert_reason.is_none() && hook_mode == "anti_whale_2pct" {
+            if quote.price_impact_bps > HOOK_ANTI_WHALE_2PCT_MAX_IMPACT_BPS {
+                revert_reason = Some(format!(
+                    "Hook 'anti_whale_2pct' rejected swap: price impact {} bps > max {} bps (2%)",
+                    quote.price_impact_bps, HOOK_ANTI_WHALE_2PCT_MAX_IMPACT_BPS
+                ));
+            } else {
+                emitted_events.push("hook:anti_whale_2pct:passed".to_string());
+            }
+        }
+        if revert_reason.is_none() && quote.amount_out < min_output_amount {
+            revert_reason = Some(format!(
+                "Slippage limit exceeded: output {} < min_output_amount {}",
+                quote.amount_out, min_output_amount
+            ));
+        }
+
+        // 3. Evaluate MaxSlippageBps + AfterSwap hooks
+        let mut total_rebate_atomic: u128 = 0;
+        if revert_reason.is_none() {
+            for hook in &before_hooks {
+                for rule in &hook.rules {
+                    if let HookRule::MaxSlippageBps { max_bps } = rule {
+                        if quote.price_impact_bps > *max_bps {
+                            revert_reason = Some(format!(
+                                "Hook '{}' rejected swap: price impact {} bps > max {} bps",
+                                hook.hook_id, quote.price_impact_bps, max_bps
+                            ));
+                            break;
+                        }
+                    }
+                }
+                if revert_reason.is_some() {
+                    break;
+                }
+            }
+        }
+
+        if revert_reason.is_none() {
+            let after_hooks = self.sorted_hooks_for_pool(pid, HookPhase::AfterSwap, &hook_mode);
+            for hook in &after_hooks {
+                let mut hook_events = Vec::new();
+                let mut hook_err: Option<String> = None;
+                let mut hook_rebate: u128 = 0;
+
+                for rule in &hook.rules {
+                    match rule {
+                        HookRule::CircuitBreakerBps { max_price_move_bps } => {
+                            if quote.price_impact_bps > *max_price_move_bps {
+                                hook_err = Some(format!(
+                                    "CircuitBreaker hook '{}' reverted swap: price move {} bps > max {} bps",
+                                    hook.hook_id, quote.price_impact_bps, max_price_move_bps
+                                ));
+                                break;
+                            }
+                        }
+                        HookRule::ProtocolCashbackBps { rebate_bps } => {
+                            let r = quote
+                                .total_fee_atomic
+                                .saturating_mul(*rebate_bps as u128)
+                                / BPS_DENOMINATOR;
+                            hook_rebate = hook_rebate.saturating_add(r);
+                        }
+                        HookRule::EmitEvent { tag } => {
+                            let ev = format!("after_swap:{}:{}", hook.hook_id, tag);
+                            hook_events.push(ev.clone());
+                            emitted_events.push(ev);
+                        }
+                        _ => {}
+                    }
+                }
+
+                if hook_err.is_none() {
+                    total_rebate_atomic = total_rebate_atomic.saturating_add(hook_rebate);
+                }
+                if !triggered_hooks.contains(&hook.hook_id) {
+                    triggered_hooks.push(hook.hook_id.clone());
+                }
+                logs.push(SwapHookExecutionLog {
+                    hook_id: hook.hook_id.clone(),
+                    pool_id: pid.to_string(),
+                    phase: "after_swap".to_string(),
+                    trader: clean_trader.to_string(),
+                    allowed: hook_err.is_none(),
+                    effective_fee_bps,
+                    rebate_atomic: hook_rebate,
+                    events: hook_events,
+                    revert_reason: hook_err.clone(),
+                    block_height: current_height,
+                    timestamp: current_timestamp,
+                });
+                if hook_err.is_some() {
+                    revert_reason = hook_err;
+                    break;
+                }
+            }
+        }
+
+        Ok(SwapSimulationResult {
+            allowed: revert_reason.is_none(),
+            revert_reason,
+            pool_id: pid.to_string(),
+            hook_id: hook_mode,
+            auto_dca,
+            input_token: input_token.trim().to_ascii_uppercase(),
+            output_token,
+            base_dynamic_fee_bps,
+            effective_fee_bps,
+            amount_in_atomic: amount_in,
+            amount_out_atomic: quote.amount_out,
+            total_fee_atomic: quote.total_fee_atomic,
+            lp_fee_atomic: quote.lp_fee_atomic,
+            builder_fee_atomic: quote.builder_fee_atomic,
+            founder_fee_atomic: quote.founder_fee_atomic,
+            builder_address: pool.builder_address.clone(),
+            founder_treasury_address: pool.founder_treasury_address.clone(),
+            rebate_atomic: total_rebate_atomic,
+            price_impact_bps: quote.price_impact_bps,
+            reserve_drain_bps: quote.reserve_drain_bps,
+            triggered_hooks,
+            emitted_events,
+            hook_logs: logs,
+            quote,
+        })
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn execute_swap(
+        &mut self,
+        pool_id: &str,
+        input_token: &str,
+        amount_in: u128,
+        min_output_amount: u128,
+        trader: &str,
+        requested_hook_id: &str,
+        current_height: u64,
+        current_timestamp: u64,
+        mempool_pending_count: usize,
+    ) -> Result<SwapSimulationResult, String> {
+        self.execute_swap_with_fee_tier(
+            pool_id,
+            input_token,
+            amount_in,
+            min_output_amount,
+            trader,
+            requested_hook_id,
+            None,
+            current_height,
+            current_timestamp,
+            mempool_pending_count,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_swap_with_fee_tier(
+        &mut self,
+        pool_id: &str,
+        input_token: &str,
+        amount_in: u128,
+        min_output_amount: u128,
+        trader: &str,
+        requested_hook_id: &str,
+        fee_tier_override_bps: Option<u64>,
+        current_height: u64,
+        current_timestamp: u64,
+        mempool_pending_count: usize,
+    ) -> Result<SwapSimulationResult, String> {
+        let sim = self.simulate_swap_with_fee_tier(
+            pool_id,
+            input_token,
+            amount_in,
+            min_output_amount,
+            trader,
+            requested_hook_id,
+            fee_tier_override_bps,
+            current_height,
+            current_timestamp,
+            mempool_pending_count,
+        )?;
+
+        for log in &sim.hook_logs {
+            if let Some(h) = self.hooks.get_mut(&log.hook_id) {
+                h.execution_count = h.execution_count.saturating_add(1);
+                h.last_executed_height = current_height;
+                if !log.allowed {
+                    h.revert_count = h.revert_count.saturating_add(1);
+                }
+            }
+            self.hook_logs.push(log.clone());
+            if self.hook_logs.len() > MAX_HOOK_LOGS {
+                self.hook_logs.remove(0);
+            }
+        }
+
+        if let Some(reason) = sim.revert_reason {
+            return Err(reason);
+        }
+
+        let pid = pool_id.trim();
+        let pool = self.pools.get_mut(pid).unwrap();
+        let k_before = DexPool::mul_u128_wide(pool.reserve_a, pool.reserve_b);
+        let k_after = DexPool::mul_u128_wide(sim.quote.new_reserve_a, sim.quote.new_reserve_b);
+        if k_after < k_before {
+            return Err("Constant-product invariant (k_after >= k_before) violated".to_string());
+        }
+
+        pool.reserve_a = sim.quote.new_reserve_a;
+        pool.reserve_b = sim.quote.new_reserve_b;
+        if sim.quote.is_a_to_b {
+            pool.lp_fees_a = pool.lp_fees_a.saturating_add(sim.quote.lp_fee_atomic);
+            pool.builder_fees_a = pool
+                .builder_fees_a
+                .saturating_add(sim.quote.builder_fee_atomic);
+            pool.founder_fees_a = pool
+                .founder_fees_a
+                .saturating_add(sim.quote.founder_fee_atomic);
+            pool.cumulative_volume_a = pool.cumulative_volume_a.saturating_add(amount_in);
+        } else {
+            pool.lp_fees_b = pool.lp_fees_b.saturating_add(sim.quote.lp_fee_atomic);
+            pool.builder_fees_b = pool
+                .builder_fees_b
+                .saturating_add(sim.quote.builder_fee_atomic);
+            pool.founder_fees_b = pool
+                .founder_fees_b
+                .saturating_add(sim.quote.founder_fee_atomic);
+            pool.cumulative_volume_b = pool.cumulative_volume_b.saturating_add(amount_in);
+        }
+        pool.swap_count = pool.swap_count.saturating_add(1);
+        if sim.auto_dca {
+            pool.auto_dca_count = pool.auto_dca_count.saturating_add(1);
+        }
+
+        pool.fee_config.volatility_ema_bps =
+            (pool.fee_config.volatility_ema_bps.saturating_mul(3) + sim.quote.price_impact_bps)
+                / 4;
+        pool.fee_config.last_spot_fp8 = sim.quote.spot_after_fp8;
+
+        let clean_trader = trader.trim();
+        if !clean_trader.is_empty() {
+            self.trader_last_swap_height
+                .insert((pid.to_string(), clean_trader.to_string()), current_height);
+            if sim.auto_dca {
+                *self
+                    .dca_executions
+                    .entry((pid.to_string(), clean_trader.to_string()))
+                    .or_insert(0) += 1;
+            }
+            if sim.rebate_atomic > 0 {
+                *self
+                    .trader_rebates
+                    .entry(clean_trader.to_string())
+                    .or_insert(0) += sim.rebate_atomic;
+            }
+        }
+
+        Ok(sim)
+    }
+}

@@ -1,0 +1,1867 @@
+#![forbid(unsafe_code)]
+
+use serde_json::{json, Value};
+
+use crate::dex_hooks::{
+    FeeTierConfig, FeeTierPreset, HookPhase, HookRule, BPS_DENOMINATOR, FEE_TIER_HIGH_VOLATILITY_BPS,
+    FEE_TIER_STABLE_BPS, FEE_TIER_STANDARD_BPS, SPLIT_BUILDER_BPS, SPLIT_FOUNDER_BPS,
+    SPLIT_LP_BPS,
+};
+use crate::launchpad::{
+    FairLaunchConfig, LaunchMode, DEFAULT_AUCTION_DURATION_SECS, MIN_LP_LOCK_BLOCKS,
+    VESTING_LOCK_30_DAYS_SECS,
+};
+use crate::runtime::{now_secs, NodeState};
+
+pub fn is_testnet_defi_method(method: &str) -> bool {
+    matches!(
+        method,
+        "eqx_getFeeTiers"
+            | "eqx_setPoolFeeTier"
+            | "eqx_createPool"
+            | "eqx_getPoolInfo"
+            | "eqx_getDexPoolInfo"
+            | "eqx_getLiquidityRouterDepth"
+            | "eqx_listPools"
+            | "eqx_addLiquidity"
+            | "eqx_pushDexLiquidity"
+            | "eqx_removeLiquidity"
+            | "eqx_registerSwapHook"
+            | "eqx_listSwapHooks"
+            | "eqx_setSwapHookEnabled"
+            | "eqx_removeSwapHook"
+            | "eqx_getSwapHookLogs"
+            | "eqx_simulateSwapHook"
+            | "eqx_getDexQuote"
+            | "eqx_getSwapQuote"
+            | "eqx_executeSwap"
+            | "eqx_executeRouterSwap"
+            | "eqx_createLaunch"
+            | "eqx_createFairLaunch"
+            | "eqx_buyLaunch"
+            | "eqx_contributeLaunch"
+            | "eqx_contributeFairLaunch"
+            | "eqx_finalizeLaunch"
+            | "eqx_finalizeFairLaunch"
+            | "eqx_claimLaunchTokens"
+            | "eqx_claimLaunchpadTokens"
+            | "eqx_refundLaunchpad"
+            | "eqx_cancelFairLaunch"
+            | "eqx_getLaunch"
+            | "eqx_getLaunchInfo"
+            | "eqx_getFairLaunch"
+            | "eqx_getLaunches"
+            | "eqx_listLaunches"
+            | "eqx_listFairLaunches"
+    )
+}
+
+fn ok_resp(id: &Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "result": result,
+        "id": id
+    })
+}
+
+fn err_resp(id: &Value, code: i32, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "error": { "code": code, "message": message.into() },
+        "id": id
+    })
+}
+
+fn param_obj(params: &Value) -> Option<&serde_json::Map<String, Value>> {
+    match params {
+        Value::Object(m) => Some(m),
+        Value::Array(arr) => arr.first().and_then(|v| v.as_object()),
+        _ => None,
+    }
+}
+
+fn get_str_param(params: &Value, keys: &[&str], pos: Option<usize>) -> Option<String> {
+    if let Some(map) = param_obj(params) {
+        for &k in keys {
+            if let Some(s) = map.get(k).and_then(|v| v.as_str()) {
+                return Some(s.to_string());
+            }
+        }
+    }
+    if let (Some(idx), Some(arr)) = (pos, params.as_array()) {
+        if let Some(s) = arr.get(idx).and_then(|v| v.as_str()) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn value_to_u128(v: &Value) -> Option<u128> {
+    v.as_u64()
+        .map(|n| n as u128)
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u128>().ok()))
+}
+
+fn get_u128_param(params: &Value, keys: &[&str], pos: Option<usize>) -> Option<u128> {
+    if let Some(map) = param_obj(params) {
+        for &k in keys {
+            if let Some(val) = map.get(k).and_then(value_to_u128) {
+                return Some(val);
+            }
+        }
+    }
+    if let (Some(idx), Some(arr)) = (pos, params.as_array()) {
+        if let Some(val) = arr.get(idx).and_then(value_to_u128) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn get_u64_param(params: &Value, keys: &[&str], pos: Option<usize>) -> Option<u64> {
+    get_u128_param(params, keys, pos).and_then(|v| u64::try_from(v).ok())
+}
+
+fn get_bool_param(params: &Value, keys: &[&str], pos: Option<usize>) -> Option<bool> {
+    if let Some(map) = param_obj(params) {
+        for &k in keys {
+            if let Some(b) = map.get(k).and_then(|v| v.as_bool()) {
+                return Some(b);
+            }
+        }
+    }
+    if let (Some(idx), Some(arr)) = (pos, params.as_array()) {
+        if let Some(b) = arr.get(idx).and_then(|v| v.as_bool()) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn parse_fee_config_from_params(
+    params: &Value,
+    default_preset: FeeTierPreset,
+) -> Result<FeeTierConfig, String> {
+    let dynamic_enabled =
+        get_bool_param(params, &["dynamic_enabled", "dynamic"], None).unwrap_or(true);
+    let tier_str = get_str_param(params, &["tier", "tier_name", "fee_tier"], None);
+
+    if let Some(base) = get_u64_param(params, &["base_fee_bps", "fee_bps"], None) {
+        let name = tier_str.unwrap_or_default();
+        return FeeTierConfig::from_tier_bps(name, base, dynamic_enabled);
+    }
+
+    if let Some(ref t) = tier_str {
+        let preset = FeeTierPreset::from_str_or_bps(t).ok_or_else(|| {
+            format!(
+                "Unsupported fee tier '{}': expected 'stable' (3 bps), 'standard' (30 bps), or 'high_volatility' (90 bps)",
+                t
+            )
+        })?;
+        return Ok(preset.default_config(dynamic_enabled));
+    }
+
+    Ok(default_preset.default_config(dynamic_enabled))
+}
+
+fn attach_provider_lp_info(
+    pool_val: &mut Value,
+    pool: &crate::dex_hooks::DexPool,
+    provider: Option<&str>,
+    tip_height: u64,
+) {
+    let Some(raw_provider) = provider.map(str::trim).filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let shares = pool.lp_balances.get(raw_provider).copied().unwrap_or(0);
+    let lock_until = pool.lp_locks.get(raw_provider).copied().unwrap_or(0);
+    let locked = lock_until > tip_height;
+    if let Some(obj) = pool_val.as_object_mut() {
+        obj.insert("provider".to_string(), json!(raw_provider));
+        obj.insert("provider_lp_shares_atomic".to_string(), json!(shares.to_string()));
+        obj.insert("provider_lock_until_height".to_string(), json!(lock_until));
+        obj.insert("provider_lp_locked".to_string(), json!(locked));
+    }
+}
+
+pub fn dispatch_testnet_defi_rpc(
+    method: &str,
+    params: &Value,
+    id: &Value,
+    st: &mut NodeState,
+) -> Value {
+    if let Err(msg) = st.ensure_testnet_9333() {
+        return err_resp(id, -32601, msg);
+    }
+
+    let chain_id = st.mode.chain_id();
+    let network = st.mode.name();
+    let tip_height = st.storage.tip_height();
+    let mempool_len = st.mempool.len();
+    let now_ts = now_secs();
+
+    match method {
+        // =========================================================================
+        // 1. Dynamic Fee Tiers (3 / 30 / 90 bps) & 3-Way Split AMM Pools
+        // =========================================================================
+        "eqx_getFeeTiers" => {
+            let pool_filter = get_str_param(params, &["pool_id"], Some(0));
+            let mut pools_json = Vec::new();
+            if let Some(pid) = pool_filter {
+                let Some(pool) = st.dex.pools.get(pid.trim()) else {
+                    return err_resp(id, -32004, format!("Pool '{}' not found", pid));
+                };
+                let eff = pool.fee_config.compute_effective_fee_bps(
+                    pool.reserve_a / 100,
+                    pool.reserve_a,
+                    mempool_len,
+                );
+                pools_json.push(json!({
+                    "pool_id": pool.pool_id,
+                    "pair": format!("{}/{}", pool.token_a, pool.token_b),
+                    "fee_tier": pool.fee_config.to_json(eff)
+                }));
+            } else {
+                for pool in st.dex.pools.values() {
+                    let eff = pool.fee_config.compute_effective_fee_bps(
+                        pool.reserve_a / 100,
+                        pool.reserve_a,
+                        mempool_len,
+                    );
+                    pools_json.push(json!({
+                        "pool_id": pool.pool_id,
+                        "pair": format!("{}/{}", pool.token_a, pool.token_b),
+                        "fee_tier": pool.fee_config.to_json(eff)
+                    }));
+                }
+            }
+
+            ok_resp(
+                id,
+                json!({
+                    "chain_id": chain_id,
+                    "network": network,
+                    "supported_tiers": [
+                        { "name": "stable", "fee_bps": FEE_TIER_STABLE_BPS, "description": "0.03% — Stable Pairs" },
+                        { "name": "standard", "fee_bps": FEE_TIER_STANDARD_BPS, "description": "0.30% — Standard Pairs (Default)" },
+                        { "name": "high_volatility", "fee_bps": FEE_TIER_HIGH_VOLATILITY_BPS, "description": "0.90% — High Volatility / New Launches" }
+                    ],
+                    "proportional_split": {
+                        "lp_reserve_bps": SPLIT_LP_BPS as u64,
+                        "builder_bps": SPLIT_BUILDER_BPS as u64,
+                        "founder_treasury_bps": SPLIT_FOUNDER_BPS as u64,
+                        "bps_denominator": BPS_DENOMINATOR as u64
+                    },
+                    "anti_whale_max_drain_bps": 500,
+                    "mempool_pending_txns": mempool_len,
+                    "pools": pools_json
+                }),
+            )
+        }
+
+        "eqx_setPoolFeeTier" => {
+            let pool_id = get_str_param(params, &["pool_id"], Some(0))
+                .unwrap_or_else(|| "EQX_USDT".to_string());
+            let parsed_params = if param_obj(params).is_some() {
+                params.clone()
+            } else {
+                let mut map = serde_json::Map::new();
+                if let Some(arr) = params.as_array() {
+                    if let Some(t) = arr.get(1) {
+                        if t.is_string() {
+                            map.insert("tier".to_string(), t.clone());
+                        } else {
+                            map.insert("base_fee_bps".to_string(), t.clone());
+                        }
+                    }
+                    if let Some(d) = arr.get(2) {
+                        map.insert("dynamic_enabled".to_string(), d.clone());
+                    }
+                }
+                Value::Object(map)
+            };
+
+            let cfg = match parse_fee_config_from_params(&parsed_params, FeeTierPreset::Standard) {
+                Ok(c) => c,
+                Err(e) => return err_resp(id, -32602, e),
+            };
+            match st.dex.set_pool_fee_tier(&pool_id, cfg) {
+                Ok(pool) => ok_resp(
+                    id,
+                    json!({
+                        "ok": true,
+                        "chain_id": chain_id,
+                        "pool": pool.to_json(mempool_len)
+                    }),
+                ),
+                Err(e) => err_resp(id, -32016, e),
+            }
+        }
+
+        "eqx_createPool" => {
+            let Some(token_a) = get_str_param(params, &["token_a"], Some(0)) else {
+                return err_resp(id, -32602, "Missing token_a");
+            };
+            let Some(token_b) = get_str_param(params, &["token_b"], Some(1)) else {
+                return err_resp(id, -32602, "Missing token_b");
+            };
+            let pool_id = get_str_param(params, &["pool_id"], None).unwrap_or_else(|| {
+                format!(
+                    "{}_{}",
+                    token_a.trim().to_ascii_uppercase(),
+                    token_b.trim().to_ascii_uppercase()
+                )
+            });
+
+            let builder_address = get_str_param(params, &["builder_address"], None);
+            if let Some(ref b) = builder_address {
+                if st.decode_network_address(b.trim()).is_err() {
+                    return err_resp(id, -32602, "Invalid Testnet builder_address");
+                }
+            }
+            let founder_treasury_address =
+                get_str_param(params, &["founder_treasury_address"], None);
+            if let Some(ref f) = founder_treasury_address {
+                if st.decode_network_address(f.trim()).is_err() {
+                    return err_resp(id, -32602, "Invalid Testnet founder_treasury_address");
+                }
+            }
+
+            let cfg = match parse_fee_config_from_params(params, FeeTierPreset::Standard) {
+                Ok(c) => c,
+                Err(e) => return err_resp(id, -32602, e),
+            };
+            if let Err(e) = st.dex.create_pool(
+                &pool_id,
+                &token_a,
+                &token_b,
+                cfg,
+                builder_address,
+                founder_treasury_address,
+            ) {
+                return err_resp(id, -32016, e);
+            }
+
+            let init_a =
+                get_u128_param(params, &["amount_a_atomic", "amount_a"], None).unwrap_or(0);
+            let init_b =
+                get_u128_param(params, &["amount_b_atomic", "amount_b"], None).unwrap_or(0);
+            if init_a > 0 || init_b > 0 {
+                let provider = get_str_param(params, &["provider"], None)
+                    .unwrap_or_else(|| st.miner_address.clone());
+                if st.decode_network_address(&provider).is_err() {
+                    st.dex.pools.remove(&pool_id);
+                    return err_resp(id, -32602, "Invalid Testnet provider address");
+                }
+                if let Some(pool) = st.dex.pools.get_mut(&pool_id) {
+                    if let Err(e) = pool.add_liquidity(&provider, init_a, init_b, None) {
+                        st.dex.pools.remove(&pool_id);
+                        return err_resp(id, -32016, e);
+                    }
+                }
+            }
+
+            let pool_json = st.dex.pools.get(&pool_id).unwrap().to_json(mempool_len);
+            ok_resp(
+                id,
+                json!({
+                    "ok": true,
+                    "chain_id": chain_id,
+                    "network": network,
+                    "pool": pool_json
+                }),
+            )
+        }
+
+        "eqx_getPoolInfo" | "eqx_getDexPoolInfo" | "eqx_getLiquidityRouterDepth" => {
+            let pool_id = get_str_param(params, &["pool_id"], Some(0))
+                .unwrap_or_else(|| "EQX_USDT".to_string());
+            let provider = get_str_param(params, &["provider", "address"], Some(1));
+            let Some(pool) = st.dex.pools.get(pool_id.trim()) else {
+                return err_resp(id, -32004, format!("Pool '{}' not found", pool_id));
+            };
+            let mut pool_val = pool.to_json(mempool_len);
+            attach_provider_lp_info(&mut pool_val, pool, provider.as_deref(), tip_height);
+            if let Some(obj) = pool_val.as_object_mut() {
+                obj.insert("chain_id".to_string(), json!(chain_id));
+                obj.insert("network".to_string(), json!(network));
+                obj.insert("router_mode".to_string(), json!("TESTNET_DYNAMIC_AMM_V3"));
+            }
+            ok_resp(id, pool_val)
+        }
+
+        "eqx_listPools" => {
+            let provider = get_str_param(params, &["provider", "address"], Some(0));
+            let pools: Vec<Value> = st
+                .dex
+                .pools
+                .values()
+                .map(|p| {
+                    let mut val = p.to_json(mempool_len);
+                    attach_provider_lp_info(&mut val, p, provider.as_deref(), tip_height);
+                    val
+                })
+                .collect();
+            ok_resp(
+                id,
+                json!({
+                    "chain_id": chain_id,
+                    "network": network,
+                    "count": pools.len(),
+                    "pools": pools
+                }),
+            )
+        }
+
+        "eqx_addLiquidity" | "eqx_pushDexLiquidity" => {
+            let Some(provider) = get_str_param(params, &["provider", "address"], Some(0)) else {
+                return err_resp(id, -32602, "Missing provider address");
+            };
+            if st.decode_network_address(provider.trim()).is_err() {
+                return err_resp(id, -32602, "Invalid Testnet provider address");
+            }
+            let amount_a =
+                get_u128_param(params, &["amount_a_atomic", "amount_a"], Some(1)).unwrap_or(0);
+            let amount_b =
+                get_u128_param(params, &["amount_b_atomic", "amount_b"], Some(2)).unwrap_or(0);
+            let pool_id = get_str_param(params, &["pool_id"], Some(3))
+                .unwrap_or_else(|| "EQX_USDT".to_string());
+            let lock_until = get_u64_param(params, &["lock_until_height"], None);
+
+            let Some(pool) = st.dex.pools.get_mut(pool_id.trim()) else {
+                return err_resp(id, -32004, format!("Pool '{}' not found", pool_id));
+            };
+            match pool.add_liquidity(provider.trim(), amount_a, amount_b, lock_until) {
+                Ok(minted_lp) => ok_resp(
+                    id,
+                    json!({
+                        "ok": true,
+                        "status": "LIQUIDITY_COMMITTED",
+                        "chain_id": chain_id,
+                        "pool_id": pool.pool_id,
+                        "provider": provider.trim(),
+                        "minted_lp_shares": minted_lp.to_string(),
+                        "reserve_a_atomic": pool.reserve_a.to_string(),
+                        "reserve_b_atomic": pool.reserve_b.to_string(),
+                        "total_lp_shares": pool.total_lp_shares.to_string()
+                    }),
+                ),
+                Err(e) => err_resp(id, -32016, e),
+            }
+        }
+
+        "eqx_removeLiquidity" => {
+            let Some(provider) = get_str_param(params, &["provider", "address"], Some(0)) else {
+                return err_resp(id, -32602, "Missing provider address");
+            };
+            let lp_shares =
+                get_u128_param(params, &["lp_shares_atomic", "lp_shares"], Some(1)).unwrap_or(0);
+            let pool_id = get_str_param(params, &["pool_id"], Some(2))
+                .unwrap_or_else(|| "EQX_USDT".to_string());
+
+            let Some(pool) = st.dex.pools.get_mut(pool_id.trim()) else {
+                return err_resp(id, -32004, format!("Pool '{}' not found", pool_id));
+            };
+            match pool.remove_liquidity(provider.trim(), lp_shares, tip_height) {
+                Ok((out_a, out_b)) => ok_resp(
+                    id,
+                    json!({
+                        "ok": true,
+                        "chain_id": chain_id,
+                        "pool_id": pool.pool_id,
+                        "provider": provider.trim(),
+                        "withdrawn_a_atomic": out_a.to_string(),
+                        "withdrawn_b_atomic": out_b.to_string(),
+                        "reserve_a_atomic": pool.reserve_a.to_string(),
+                        "reserve_b_atomic": pool.reserve_b.to_string()
+                    }),
+                ),
+                Err(e) => err_resp(id, -32016, e),
+            }
+        }
+
+        // =========================================================================
+        // 2. Programmable Swap Hooks
+        // =========================================================================
+        "eqx_registerSwapHook" => {
+            let Some(name) = get_str_param(params, &["name"], Some(0)) else {
+                return err_resp(id, -32602, "Missing hook 'name'");
+            };
+            let pool_id = get_str_param(params, &["pool_id"], Some(1))
+                .unwrap_or_else(|| "EQX_USDT".to_string());
+            let owner = get_str_param(params, &["owner", "address"], Some(2))
+                .unwrap_or_else(|| st.miner_address.clone());
+            if st.decode_network_address(owner.trim()).is_err() {
+                return err_resp(id, -32602, "Invalid Testnet hook owner address");
+            }
+            let phase_str = get_str_param(params, &["phase"], Some(3))
+                .unwrap_or_else(|| "before_swap".to_string());
+            let phase = match HookPhase::from_str(&phase_str) {
+                Ok(p) => p,
+                Err(e) => return err_resp(id, -32602, e),
+            };
+            let priority = get_u64_param(params, &["priority"], None).unwrap_or(10) as u32;
+            let enabled = get_bool_param(params, &["enabled"], None).unwrap_or(true);
+            let custom_hook_id = get_str_param(params, &["hook_id"], None);
+
+            let rules_val = param_obj(params)
+                .and_then(|m| m.get("rules"))
+                .or_else(|| params.as_array().and_then(|a| a.get(4)));
+            let rules_vec = match rules_val {
+                Some(Value::Array(arr)) => {
+                    let mut parsed = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        match HookRule::from_json(item) {
+                            Ok(r) => parsed.push(r),
+                            Err(e) => return err_resp(id, -32602, e),
+                        }
+                    }
+                    parsed
+                }
+                Some(single @ Value::Object(_)) => match HookRule::from_json(single) {
+                    Ok(r) => vec![r],
+                    Err(e) => return err_resp(id, -32602, e),
+                },
+                _ => {
+                    return err_resp(
+                        id,
+                        -32602,
+                        "Missing 'rules' array (or rule object) for programmable swap hook",
+                    );
+                }
+            };
+
+            match st.dex.register_swap_hook(
+                &name,
+                &pool_id,
+                &owner,
+                phase,
+                priority,
+                enabled,
+                rules_vec,
+                tip_height,
+                custom_hook_id.as_deref(),
+            ) {
+                Ok(hook) => ok_resp(
+                    id,
+                    json!({
+                        "ok": true,
+                        "chain_id": chain_id,
+                        "hook": hook.to_json()
+                    }),
+                ),
+                Err(e) => err_resp(id, -32018, e),
+            }
+        }
+
+        "eqx_listSwapHooks" => {
+            let pool_filter = get_str_param(params, &["pool_id"], Some(0));
+            let phase_filter = match get_str_param(params, &["phase"], Some(1)) {
+                Some(p) => match HookPhase::from_str(&p) {
+                    Ok(parsed) => Some(parsed),
+                    Err(e) => return err_resp(id, -32602, e),
+                },
+                None => None,
+            };
+            let hooks: Vec<Value> = st
+                .dex
+                .hooks
+                .values()
+                .filter(|h| {
+                    pool_filter
+                        .as_ref()
+                        .map(|p| h.pool_id == p.trim())
+                        .unwrap_or(true)
+                })
+                .filter(|h| phase_filter.map(|ph| h.phase.matches(ph)).unwrap_or(true))
+                .map(|h| h.to_json())
+                .collect();
+            ok_resp(
+                id,
+                json!({
+                    "chain_id": chain_id,
+                    "built_in_hooks": ["standard", "anti_whale_2pct", "auto_dca", "@<handle>.eqx"],
+                    "count": hooks.len(),
+                    "hooks": hooks
+                }),
+            )
+        }
+
+        "eqx_setSwapHookEnabled" => {
+            let Some(hook_id) = get_str_param(params, &["hook_id"], Some(0)) else {
+                return err_resp(id, -32602, "Missing hook_id");
+            };
+            let Some(enabled) = get_bool_param(params, &["enabled"], Some(1)) else {
+                return err_resp(id, -32602, "Missing boolean 'enabled'");
+            };
+            match st.dex.set_hook_enabled(&hook_id, enabled) {
+                Ok(hook) => ok_resp(
+                    id,
+                    json!({
+                        "ok": true,
+                        "chain_id": chain_id,
+                        "hook": hook.to_json()
+                    }),
+                ),
+                Err(e) => err_resp(id, -32004, e),
+            }
+        }
+
+        "eqx_removeSwapHook" => {
+            let Some(hook_id) = get_str_param(params, &["hook_id"], Some(0)) else {
+                return err_resp(id, -32602, "Missing hook_id");
+            };
+            match st.dex.remove_hook(&hook_id) {
+                Ok(hook) => ok_resp(
+                    id,
+                    json!({
+                        "ok": true,
+                        "chain_id": chain_id,
+                        "removed_hook_id": hook.hook_id
+                    }),
+                ),
+                Err(e) => err_resp(id, -32004, e),
+            }
+        }
+
+        "eqx_getSwapHookLogs" => {
+            let pool_filter = get_str_param(params, &["pool_id"], Some(0));
+            let limit = get_u64_param(params, &["limit"], Some(1))
+                .unwrap_or(25)
+                .min(100) as usize;
+            let logs: Vec<Value> = st
+                .dex
+                .hook_logs
+                .iter()
+                .rev()
+                .filter(|l| {
+                    pool_filter
+                        .as_ref()
+                        .map(|p| l.pool_id == p.trim())
+                        .unwrap_or(true)
+                })
+                .take(limit)
+                .map(|l| l.to_json())
+                .collect();
+            ok_resp(
+                id,
+                json!({
+                    "chain_id": chain_id,
+                    "count": logs.len(),
+                    "logs": logs
+                }),
+            )
+        }
+
+        "eqx_simulateSwapHook" | "eqx_getDexQuote" | "eqx_getSwapQuote" => {
+            let input_token = get_str_param(params, &["input_token", "token_in"], Some(0))
+                .unwrap_or_else(|| "EQX".to_string());
+            let amount_in = get_u128_param(
+                params,
+                &["amount_in_atomic", "amount_in", "amount"],
+                Some(1),
+            )
+            .unwrap_or(0);
+            let pool_id = get_str_param(params, &["pool_id"], Some(2))
+                .unwrap_or_else(|| "EQX_USDT".to_string());
+            let hook_id = get_str_param(params, &["hook_id"], Some(3))
+                .unwrap_or_else(|| "standard".to_string());
+            let trader = get_str_param(params, &["trader", "address"], Some(4)).unwrap_or_default();
+            let min_out =
+                get_u128_param(params, &["min_output_atomic", "min_out"], Some(5)).unwrap_or(0);
+            let fee_tier_bps = get_u64_param(params, &["fee_tier_bps", "base_fee_bps"], None);
+
+            let resolved_builder = if hook_id.trim().starts_with('@') {
+                st.resolve_name(hook_id.trim())
+                    .ok()
+                    .flatten()
+                    .map(|r| r.owner_address.clone())
+            } else {
+                None
+            };
+
+            match st.dex.simulate_swap_with_fee_tier(
+                &pool_id,
+                &input_token,
+                amount_in,
+                min_out,
+                &trader,
+                &hook_id,
+                fee_tier_bps,
+                tip_height,
+                now_ts,
+                mempool_len,
+            ) {
+                Ok(sim) => ok_resp(
+                    id,
+                    json!({
+                        "chain_id": chain_id,
+                        "pool_id": sim.pool_id,
+                        "hook_id": sim.hook_id,
+                        "auto_dca": sim.auto_dca,
+                        "resolved_hook_owner": resolved_builder,
+                        "input_token": sim.input_token,
+                        "output_token": sim.output_token,
+                        "allowed": sim.allowed,
+                        "revert_reason": sim.revert_reason,
+                        "base_dynamic_fee_bps": sim.base_dynamic_fee_bps,
+                        "effective_fee_bps": sim.effective_fee_bps,
+                        "amount_in_atomic": sim.amount_in_atomic.to_string(),
+                        "estimated_output_atomic": sim.amount_out_atomic.to_string(),
+                        "total_fee_atomic": sim.total_fee_atomic.to_string(),
+                        "fee_split": {
+                            "lp_fee_atomic": sim.lp_fee_atomic.to_string(),
+                            "builder_fee_atomic": sim.builder_fee_atomic.to_string(),
+                            "founder_fee_atomic": sim.founder_fee_atomic.to_string(),
+                            "builder_address": sim.builder_address,
+                            "founder_treasury_address": sim.founder_treasury_address
+                        },
+                        "rebate_atomic": sim.rebate_atomic.to_string(),
+                        "price_impact_bps": sim.price_impact_bps,
+                        "reserve_drain_bps": sim.reserve_drain_bps,
+                        "triggered_hooks": sim.triggered_hooks,
+                        "emitted_events": sim.emitted_events
+                    }),
+                ),
+                Err(e) => err_resp(id, -32015, e),
+            }
+        }
+
+        "eqx_executeSwap" | "eqx_executeRouterSwap" => {
+            let Some(input_token) = get_str_param(params, &["input_token", "token_in"], Some(0))
+            else {
+                return err_resp(id, -32602, "Missing input_token parameter");
+            };
+            let amount_in = get_u128_param(
+                params,
+                &["amount_in_atomic", "amount_in", "amount"],
+                Some(1),
+            )
+            .unwrap_or(0);
+            let min_out =
+                get_u128_param(params, &["min_output_atomic", "min_out"], Some(2)).unwrap_or(1);
+            let pool_id = get_str_param(params, &["pool_id"], Some(3))
+                .unwrap_or_else(|| "EQX_USDT".to_string());
+            let hook_id = get_str_param(params, &["hook_id"], Some(4))
+                .unwrap_or_else(|| "standard".to_string());
+            let trader = get_str_param(params, &["trader", "address"], Some(5)).unwrap_or_default();
+            let fee_tier_bps = get_u64_param(params, &["fee_tier_bps", "base_fee_bps"], None);
+
+            if !trader.trim().is_empty() && st.decode_network_address(trader.trim()).is_err() {
+                return err_resp(id, -32602, "Invalid Testnet trader address");
+            }
+
+            let resolved_builder = if hook_id.trim().starts_with('@') {
+                st.resolve_name(hook_id.trim())
+                    .ok()
+                    .flatten()
+                    .map(|r| r.owner_address.clone())
+            } else {
+                None
+            };
+
+            match st.dex.execute_swap_with_fee_tier(
+                &pool_id,
+                &input_token,
+                amount_in,
+                min_out,
+                &trader,
+                &hook_id,
+                fee_tier_bps,
+                tip_height,
+                now_ts,
+                mempool_len,
+            ) {
+                Ok(sim) => {
+                    let pool = st.dex.pools.get(&sim.pool_id).unwrap();
+                    ok_resp(
+                        id,
+                        json!({
+                            "ok": true,
+                            "status": "SWAP_EXECUTED",
+                            "chain_id": chain_id,
+                            "pool_id": sim.pool_id,
+                            "hook_id": sim.hook_id,
+                            "auto_dca": sim.auto_dca,
+                            "auto_dca_count": pool.auto_dca_count,
+                            "resolved_hook_owner": resolved_builder,
+                            "input_token": sim.input_token,
+                            "output_token": sim.output_token,
+                            "amount_in_atomic": sim.amount_in_atomic.to_string(),
+                            "amount_out_atomic": sim.amount_out_atomic.to_string(),
+                            "base_dynamic_fee_bps": sim.base_dynamic_fee_bps,
+                            "effective_fee_bps": sim.effective_fee_bps,
+                            "total_fee_atomic": sim.total_fee_atomic.to_string(),
+                            "fee_split": {
+                                "lp_fee_atomic": sim.lp_fee_atomic.to_string(),
+                                "builder_fee_atomic": sim.builder_fee_atomic.to_string(),
+                                "founder_fee_atomic": sim.founder_fee_atomic.to_string(),
+                                "builder_address": sim.builder_address,
+                                "founder_treasury_address": sim.founder_treasury_address
+                            },
+                            "rebate_atomic": sim.rebate_atomic.to_string(),
+                            "price_impact_bps": sim.price_impact_bps,
+                            "reserve_drain_bps": sim.reserve_drain_bps,
+                            "triggered_hooks": sim.triggered_hooks,
+                            "emitted_events": sim.emitted_events,
+                            "new_reserve_a_atomic": pool.reserve_a.to_string(),
+                            "new_reserve_b_atomic": pool.reserve_b.to_string(),
+                            "volatility_ema_bps": pool.fee_config.volatility_ema_bps
+                        }),
+                    )
+                }
+                Err(e) => err_resp(id, -32017, e),
+            }
+        }
+
+        // =========================================================================
+        // 3. Fair Launchpad Engine (Anti-Dump Token Launch)
+        // =========================================================================
+        "eqx_createLaunch" | "eqx_createFairLaunch" => {
+            let mode_str = get_str_param(params, &["mode", "launch_mode"], None)
+                .unwrap_or_else(|| "custom_fair_auction".to_string());
+            let mode = match LaunchMode::from_str(&mode_str) {
+                Ok(m) => m,
+                Err(e) => return err_resp(id, -32602, e),
+            };
+            let quote_asset = get_str_param(params, &["quote_asset", "raise_asset"], None)
+                .unwrap_or_else(|| "tEQX".to_string());
+            let Some(name) = get_str_param(params, &["name"], Some(0)) else {
+                return err_resp(id, -32602, "Missing launch 'name'");
+            };
+            let Some(symbol) = get_str_param(params, &["symbol"], Some(1)) else {
+                return err_resp(id, -32602, "Missing launch 'symbol'");
+            };
+            let Some(creator) = get_str_param(params, &["creator", "address"], Some(2)) else {
+                return err_resp(id, -32602, "Missing launch 'creator' address");
+            };
+            if st.decode_network_address(creator.trim()).is_err() {
+                return err_resp(id, -32602, "Invalid Testnet creator address");
+            }
+
+            let Some(total_supply_atomic) =
+                get_u128_param(params, &["total_supply_atomic", "total_supply"], None)
+            else {
+                return err_resp(id, -32602, "Missing total_supply_atomic");
+            };
+            let lp_allocation_atomic =
+                get_u128_param(params, &["lp_allocation_atomic", "lp_allocation"], None)
+                    .unwrap_or_else(|| {
+                        if mode == LaunchMode::InstantCommunity {
+                            total_supply_atomic
+                        } else {
+                            0
+                        }
+                    });
+            let sale_allocation_atomic =
+                get_u128_param(params, &["sale_allocation_atomic", "sale_allocation"], None)
+                    .unwrap_or_else(|| total_supply_atomic.saturating_sub(lp_allocation_atomic));
+
+            let soft_cap_eqx_atomic =
+                get_u128_param(params, &["soft_cap_eqx_atomic", "soft_cap"], None).unwrap_or(0);
+            let hard_cap_eqx_atomic =
+                get_u128_param(params, &["hard_cap_eqx_atomic", "hard_cap"], None).unwrap_or(0);
+            let min_contribution_atomic =
+                get_u128_param(params, &["min_contribution_atomic"], None).unwrap_or(1);
+            let max_contribution_atomic = get_u128_param(
+                params,
+                &["max_buy_cap_atomic", "max_contribution_atomic"],
+                None,
+            )
+            .unwrap_or(hard_cap_eqx_atomic);
+
+            let start_height =
+                get_u64_param(params, &["start_height"], None).unwrap_or(tip_height);
+            let end_height = get_u64_param(params, &["end_height"], None)
+                .unwrap_or(start_height.saturating_add(100));
+
+            let start_timestamp =
+                get_u64_param(params, &["start_timestamp"], None).unwrap_or(now_ts);
+            let duration_secs = get_u64_param(params, &["duration_secs"], None)
+                .unwrap_or(DEFAULT_AUCTION_DURATION_SECS);
+            let end_timestamp = get_u64_param(params, &["end_timestamp"], None)
+                .unwrap_or(start_timestamp.saturating_add(duration_secs));
+
+            let decimals = get_u64_param(params, &["decimals"], None).unwrap_or(8) as u8;
+            let lp_lock_blocks =
+                get_u64_param(params, &["lp_lock_blocks"], None).unwrap_or(MIN_LP_LOCK_BLOCKS);
+            let vesting_lock_secs = get_u64_param(params, &["vesting_lock_secs"], None)
+                .unwrap_or(VESTING_LOCK_30_DAYS_SECS);
+            let creator_fee_bps = get_u64_param(params, &["creator_fee_bps"], None).unwrap_or(0);
+            let builder_fee_bps = get_u64_param(params, &["builder_fee_bps"], None).unwrap_or(0);
+            let initial_eqx_liquidity_atomic = get_u128_param(
+                params,
+                &["initial_eqx_liquidity_atomic", "initial_eqx_atomic"],
+                None,
+            )
+            .unwrap_or(0);
+            let anti_snipe_max_bps =
+                get_u64_param(params, &["anti_snipe_max_bps"], None).unwrap_or(500);
+            let anti_snipe_cooldown_blocks =
+                get_u64_param(params, &["anti_snipe_cooldown_blocks"], None).unwrap_or(1);
+
+            let cfg = FairLaunchConfig {
+                mode,
+                quote_asset,
+                name,
+                symbol,
+                decimals,
+                creator,
+                total_supply_atomic,
+                sale_allocation_atomic,
+                lp_allocation_atomic,
+                soft_cap_eqx_atomic,
+                hard_cap_eqx_atomic,
+                min_contribution_atomic,
+                max_contribution_atomic,
+                start_height,
+                end_height,
+                start_timestamp,
+                end_timestamp,
+                lp_lock_blocks,
+                vesting_lock_secs,
+                creator_fee_bps,
+                builder_fee_bps,
+                initial_eqx_liquidity_atomic,
+                anti_snipe_max_bps,
+                anti_snipe_cooldown_blocks,
+            };
+
+            match st
+                .launchpad
+                .create_launch(cfg, &mut st.dex, tip_height, now_ts)
+            {
+                Ok(campaign) => {
+                    let pool_json = campaign
+                        .pool_id
+                        .as_ref()
+                        .and_then(|pid| st.dex.pools.get(pid))
+                        .map(|p| p.to_json(mempool_len));
+                    ok_resp(
+                        id,
+                        json!({
+                            "ok": true,
+                            "chain_id": chain_id,
+                            "launch": campaign.to_json(tip_height, now_ts, None),
+                            "pool": pool_json
+                        }),
+                    )
+                }
+                Err(e) => err_resp(id, -32602, e),
+            }
+        }
+
+        "eqx_buyLaunch" | "eqx_contributeLaunch" | "eqx_contributeFairLaunch" => {
+            let Some(launch_id) = get_str_param(params, &["launch_id"], Some(0)) else {
+                return err_resp(id, -32602, "Missing launch_id");
+            };
+            let Some(contributor) =
+                get_str_param(params, &["contributor", "buyer", "address"], Some(1))
+            else {
+                return err_resp(id, -32602, "Missing contributor address");
+            };
+            if st.decode_network_address(contributor.trim()).is_err() {
+                return err_resp(id, -32602, "Invalid Testnet contributor address");
+            }
+            let Some(amount_atomic) =
+                get_u128_param(params, &["amount_atomic", "amount"], Some(2))
+            else {
+                return err_resp(id, -32602, "Missing contribution amount_atomic");
+            };
+
+            match st.launchpad.contribute(
+                &launch_id,
+                &contributor,
+                amount_atomic,
+                &mut st.dex,
+                tip_height,
+                now_ts,
+            ) {
+                Ok((campaign, contrib_state, auto_seeded_pool)) => {
+                    let pool_json = if auto_seeded_pool {
+                        campaign
+                            .pool_id
+                            .as_ref()
+                            .and_then(|pid| st.dex.pools.get(pid))
+                            .map(|p| p.to_json(mempool_len))
+                    } else {
+                        None
+                    };
+                    ok_resp(
+                        id,
+                        json!({
+                            "ok": true,
+                            "chain_id": chain_id,
+                            "launch_id": campaign.launch_id,
+                            "quote_asset": campaign.quote_asset,
+                            "status": campaign.status(tip_height, now_ts).as_str(),
+                            "total_raised_atomic": campaign.total_raised_atomic.to_string(),
+                            "progress_bps": campaign.progress_bps(),
+                            "auto_seeded_pool": auto_seeded_pool,
+                            "pool_id": campaign.pool_id,
+                            "pool": pool_json,
+                            "contributor": contrib_state.to_json()
+                        }),
+                    )
+                }
+                Err(e) => err_resp(id, -32019, e),
+            }
+        }
+
+        "eqx_finalizeLaunch" | "eqx_finalizeFairLaunch" => {
+            let Some(launch_id) = get_str_param(params, &["launch_id"], Some(0)) else {
+                return err_resp(id, -32602, "Missing launch_id");
+            };
+            let custom_fee = if get_str_param(params, &["tier", "fee_tier"], None).is_some()
+                || get_u64_param(params, &["base_fee_bps", "fee_bps"], None).is_some()
+            {
+                match parse_fee_config_from_params(params, FeeTierPreset::HighVolatility) {
+                    Ok(c) => Some(c),
+                    Err(e) => return err_resp(id, -32602, e),
+                }
+            } else {
+                None
+            };
+
+            match st
+                .launchpad
+                .finalize(&launch_id, &mut st.dex, tip_height, now_ts, custom_fee)
+            {
+                Ok(campaign) => {
+                    let pool_json = campaign
+                        .pool_id
+                        .as_ref()
+                        .and_then(|pid| st.dex.pools.get(pid))
+                        .map(|p| p.to_json(mempool_len));
+                    ok_resp(
+                        id,
+                        json!({
+                            "ok": true,
+                            "chain_id": chain_id,
+                            "launch": campaign.to_json(tip_height, now_ts, None),
+                            "pool": pool_json
+                        }),
+                    )
+                }
+                Err(e) => err_resp(id, -32019, e),
+            }
+        }
+
+        "eqx_claimLaunchTokens" | "eqx_claimLaunchpadTokens" => {
+            let Some(launch_id) = get_str_param(params, &["launch_id"], Some(0)) else {
+                return err_resp(id, -32602, "Missing launch_id");
+            };
+            let Some(contributor) = get_str_param(params, &["contributor", "address"], Some(1))
+            else {
+                return err_resp(id, -32602, "Missing contributor address");
+            };
+            if st.decode_network_address(contributor.trim()).is_err() {
+                return err_resp(id, -32602, "Invalid Testnet contributor address");
+            }
+            let eval_ts = get_u64_param(params, &["current_timestamp"], None).unwrap_or(now_ts);
+            match st
+                .launchpad
+                .claim_tokens(&launch_id, &contributor, eval_ts)
+            {
+                Ok((tokens, campaign)) => ok_resp(
+                    id,
+                    json!({
+                        "ok": true,
+                        "chain_id": chain_id,
+                        "launch_id": campaign.launch_id,
+                        "symbol": campaign.symbol,
+                        "contributor": contributor.trim(),
+                        "claimed_tokens_atomic": tokens.to_string(),
+                        "clearing_price_eqx_fp8": campaign.clearing_price_eqx_fp8().to_string()
+                    }),
+                ),
+                Err(e) => err_resp(id, -32019, e),
+            }
+        }
+
+        "eqx_refundLaunchpad" => {
+            let Some(launch_id) = get_str_param(params, &["launch_id"], Some(0)) else {
+                return err_resp(id, -32602, "Missing launch_id");
+            };
+            let Some(contributor) = get_str_param(params, &["contributor", "address"], Some(1))
+            else {
+                return err_resp(id, -32602, "Missing contributor address");
+            };
+            if st.decode_network_address(contributor.trim()).is_err() {
+                return err_resp(id, -32602, "Invalid Testnet contributor address");
+            }
+            match st
+                .launchpad
+                .refund(&launch_id, &contributor, tip_height, now_ts)
+            {
+                Ok((refunded_atomic, campaign)) => ok_resp(
+                    id,
+                    json!({
+                        "ok": true,
+                        "chain_id": chain_id,
+                        "launch_id": campaign.launch_id,
+                        "contributor": contributor.trim(),
+                        "refunded_eqx_atomic": refunded_atomic.to_string(),
+                        "status": campaign.status(tip_height, now_ts).as_str()
+                    }),
+                ),
+                Err(e) => err_resp(id, -32019, e),
+            }
+        }
+
+        "eqx_cancelFairLaunch" => {
+            let Some(launch_id) = get_str_param(params, &["launch_id"], Some(0)) else {
+                return err_resp(id, -32602, "Missing launch_id");
+            };
+            let Some(creator) = get_str_param(params, &["creator", "address"], Some(1)) else {
+                return err_resp(id, -32602, "Missing creator address");
+            };
+            match st
+                .launchpad
+                .cancel(&launch_id, &creator, tip_height, now_ts)
+            {
+                Ok(campaign) => ok_resp(
+                    id,
+                    json!({
+                        "ok": true,
+                        "chain_id": chain_id,
+                        "launch": campaign.to_json(tip_height, now_ts, None)
+                    }),
+                ),
+                Err(e) => err_resp(id, -32019, e),
+            }
+        }
+
+        "eqx_getLaunch" | "eqx_getLaunchInfo" | "eqx_getFairLaunch" => {
+            let Some(launch_id) = get_str_param(params, &["launch_id"], Some(0)) else {
+                return err_resp(id, -32602, "Missing launch_id");
+            };
+            let contributor = get_str_param(params, &["contributor", "address"], Some(1));
+            let Some(campaign) = st.launchpad.launches.get(launch_id.trim()) else {
+                return err_resp(id, -32004, format!("Fair launch '{}' not found", launch_id));
+            };
+            ok_resp(
+                id,
+                json!({
+                    "chain_id": chain_id,
+                    "launch": campaign.to_json(tip_height, now_ts, contributor.as_deref())
+                }),
+            )
+        }
+
+        "eqx_getLaunches" | "eqx_listLaunches" | "eqx_listFairLaunches" => {
+            let status_filter = get_str_param(params, &["status"], Some(0))
+                .map(|s| s.trim().to_ascii_uppercase());
+            let mut active_count: usize = 0;
+            let mut completed_count: usize = 0;
+            let mut total_raised_teqx_atomic: u128 = 0;
+            let mut total_raised_tusdt_atomic: u128 = 0;
+
+            let launches: Vec<Value> = st
+                .launchpad
+                .launches
+                .values()
+                .filter(|c| {
+                    let st_str = c.status(tip_height, now_ts).as_str();
+                    status_filter
+                        .as_ref()
+                        .map(|f| st_str == f.as_str())
+                        .unwrap_or(true)
+                })
+                .map(|c| {
+                    let status = c.status(tip_height, now_ts);
+                    match status {
+                        crate::launchpad::LaunchStatus::Active
+                        | crate::launchpad::LaunchStatus::Upcoming => {
+                            active_count += 1;
+                        }
+                        crate::launchpad::LaunchStatus::Succeeded
+                        | crate::launchpad::LaunchStatus::Finalized => {
+                            completed_count += 1;
+                        }
+                        crate::launchpad::LaunchStatus::Failed
+                        | crate::launchpad::LaunchStatus::Cancelled => {}
+                    }
+                    if c.quote_asset == "tUSDT" {
+                        total_raised_tusdt_atomic =
+                            total_raised_tusdt_atomic.saturating_add(c.total_raised_atomic);
+                    } else {
+                        total_raised_teqx_atomic =
+                            total_raised_teqx_atomic.saturating_add(c.total_raised_atomic);
+                    }
+                    c.to_json(tip_height, now_ts, None)
+                })
+                .collect();
+            ok_resp(
+                id,
+                json!({
+                    "chain_id": chain_id,
+                    "network": network,
+                    "count": launches.len(),
+                    "active_count": active_count,
+                    "completed_count": completed_count,
+                    "total_raised_teqx_atomic": total_raised_teqx_atomic.to_string(),
+                    "total_raised_tusdt_atomic": total_raised_tusdt_atomic.to_string(),
+                    "launches": launches
+                }),
+            )
+        }
+
+        _ => err_resp(id, -32601, format!("Method not found: {}", method)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use equinox_consensus::ATOMIC_UNITS_PER_EQX;
+    use equinox_crypto::address::{encode_address_for_network, AddressNetwork};
+    use equinox_crypto::signer::SecretSeed;
+
+    use crate::rpc_http::route_http_request;
+    use crate::runtime::{NetworkMode, NodeState, PeerBroadcaster, SharedNode};
+
+    fn test_node(label: &str) -> (SharedNode, Arc<PeerBroadcaster>, std::path::PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let wal = env::temp_dir().join(format!("eqx_rpc_defi_{}_{}.wal", label, nanos));
+        let state = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        (Arc::new(Mutex::new(state)), PeerBroadcaster::new(), wal)
+    }
+
+    fn cleanup(wal: &std::path::Path) {
+        let _ = fs::remove_file(wal);
+        let _ = fs::remove_file(wal.with_extension("blocks"));
+    }
+
+    fn call_rpc(node: &SharedNode, bc: &Arc<PeerBroadcaster>, payload: Value) -> Value {
+        let body = payload.to_string();
+        let (_, resp_str, _) = route_http_request(
+            "POST / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            body.as_bytes(),
+            node,
+            bc,
+        );
+        serde_json::from_str(&resp_str).unwrap()
+    }
+
+    fn testnet_addr() -> String {
+        let seed = SecretSeed::generate();
+        encode_address_for_network(&seed.public_key_bytes(), AddressNetwork::Testnet)
+    }
+
+    #[test]
+    fn test_dynamic_fee_tiers_3_30_90_three_way_split_and_5pct_circuit_breaker() {
+        let (node, bc, wal) = test_node("fee_tiers_split");
+
+        // 1. Verify the 3 supported tiers (3, 30, 90 bps) & 3-way split metadata
+        let tiers = call_rpc(
+            &node,
+            &bc,
+            json!({"jsonrpc":"2.0","method":"eqx_getFeeTiers","params":{},"id":1}),
+        );
+        assert_eq!(tiers["result"]["chain_id"], 9333);
+        let supported = tiers["result"]["supported_tiers"].as_array().unwrap();
+        assert_eq!(supported.len(), 3);
+        assert_eq!(supported[0]["fee_bps"], 3);
+        assert_eq!(supported[1]["fee_bps"], 30);
+        assert_eq!(supported[2]["fee_bps"], 90);
+        assert_eq!(tiers["result"]["proportional_split"]["lp_reserve_bps"], 5000);
+        assert_eq!(tiers["result"]["proportional_split"]["builder_bps"], 3333);
+        assert_eq!(
+            tiers["result"]["proportional_split"]["founder_treasury_bps"],
+            1667
+        );
+
+        // 2. Reject unsupported fee tier (e.g., 15 bps)
+        let bad_tier = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_setPoolFeeTier",
+                "params":{"pool_id":"EQX_USDT","base_fee_bps":15},
+                "id":2
+            }),
+        );
+        assert!(bad_tier["error"].is_object());
+
+        // 3. Execute swap at standard 30 bps and verify exact 50% / 33.33% / 16.67% 3-way split
+        let trader = testnet_addr();
+        let amt_in = 1_000 * ATOMIC_UNITS_PER_EQX;
+        let swap_res = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_executeSwap",
+                "params":{
+                    "pool_id":"EQX_USDT",
+                    "input_token":"EQX",
+                    "amount_in_atomic": amt_in.to_string(),
+                    "min_output_atomic": 1,
+                    "hook_id": "standard",
+                    "trader": trader
+                },
+                "id":3
+            }),
+        );
+        assert_eq!(swap_res["result"]["ok"], true);
+        assert_eq!(swap_res["result"]["effective_fee_bps"], 30);
+        let total_fee: u128 = swap_res["result"]["total_fee_atomic"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let lp_fee: u128 = swap_res["result"]["fee_split"]["lp_fee_atomic"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let builder_fee: u128 = swap_res["result"]["fee_split"]["builder_fee_atomic"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let founder_fee: u128 = swap_res["result"]["fee_split"]["founder_fee_atomic"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(lp_fee + builder_fee + founder_fee, total_fee);
+        assert_eq!(lp_fee, total_fee * 5000 / 10_000);
+        assert_eq!(builder_fee, total_fee * 3333 / 10_000);
+        assert_eq!(founder_fee, total_fee - lp_fee - builder_fee);
+
+        // 4. Anti-Whale 5% Circuit Breaker rejects draining > 5% of pool reserve
+        let whale_swap = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_executeSwap",
+                "params":{
+                    "pool_id":"EQX_USDT",
+                    "input_token":"EQX",
+                    "amount_in_atomic": (15_000 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "min_output_atomic": 1,
+                    "hook_id": "standard",
+                    "trader": trader
+                },
+                "id":4
+            }),
+        );
+        assert!(whale_swap["error"].is_object());
+        assert!(whale_swap["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("5% of pool reserve"));
+
+        // 5. Switch tier to stable (3 bps) and high_volatility (90 bps)
+        let set_stable = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_setPoolFeeTier",
+                "params":{"pool_id":"EQX_USDT","tier":"stable","dynamic_enabled":false},
+                "id":5
+            }),
+        );
+        assert_eq!(
+            set_stable["result"]["pool"]["fee_tier"]["effective_fee_bps"],
+            3
+        );
+        let set_hv = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_setPoolFeeTier",
+                "params":{"pool_id":"EQX_USDT","base_fee_bps":90,"dynamic_enabled":true},
+                "id":6
+            }),
+        );
+        assert_eq!(
+            set_hv["result"]["pool"]["fee_tier"]["effective_fee_bps"],
+            90
+        );
+
+        // 6. Verify eqx_getSwapQuote accepts fee_tier_bps (3, 30, 90) and hook_id
+        let quote_stable = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_getSwapQuote",
+                "params":{
+                    "pool_id":"EQX_USDT",
+                    "input_token":"EQX",
+                    "amount_in_atomic": (100 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "fee_tier_bps": 3,
+                    "hook_id":"standard"
+                },
+                "id":7
+            }),
+        );
+        assert_eq!(quote_stable["result"]["allowed"], true);
+        assert_eq!(quote_stable["result"]["effective_fee_bps"], 3);
+
+        cleanup(&wal);
+    }
+
+    #[test]
+    fn test_programmable_swap_hooks_builtin_custom_and_liquidity_rpcs() {
+        let (node, bc, wal) = test_node("swap_hooks");
+        let trader = testnet_addr();
+        let lp_provider = testnet_addr();
+
+        // 1. Test "anti_whale_2pct" hook: blocks trade with > 2% price impact, allows <= 2%
+        let sim_over_2pct = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_getDexQuote",
+                "params":{
+                    "pool_id":"EQX_USDT",
+                    "input_token":"EQX",
+                    "amount_in_atomic": (2_000 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "hook_id":"anti_whale_2pct",
+                    "trader": trader
+                },
+                "id":1
+            }),
+        );
+        assert_eq!(sim_over_2pct["result"]["allowed"], false);
+        assert!(sim_over_2pct["result"]["revert_reason"]
+            .as_str()
+            .unwrap()
+            .contains("anti_whale_2pct"));
+
+        let exec_under_2pct = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_executeSwap",
+                "params":{
+                    "pool_id":"EQX_USDT",
+                    "input_token":"EQX",
+                    "amount_in_atomic": (500 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "min_output_atomic": 1,
+                    "hook_id":"anti_whale_2pct",
+                    "trader": trader
+                },
+                "id":2
+            }),
+        );
+        assert_eq!(exec_under_2pct["result"]["ok"], true);
+        assert_eq!(exec_under_2pct["result"]["hook_id"], "anti_whale_2pct");
+
+        // 2. Test "auto_dca" hook flag & execution counter
+        let dca_res = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_executeSwap",
+                "params":{
+                    "pool_id":"EQX_USDT",
+                    "input_token":"EQX",
+                    "amount_in_atomic": (50 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "min_output_atomic": 1,
+                    "hook_id":"auto_dca",
+                    "trader": trader
+                },
+                "id":3
+            }),
+        );
+        assert_eq!(dca_res["result"]["ok"], true);
+        assert_eq!(dca_res["result"]["auto_dca"], true);
+        assert_eq!(dca_res["result"]["auto_dca_count"], 1);
+
+        // 3. Test custom "@builder.eqx" hook handle (both ad-hoc and registered with custom rules)
+        let reg_builder = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_registerSwapHook",
+                "params":{
+                    "name":"Builder VIP Rebate",
+                    "pool_id":"EQX_USDT",
+                    "hook_id":"@builder.eqx",
+                    "owner": lp_provider,
+                    "phase":"both",
+                    "rules":[
+                        { "type": "protocol_cashback_bps", "rebate_bps": 1500 },
+                        { "type": "emit_event", "tag": "builder_routed" }
+                    ]
+                },
+                "id":4
+            }),
+        );
+        assert_eq!(reg_builder["result"]["ok"], true);
+        assert_eq!(reg_builder["result"]["hook"]["hook_id"], "@builder.eqx");
+
+        let builder_swap = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_executeSwap",
+                "params":{
+                    "pool_id":"EQX_USDT",
+                    "input_token":"EQX",
+                    "amount_in_atomic": (100 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "min_output_atomic": 1,
+                    "hook_id":"@builder.eqx",
+                    "trader": trader
+                },
+                "id":5
+            }),
+        );
+        assert_eq!(builder_swap["result"]["ok"], true);
+        assert_eq!(builder_swap["result"]["hook_id"], "@builder.eqx");
+        assert!(
+            builder_swap["result"]["rebate_atomic"]
+                .as_str()
+                .unwrap()
+                .parse::<u128>()
+                .unwrap()
+                > 0
+        );
+
+        // 4. Test eqx_addLiquidity and eqx_removeLiquidity
+        let add_lp = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_addLiquidity",
+                "params":{
+                    "pool_id":"EQX_USDT",
+                    "provider": lp_provider,
+                    "amount_a_atomic": (1_000 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "amount_b_atomic": (500 * ATOMIC_UNITS_PER_EQX).to_string()
+                },
+                "id":6
+            }),
+        );
+        assert_eq!(add_lp["result"]["ok"], true);
+        let minted_shares = add_lp["result"]["minted_lp_shares"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Verify eqx_getPoolInfo and eqx_listPools report provider LP balance when queried
+        let pool_info_lp = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_getPoolInfo",
+                "params":{"pool_id":"EQX_USDT","provider": lp_provider},
+                "id":61
+            }),
+        );
+        assert_eq!(pool_info_lp["result"]["provider_lp_shares_atomic"], minted_shares);
+        assert_eq!(pool_info_lp["result"]["provider_lp_locked"], false);
+
+        let rm_lp = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_removeLiquidity",
+                "params":{
+                    "pool_id":"EQX_USDT",
+                    "provider": lp_provider,
+                    "lp_shares_atomic": minted_shares
+                },
+                "id":7
+            }),
+        );
+        assert_eq!(rm_lp["result"]["ok"], true);
+
+        cleanup(&wal);
+    }
+
+    #[test]
+    fn test_fair_launchpad_custom_auction_30d_vesting_and_instant_community() {
+        let (node, bc, wal) = test_node("launchpad_modes");
+        let creator = testnet_addr();
+        let alice = testnet_addr();
+        let bob = testnet_addr();
+
+        // 1. Mode A: custom_fair_auction with wallet max_buy_cap & 30-day vesting lock
+        let auction = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_createLaunch",
+                "params":{
+                    "mode":"custom_fair_auction",
+                    "name":"Equinox AI Auction",
+                    "symbol":"EQAI",
+                    "creator": creator,
+                    "total_supply_atomic": (1_000_000 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "sale_allocation_atomic": (700_000 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "lp_allocation_atomic": (300_000 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "soft_cap_eqx_atomic": (100 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "hard_cap_eqx_atomic": (300 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "min_contribution_atomic": (10 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "max_buy_cap_atomic": (200 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "duration_secs": 3600,
+                    "lp_lock_blocks": 250
+                },
+                "id":1
+            }),
+        );
+        assert_eq!(auction["result"]["ok"], true);
+        assert_eq!(auction["result"]["launch"]["mode"], "custom_fair_auction");
+        assert_eq!(
+            auction["result"]["launch"]["fair_launch_invariants"]["vesting_lock_secs"],
+            VESTING_LOCK_30_DAYS_SECS
+        );
+        let lid_auction = auction["result"]["launch"]["launch_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Exceeding wallet max_buy_cap_atomic rejected
+        let over_cap = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_buyLaunch",
+                "params":{"launch_id": lid_auction, "contributor": alice, "amount_atomic": (250 * ATOMIC_UNITS_PER_EQX).to_string()},
+                "id":2
+            }),
+        );
+        assert!(over_cap["error"].is_object());
+
+        // Reach hard cap via eqx_contributeLaunch -> automatically seeds 0.90% (90 bps) AMM pool
+        let c_alice = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_contributeLaunch",
+                "params":{"launch_id": lid_auction, "contributor": alice, "amount_atomic": (200 * ATOMIC_UNITS_PER_EQX).to_string()},
+                "id":3
+            }),
+        );
+        assert_eq!(c_alice["result"]["auto_seeded_pool"], false);
+        assert_eq!(c_alice["result"]["status"], "ACTIVE");
+
+        let fin = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_contributeLaunch",
+                "params":{"launch_id": lid_auction, "contributor": bob, "amount_atomic": (100 * ATOMIC_UNITS_PER_EQX).to_string()},
+                "id":4
+            }),
+        );
+        assert_eq!(fin["result"]["ok"], true);
+        assert_eq!(fin["result"]["auto_seeded_pool"], true);
+        assert_eq!(fin["result"]["status"], "FINALIZED");
+        assert_eq!(fin["result"]["pool"]["pool_id"], "EQAI_EQX");
+        assert_eq!(fin["result"]["pool"]["fee_tier"]["base_fee_bps"], 90);
+
+        let info_auction = call_rpc(
+            &node,
+            &bc,
+            json!({"jsonrpc":"2.0","method":"eqx_getLaunchInfo","params":{"launch_id": lid_auction},"id":5}),
+        );
+        let unlock_ts = info_auction["result"]["launch"]["vesting_unlock_timestamp"]
+            .as_u64()
+            .unwrap();
+
+        // 30-day vesting lock blocks immediate claim, allows claim after 30 days
+        let early_claim = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_claimLaunchTokens",
+                "params":{"launch_id": lid_auction, "contributor": bob},
+                "id":6
+            }),
+        );
+        assert!(early_claim["error"].is_object());
+        assert!(early_claim["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("30-day vesting lock"));
+
+        let unlocked_claim = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_claimLaunchTokens",
+                "params":{"launch_id": lid_auction, "contributor": bob, "current_timestamp": unlock_ts},
+                "id":7
+            }),
+        );
+        assert_eq!(unlocked_claim["result"]["ok"], true);
+
+        // 2. Mode B: instant_community with creator_fee_bps & builder_fee_bps + auto LP lock
+        let instant = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_createLaunch",
+                "params":{
+                    "mode":"instant_community",
+                    "name":"Equinox Meme",
+                    "symbol":"EQMX",
+                    "creator": creator,
+                    "total_supply_atomic": (1_000_000 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "lp_allocation_atomic": (1_000_000 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "initial_eqx_liquidity_atomic": (500 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "creator_fee_bps": 50,
+                    "builder_fee_bps": 25,
+                    "lp_lock_blocks": 500
+                },
+                "id":8
+            }),
+        );
+        assert_eq!(instant["result"]["ok"], true);
+        assert_eq!(instant["result"]["launch"]["mode"], "instant_community");
+        assert_eq!(instant["result"]["launch"]["status"], "FINALIZED");
+        assert_eq!(instant["result"]["launch"]["fees"]["creator_fee_bps"], 50);
+        assert_eq!(instant["result"]["launch"]["fees"]["builder_fee_bps"], 25);
+        assert_eq!(instant["result"]["pool"]["pool_id"], "EQMX_EQX");
+        assert_eq!(
+            instant["result"]["pool"]["fee_tier"]["base_fee_bps"],
+            90
+        );
+
+        let lock_holder = instant["result"]["launch"]["lp_lock_holder"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let locked_withdraw = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_removeLiquidity",
+                "params":{"pool_id":"EQMX_EQX","provider":lock_holder,"lp_shares_atomic":"1000"},
+                "id":9
+            }),
+        );
+        assert!(locked_withdraw["error"].is_object());
+        assert!(locked_withdraw["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("locked until block"));
+
+        // 3. Query launch info via eqx_getLaunchInfo and list all launches via eqx_getLaunches
+        let lid_instant = instant["result"]["launch"]["launch_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let info = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_getLaunchInfo",
+                "params":{"launch_id": lid_instant},
+                "id":10
+            }),
+        );
+        assert_eq!(info["result"]["launch"]["symbol"], "EQMX");
+
+        // Also create an active tUSDT-denominated launch to verify eqx_getLaunches aggregates both running & completed
+        call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_createLaunch",
+                "params":{
+                    "mode":"custom_fair_auction",
+                    "quote_asset":"tUSDT",
+                    "name":"Equinox Stable Launch",
+                    "symbol":"EQST",
+                    "creator": creator,
+                    "total_supply_atomic": (500_000 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "sale_allocation_atomic": (350_000 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "lp_allocation_atomic": (150_000 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "soft_cap_eqx_atomic": (100 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "hard_cap_eqx_atomic": (400 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "max_buy_cap_atomic": (200 * ATOMIC_UNITS_PER_EQX).to_string()
+                },
+                "id":11
+            }),
+        );
+        let launches_list = call_rpc(
+            &node,
+            &bc,
+            json!({"jsonrpc":"2.0","method":"eqx_getLaunches","params":{},"id":12}),
+        );
+        assert_eq!(launches_list["result"]["count"], 3);
+        assert_eq!(launches_list["result"]["active_count"], 1);
+        assert_eq!(launches_list["result"]["completed_count"], 2);
+        assert_eq!(
+            launches_list["result"]["total_raised_teqx_atomic"],
+            (800 * ATOMIC_UNITS_PER_EQX).to_string()
+        );
+
+        cleanup(&wal);
+    }
+
+    #[test]
+    fn test_testnet_9333_only_guard_blocks_non_testnet_mode() {
+        let (node, bc, wal) = test_node("guard_mode");
+        {
+            let mut st = node.lock().unwrap();
+            st.mode = NetworkMode::Mainnet;
+            assert!(!st.is_testnet_9333());
+        }
+
+        for method in [
+            "eqx_getFeeTiers",
+            "eqx_setPoolFeeTier",
+            "eqx_addLiquidity",
+            "eqx_removeLiquidity",
+            "eqx_registerSwapHook",
+            "eqx_executeSwap",
+            "eqx_createLaunch",
+            "eqx_contributeLaunch",
+            "eqx_getLaunches",
+            "eqx_buyLaunch",
+            "eqx_getLaunchInfo",
+        ] {
+            let res = call_rpc(
+                &node,
+                &bc,
+                json!({"jsonrpc":"2.0","method":method,"params":{},"id":99}),
+            );
+            assert_eq!(
+                res["error"]["code"], -32601,
+                "method {} should be disabled outside Testnet",
+                method
+            );
+        }
+
+        cleanup(&wal);
+    }
+}

@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:equinox_super_wallet/eqx_multichain_vault.dart';
 import 'package:equinox_super_wallet/services/eqx_ed25519.dart';
 import 'package:equinox_super_wallet/services/equinox_rpc_service.dart';
@@ -291,5 +293,152 @@ void main() {
         'eqx_faucet',
       ],
     );
+  });
+
+  test(
+      'sendEquinoxTransfer fetches eqx_getUtxos, signs v2 raw tx with change, and broadcasts via eqx_sendRawTransaction',
+      () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const storageChannel =
+        MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
+    final storedValues = <String, String>{};
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(storageChannel, (call) async {
+      final args = call.arguments as Map<Object?, Object?>?;
+      final key = args?['key'] as String?;
+      switch (call.method) {
+        case 'read':
+          return key == null ? null : storedValues[key];
+        case 'write':
+          if (key != null) {
+            storedValues[key] = args?['value'] as String? ?? '';
+          }
+          return null;
+        case 'delete':
+          if (key != null) storedValues.remove(key);
+          return null;
+        default:
+          return null;
+      }
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(storageChannel, null);
+      EqxMultiChainVault.lockVault();
+    });
+
+    await EqxMultiChainVault.createVault(
+      mnemonic: testMnemonic,
+      password: 'correct-horse-battery',
+    );
+    final senderKp = await EqxMultiChainVault.deriveEqxSigningKeyPair(
+      testMnemonic,
+      networkConfig: EquinoxNetworkConfig.testnet,
+    );
+    final recipientAddrs = await EqxMultiChainVault.deriveAddresses(
+      'zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong',
+      networkConfig: EquinoxNetworkConfig.testnet,
+    );
+    final senderH160 = EqxMultiChainVault.decodeEquinoxAddressHash160(
+      senderKp.address,
+      networkConfig: EquinoxNetworkConfig.testnet,
+    );
+    final stdH160 = EqxMultiChainVault.decodeEquinoxAddressHash160(
+      EqxMultiChainVault.deriveStandardEqxAddress(senderKp.publicKey),
+      networkConfig: EquinoxNetworkConfig.testnet,
+    );
+    expect(senderH160, stdH160);
+
+    final methods = <String>[];
+    String? capturedRawHex;
+    final mockClient = MockClient((req) async {
+      final decoded = jsonDecode(req.body) as Map<String, dynamic>;
+      final method = decoded['method'] as String;
+      methods.add(method);
+      if (method == 'eqx_getUtxos') {
+        expect((decoded['params'] as List).first, senderKp.address);
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': [
+              {
+                'txid':
+                    '1111111111111111111111111111111111111111111111111111111111111111',
+                'vout': 0,
+                'value_atomic': '1000000000',
+              },
+              {
+                'txid':
+                    '2222222222222222222222222222222222222222222222222222222222222222',
+                'vout': 1,
+                'value_atomic': '1000000000',
+              },
+            ],
+          }),
+          200,
+        );
+      }
+      if (method == 'eqx_getFeeEstimate') {
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': {
+              'standard_fee_atomic': 1000,
+              'fast_fee_atomic': 2000,
+              'min_relay_fee_atomic': 1000,
+            },
+          }),
+          200,
+        );
+      }
+      if (method == 'eqx_sendRawTransaction') {
+        capturedRawHex = (decoded['params'] as List).first as String;
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': {
+              'status': 'accepted_in_mempool',
+              'txid':
+                  'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+              'fee_atomic': 1000,
+            },
+          }),
+          200,
+        );
+      }
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': decoded['id'],
+          'error': {'code': -32601, 'message': 'Method not found'},
+        }),
+        200,
+      );
+    });
+
+    final rpc = EquinoxRpcService(
+      networkConfig: EquinoxNetworkConfig.testnet,
+      httpClient: mockClient,
+    );
+    final sendRes = await rpc.sendEquinoxTransfer(
+      recipientAddressOrHandle: recipientAddrs.eqxAddress,
+      amountAtomic: BigInt.from(1500000000), // 15.0 tEQX
+    );
+
+    expect(methods, ['eqx_getUtxos', 'eqx_getFeeEstimate', 'eqx_sendRawTransaction']);
+    expect(
+      sendRes.txid,
+      'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+    );
+    expect(sendRes.feeAtomic, BigInt.from(1000));
+    expect(sendRes.sentAtomic, BigInt.from(1500000000));
+    expect(sendRes.changeAtomic, BigInt.from(499999000));
+    expect(sendRes.changeAddress, senderKp.address);
+    expect(capturedRawHex, startsWith('0x02'));
+    // 2 inputs * 133 + 2 outputs * 38 + 13 header/counts = 355 bytes => 712 hex chars + '0x'
+    expect(capturedRawHex!.length, 2 + (355 * 2));
   });
 }

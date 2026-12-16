@@ -7,6 +7,7 @@ import 'package:forui/forui.dart';
 import 'eqx_auth_screen.dart';
 import 'eqx_clean_merchant_tab.dart';
 import 'eqx_clean_wallet_tab.dart';
+import 'eqx_easy_pay_sheet.dart';
 import 'eqx_i18n.dart';
 import 'eqx_launchpad_tab.dart';
 import 'eqx_live_market.dart';
@@ -16,8 +17,10 @@ import 'eqx_multichain_vault.dart';
 import 'eqx_v2_rpc_sheet.dart';
 import 'services/dapp_request_service.dart';
 import 'services/biometric_service.dart';
+import 'services/equinox_intent_service.dart';
 import 'services/eqx_web_helper.dart';
 import 'services/network_controller.dart';
+import 'services/social_auth_service.dart';
 import 'services/theme_controller.dart';
 import 'widgets/network_switcher_pill.dart';
 
@@ -73,11 +76,17 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await ThemeController.initialize();
   await NetworkController.instance.initialize();
+  await EquinoxDeepLinkController.instance.initialize();
   runApp(const EquinoxSuperWalletApp());
 }
 
 class EquinoxSuperWalletApp extends StatelessWidget {
-  const EquinoxSuperWalletApp({super.key});
+  const EquinoxSuperWalletApp({
+    super.key,
+    this.socialAuthService = const SocialAuthService(),
+  });
+
+  final SocialAuthService socialAuthService;
 
   @override
   Widget build(BuildContext context) {
@@ -172,7 +181,21 @@ class EquinoxSuperWalletApp extends StatelessWidget {
               child: child ?? const SizedBox.shrink(),
             );
           },
-          home: const _EqxRootGate(),
+          onGenerateRoute: (settings) {
+            final name = settings.name;
+            if (name != null && EquinoxDeepLinkParser.isEquinoxDeepLink(name)) {
+              unawaited(
+                EquinoxDeepLinkController.instance
+                    .handleUriString(name)
+                    .catchError((_) => throw StateError('Ignored invalid link')),
+              );
+            }
+            return MaterialPageRoute<void>(
+              builder: (_) =>
+                  _EqxRootGate(socialAuthService: socialAuthService),
+            );
+          },
+          home: _EqxRootGate(socialAuthService: socialAuthService),
         );
       },
     );
@@ -180,19 +203,46 @@ class EquinoxSuperWalletApp extends StatelessWidget {
 }
 
 class _EqxRootGate extends StatefulWidget {
-  const _EqxRootGate();
+  const _EqxRootGate({this.socialAuthService = const SocialAuthService()});
+
+  final SocialAuthService socialAuthService;
 
   @override
   State<_EqxRootGate> createState() => _EqxRootGateState();
 }
 
-class _EqxRootGateState extends State<_EqxRootGate> {
+class _EqxRootGateState extends State<_EqxRootGate>
+    with WidgetsBindingObserver {
   bool _unlocked = false;
   bool _showWelcome = false;
   int _initialShellTab = 0;
   bool _dappPromptHandled = false;
   String _vaultName = 'Main Vault';
   String _vaultAddress = '';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  Future<bool> didPushRouteInformation(RouteInformation routeInformation) async {
+    final raw = routeInformation.uri.toString();
+    if (EquinoxDeepLinkParser.isEquinoxDeepLink(raw)) {
+      try {
+        await EquinoxDeepLinkController.instance.handleUriString(raw);
+      } catch (_) {}
+      return true;
+    }
+    return false;
+  }
 
   void _onAuthenticated(String name, String address) {
     if (!EqxMultiChainVault.isUnlocked) {
@@ -207,11 +257,13 @@ class _EqxRootGateState extends State<_EqxRootGate> {
       return;
     }
     final isDappRequest = Uri.base.queryParameters['dappRequest'] == 'true';
+    final hasDeepLink =
+        EquinoxDeepLinkController.instance.pendingIntent != null;
     setState(() {
       _vaultName = name;
       _vaultAddress = address;
       _unlocked = true;
-      _showWelcome = !isDappRequest;
+      _showWelcome = !isDappRequest && !hasDeepLink;
       _initialShellTab = 0;
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -367,6 +419,7 @@ class _EqxRootGateState extends State<_EqxRootGate> {
     if (!_unlocked) {
       return EqxAuthScreen(
         onAuthenticated: _onAuthenticated,
+        socialAuthService: widget.socialAuthService,
       );
     }
     if (_showWelcome) {
@@ -642,6 +695,7 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
   static const double _desktopPinnedBreakpoint = 1024;
 
   late int _index;
+  late final List<Widget> _pages;
   bool _hasInitializedSidebar = false;
   bool _userUnpinnedDesktop = false;
   bool _sidebarOpen = false;
@@ -651,7 +705,17 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
   @override
   void initState() {
     super.initState();
+    _pages = [
+      EqxCleanWalletTab(onOpenSwapIntent: _handleParsedIntent),
+      const EqxSwapScreen(),
+      const EqxLiveMarketTab(),
+      const EqxLaunchpadTab(),
+    ];
     _index = widget.initialIndex.clamp(0, _pages.length - 1);
+    EquinoxDeepLinkController.instance.addListener(_onDeepLinkQueued);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _consumePendingDeepLink();
+    });
   }
 
   @override
@@ -677,13 +741,6 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
     }
   }
 
-  static const List<Widget> _pages = [
-    EqxCleanWalletTab(),
-    EqxSwapScreen(),
-    EqxLiveMarketTab(),
-    EqxLaunchpadTab(),
-  ];
-
   static const List<String> _pageTitles = [
     'Dashboard',
     'Swap',
@@ -691,8 +748,46 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
     'Launchpad',
   ];
 
+  void _onDeepLinkQueued() {
+    if (!mounted) return;
+    _consumePendingDeepLink();
+  }
+
+  void _consumePendingDeepLink() {
+    final pending = EquinoxDeepLinkController.instance.consumePendingIntent();
+    if (pending != null) {
+      _handleParsedIntent(pending);
+    }
+  }
+
+  void _handleParsedIntent(EquinoxParsedIntent intent) {
+    if (!mounted) return;
+    if (intent.kind == EquinoxIntentKind.swap) {
+      EquinoxIntentController.instance.queueSwapPrefill(intent);
+      _selectPage(1);
+      return;
+    }
+
+    _selectPage(0);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => EqxEasyPaySheet(
+        initialAsset: intent.asset,
+        initialAmount: intent.amountText,
+        initialRecipient: intent.recipient,
+        initialNote: intent.memo,
+        intentSourceLabel: intent.source == EquinoxIntentSource.deepLink
+            ? 'equinox://pay Deep Link'
+            : 'AI Intent Command',
+      ),
+    );
+  }
+
   @override
   void dispose() {
+    EquinoxDeepLinkController.instance.removeListener(_onDeepLinkQueued);
     _hoverCloseTimer?.cancel();
     super.dispose();
   }

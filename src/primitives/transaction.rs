@@ -9,6 +9,10 @@ use crate::crypto::keys::{
     verify_batch_parallel, verify_signature, KeyPair, PublicKeyBytes, SignatureBytes,
     SignatureVerificationTask,
 };
+use crate::crypto::pq_shield::{
+    verify_hybrid_signatures, verify_mldsa44, HybridKeyPair, MlDsa44KeyPair, SessionKeyGrant,
+    ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES,
+};
 use crate::state::outpoint::OutPoint;
 use crate::wallet::address::{is_valid_address, is_valid_address_for_network};
 use serde::{Deserialize, Serialize};
@@ -422,5 +426,300 @@ mod tests {
         assert_eq!(cb_h2.block_height, Some(2));
         assert_ne!(cb_h1.signing_message(), cb_h2.signing_message());
         assert_ne!(cb_h1.txid(), cb_h2.txid());
+    }
+}
+
+pub const TX_VERSION_V3: u32 = 3;
+const TX_V3_SIGNING_DOMAIN: &[u8] = b"EQX_MAINNET_TX_SIGNING_V3";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HybridProofV3 {
+    PqHybrid {
+        ed25519_pubkey: PublicKeyBytes,
+        #[serde(with = "sig64_serde")]
+        ed25519_signature: SignatureBytes,
+        mldsa44_pubkey: Vec<u8>,
+        mldsa44_signature: Vec<u8>,
+    },
+    SessionSpend {
+        grant: SessionKeyGrant,
+        #[serde(with = "sig64_serde")]
+        agent_signature: SignatureBytes,
+        mldsa44_pubkey: Vec<u8>,
+        mldsa44_signature: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HybridInputV3 {
+    pub prev_out: OutPoint,
+    pub proof: HybridProofV3,
+}
+
+impl HybridInputV3 {
+    pub fn key_image(&self) -> Hash256 {
+        let pk_bytes = match &self.proof {
+            HybridProofV3::PqHybrid { ed25519_pubkey, .. } => *ed25519_pubkey,
+            HybridProofV3::SessionSpend { grant, .. } => grant.owner_pubkey,
+        };
+        let mut buf = Vec::with_capacity(68);
+        buf.extend_from_slice(&self.prev_out.txid);
+        buf.extend_from_slice(&self.prev_out.vout.to_le_bytes());
+        buf.extend_from_slice(&pk_bytes);
+        sha256d_tagged(KEY_IMAGE_DOMAIN, &buf)
+    }
+
+    pub fn owner_ed25519_pubkey(&self) -> PublicKeyBytes {
+        match &self.proof {
+            HybridProofV3::PqHybrid { ed25519_pubkey, .. } => *ed25519_pubkey,
+            HybridProofV3::SessionSpend { grant, .. } => grant.owner_pubkey,
+        }
+    }
+}
+
+/// Post-Quantum Hybrid Transaction v3 combining Ed25519 + pure-Rust NIST ML-DSA-44 (`fips204`)
+/// and optional deterministic AI agent `SessionKeyGrant` delegation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HybridTransactionV3 {
+    pub version: u32,
+    pub chain_id: u64,
+    pub inputs: Vec<HybridInputV3>,
+    pub outputs: Vec<TxOutput>,
+    pub timestamp: u64,
+    pub fee: u64,
+}
+
+impl HybridTransactionV3 {
+    pub fn signing_message_from_parts(
+        chain_id: u64,
+        outpoints: &[OutPoint],
+        outputs: &[TxOutput],
+        timestamp: u64,
+        fee: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(TX_V3_SIGNING_DOMAIN);
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        buf.extend_from_slice(&TX_VERSION_V3.to_le_bytes());
+        buf.extend_from_slice(&timestamp.to_le_bytes());
+        buf.extend_from_slice(&fee.to_le_bytes());
+        buf.extend_from_slice(&(outpoints.len() as u32).to_le_bytes());
+        for op in outpoints {
+            buf.extend_from_slice(&op.txid);
+            buf.extend_from_slice(&op.vout.to_le_bytes());
+        }
+        buf.extend_from_slice(&(outputs.len() as u32).to_le_bytes());
+        for out in outputs {
+            buf.extend_from_slice(&out.amount.to_le_bytes());
+            buf.extend_from_slice(&out.unlock_height.to_le_bytes());
+            let addr = out.recipient_address.as_bytes();
+            buf.extend_from_slice(&(addr.len() as u32).to_le_bytes());
+            buf.extend_from_slice(addr);
+        }
+        buf
+    }
+
+    pub fn signing_message(&self) -> Vec<u8> {
+        let ops: Vec<OutPoint> = self.inputs.iter().map(|i| i.prev_out.clone()).collect();
+        Self::signing_message_from_parts(
+            self.chain_id,
+            &ops,
+            &self.outputs,
+            self.timestamp,
+            self.fee,
+        )
+    }
+
+    pub fn txid(&self) -> Hash256 {
+        let bytes = bincode::serialize(self).unwrap_or_else(|_| self.signing_message());
+        sha256d_tagged(TX_V3_SIGNING_DOMAIN, &bytes)
+    }
+
+    pub fn sign_hybrid(
+        hybrid_kp: &HybridKeyPair,
+        chain_id: u64,
+        outpoints: Vec<OutPoint>,
+        outputs: Vec<TxOutput>,
+        timestamp: u64,
+        fee: u64,
+    ) -> Result<Self, String> {
+        if outpoints.is_empty() || outputs.is_empty() {
+            return Err("v3 transaction requires inputs and outputs".to_string());
+        }
+        let msg =
+            Self::signing_message_from_parts(chain_id, &outpoints, &outputs, timestamp, fee);
+        let (ed_sig, pq_sig) = hybrid_kp.sign_hybrid(&msg)?;
+        let ed_pk = hybrid_kp.ed25519.public_key();
+        let pq_pk = hybrid_kp.mldsa44.public_key_bytes().to_vec();
+        let inputs = outpoints
+            .into_iter()
+            .map(|prev_out| HybridInputV3 {
+                prev_out,
+                proof: HybridProofV3::PqHybrid {
+                    ed25519_pubkey: ed_pk,
+                    ed25519_signature: ed_sig,
+                    mldsa44_pubkey: pq_pk.clone(),
+                    mldsa44_signature: pq_sig.clone(),
+                },
+            })
+            .collect();
+        Ok(Self {
+            version: TX_VERSION_V3,
+            chain_id,
+            inputs,
+            outputs,
+            timestamp,
+            fee,
+        })
+    }
+
+    pub fn sign_session(
+        grant: SessionKeyGrant,
+        agent_kp: &KeyPair,
+        agent_pq_kp: &MlDsa44KeyPair,
+        chain_id: u64,
+        outpoints: Vec<OutPoint>,
+        outputs: Vec<TxOutput>,
+        timestamp: u64,
+        fee: u64,
+    ) -> Result<Self, String> {
+        if outpoints.is_empty() || outputs.is_empty() {
+            return Err("v3 transaction requires inputs and outputs".to_string());
+        }
+        if agent_kp.public_key() != grant.agent_pubkey {
+            return Err("Agent Ed25519 key does not match SessionKeyGrant agent_pubkey".to_string());
+        }
+        grant.verify_owner_authorization(chain_id)?;
+        let msg =
+            Self::signing_message_from_parts(chain_id, &outpoints, &outputs, timestamp, fee);
+        let digest = sha256d_tagged(TX_V3_SIGNING_DOMAIN, &msg);
+        let agent_signature = agent_kp.sign(&digest);
+        let pq_pk = agent_pq_kp.public_key_bytes().to_vec();
+        let pq_sig = agent_pq_kp.sign_domain(TX_V3_SIGNING_DOMAIN, &msg)?;
+        let inputs = outpoints
+            .into_iter()
+            .map(|prev_out| HybridInputV3 {
+                prev_out,
+                proof: HybridProofV3::SessionSpend {
+                    grant: grant.clone(),
+                    agent_signature,
+                    mldsa44_pubkey: pq_pk.clone(),
+                    mldsa44_signature: pq_sig.clone(),
+                },
+            })
+            .collect();
+        Ok(Self {
+            version: TX_VERSION_V3,
+            chain_id,
+            inputs,
+            outputs,
+            timestamp,
+            fee,
+        })
+    }
+
+    pub fn verify_signatures_for_chain(&self, expected_chain_id: u64) -> Result<(), String> {
+        if self.version != TX_VERSION_V3 {
+            return Err(format!("Expected v3 transaction, got v{}", self.version));
+        }
+        if self.chain_id != expected_chain_id {
+            return Err("v3 transaction chain_id mismatch".to_string());
+        }
+        if self.inputs.is_empty() {
+            return Err("v3 transaction cannot be empty".to_string());
+        }
+
+        let mut seen_outpoints = HashSet::with_capacity(self.inputs.len());
+        let mut seen_key_images = HashSet::with_capacity(self.inputs.len());
+        let msg = self.signing_message();
+        let session_digest = sha256d_tagged(TX_V3_SIGNING_DOMAIN, &msg);
+
+        for inp in &self.inputs {
+            if inp.prev_out.is_null()
+                || !seen_outpoints.insert(inp.prev_out.clone())
+                || !seen_key_images.insert(inp.key_image())
+            {
+                return Err("Duplicate or null OutPoint/KeyImage in v3 transaction".to_string());
+            }
+
+            match &inp.proof {
+                HybridProofV3::PqHybrid {
+                    ed25519_pubkey,
+                    ed25519_signature,
+                    mldsa44_pubkey,
+                    mldsa44_signature,
+                } => {
+                    if mldsa44_pubkey.len() != ML_DSA_44_PK_BYTES
+                        || mldsa44_signature.len() != ML_DSA_44_SIG_BYTES
+                    {
+                        return Err("Invalid ML-DSA-44 key or signature size".to_string());
+                    }
+                    if !verify_hybrid_signatures(
+                        ed25519_pubkey,
+                        ed25519_signature,
+                        mldsa44_pubkey,
+                        mldsa44_signature,
+                        &msg,
+                    ) {
+                        return Err(
+                            "Post-Quantum Hybrid signature verification failed (Ed25519 + ML-DSA-44 required)"
+                                .to_string(),
+                        );
+                    }
+                }
+                HybridProofV3::SessionSpend {
+                    grant,
+                    agent_signature,
+                    mldsa44_pubkey,
+                    mldsa44_signature,
+                } => {
+                    grant.verify_owner_authorization(expected_chain_id)?;
+                    if !verify_signature(&grant.agent_pubkey, &session_digest, agent_signature) {
+                        return Err("Invalid SessionSpend agent Ed25519 signature".to_string());
+                    }
+                    if !verify_mldsa44(
+                        mldsa44_pubkey,
+                        TX_V3_SIGNING_DOMAIN,
+                        &msg,
+                        mldsa44_signature,
+                    ) {
+                        return Err("Invalid SessionSpend ML-DSA-44 signature".to_string());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn total_output_amount_for_network(&self, network: Option<Network>) -> Result<u64, String> {
+        if self.outputs.is_empty() {
+            return Err("v3 transaction must contain at least 1 output".to_string());
+        }
+        let mut total: u64 = 0;
+        for out in &self.outputs {
+            if out.amount == 0 || out.amount > MAX_SUPPLY {
+                return Err(format!("Invalid output amount: {}", out.amount));
+            }
+            let addr_ok = match network {
+                Some(net) => is_valid_address_for_network(&out.recipient_address, net),
+                None => is_valid_address(&out.recipient_address),
+            };
+            if !addr_ok {
+                return Err(format!("Invalid recipient address: {}", out.recipient_address));
+            }
+            total = total
+                .checked_add(out.amount)
+                .ok_or_else(|| "Output amount overflow".to_string())?;
+        }
+        if total > MAX_SUPPLY {
+            return Err("Output sum exceeds 21M MAX_SUPPLY cap".to_string());
+        }
+        if self.fee < MIN_RELAY_TX_FEE {
+            return Err(format!(
+                "v3 transaction fee ({}) below MIN_RELAY_TX_FEE ({})",
+                self.fee, MIN_RELAY_TX_FEE
+            ));
+        }
+        Ok(total)
     }
 }

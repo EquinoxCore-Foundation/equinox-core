@@ -1,14 +1,43 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:forui/forui.dart';
+import 'eqx_multichain_vault.dart';
+import 'services/equinox_dex_service.dart';
+import 'services/equinox_intent_service.dart';
+import 'services/equinox_rpc_service.dart';
 import 'services/network_controller.dart';
 import 'services/swap_aggregator_service.dart';
 import 'services/theme_controller.dart';
 import 'widgets/network_switcher_pill.dart';
+import 'widgets/swap/atomic_fee_split_bar.dart';
+import 'widgets/swap/dex_fee_tiers_panel.dart';
+import 'widgets/swap/dex_hooks_panel.dart';
+import 'widgets/swap/dex_liquidity_panel.dart';
+import 'widgets/swap/manage_liquidity_sheet.dart';
 
-/// Full-featured Multi-Coin Swap screen for the Markets/Swap tab
+enum _SwapSection { swap, feeTiers, hooks, liquidity }
+
+/// Full-featured Multi-Coin & Equinox DEX Swap module with Dynamic Fee Tiers,
+/// Programmable Swap Hooks, and Liquidity Management.
 class EqxSwapScreen extends StatefulWidget {
-  const EqxSwapScreen({super.key});
+  const EqxSwapScreen({
+    super.key,
+    this.dexService,
+    this.initialTraderAddress,
+    this.initialFromSymbol,
+    this.initialToSymbol,
+    this.initialAmount,
+    this.initialFeeTierBps,
+    this.initialHookId,
+  });
+
+  final EquinoxDexService? dexService;
+  final String? initialTraderAddress;
+  final String? initialFromSymbol;
+  final String? initialToSymbol;
+  final String? initialAmount;
+  final int? initialFeeTierBps;
+  final String? initialHookId;
 
   @override
   State<EqxSwapScreen> createState() => _EqxSwapScreenState();
@@ -18,38 +47,266 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
   SwapCoin _fromCoin = SwapAggregatorService.popularCoins[2]; // ETH
   SwapCoin _toCoin = SwapAggregatorService.popularCoins[0]; // EQX
   final TextEditingController _amountCtrl = TextEditingController(text: '1.0');
+  final TextEditingController _customHookCtrl = TextEditingController();
 
+  _SwapSection _section = _SwapSection.swap;
   SwapQuote? _quote;
+  DexSwapQuote? _dexQuote;
   bool _loading = false;
+  bool _dexBusy = false;
+  bool _dexNodeLive = false;
   String? _error;
   Timer? _debounce;
+
+  String _selectedPoolId = 'EQX_USDT';
+  int _selectedFeeTierBps = 30;
+  String _selectedHookId = 'standard';
+  double _slippagePct = 1.0;
+  String _traderAddress = '';
+
+  List<DexPoolInfo> _pools = const [];
+  DexFeeTiersSnapshot? _feeSnapshot;
+  DexHooksSnapshot? _hooksSnapshot;
+  List<DexHookLog> _hookLogs = const [];
+
+  EquinoxDexService get _dex =>
+      widget.dexService ??
+      EquinoxDexService(
+        EquinoxRpcService(networkConfig: NetworkController.instance.config),
+      );
 
   @override
   void initState() {
     super.initState();
-    if (NetworkController.instance.backgroundPollingEnabled) {
-      _fetchQuote();
+    _traderAddress = widget.initialTraderAddress?.trim() ?? '';
+    _applyInitialParams();
+    final pendingIntent = EquinoxIntentController.instance.consumeSwapPrefill();
+    if (pendingIntent != null) {
+      _applyParsedSwapIntent(pendingIntent, triggerFetch: false);
+    }
+    EquinoxIntentController.instance.addListener(_onSwapIntentQueued);
+    NetworkController.instance.addListener(_onNetworkChanged);
+    if (NetworkController.instance.backgroundPollingEnabled ||
+        widget.dexService != null) {
+      unawaited(_bootstrapDexAndQuote());
     }
   }
 
   @override
   void dispose() {
+    EquinoxIntentController.instance.removeListener(_onSwapIntentQueued);
+    NetworkController.instance.removeListener(_onNetworkChanged);
     _amountCtrl.dispose();
+    _customHookCtrl.dispose();
     _debounce?.cancel();
     _debounce = null;
     super.dispose();
   }
 
+  void _applyInitialParams() {
+    if (widget.initialFromSymbol != null &&
+        widget.initialFromSymbol!.trim().isNotEmpty) {
+      _fromCoin = _resolveCoin(widget.initialFromSymbol!);
+    }
+    if (widget.initialToSymbol != null &&
+        widget.initialToSymbol!.trim().isNotEmpty) {
+      _toCoin = _resolveCoin(widget.initialToSymbol!);
+    }
+    if (widget.initialAmount != null && widget.initialAmount!.trim().isNotEmpty) {
+      _amountCtrl.text = widget.initialAmount!.trim();
+    }
+    if (widget.initialFeeTierBps != null) {
+      _selectedFeeTierBps = widget.initialFeeTierBps!;
+    }
+    if (widget.initialHookId != null && widget.initialHookId!.trim().isNotEmpty) {
+      _applyHookChoice(widget.initialHookId!.trim());
+    }
+  }
+
+  void _onSwapIntentQueued() {
+    if (!mounted) return;
+    final intent = EquinoxIntentController.instance.consumeSwapPrefill();
+    if (intent != null) {
+      _applyParsedSwapIntent(intent, triggerFetch: true);
+    }
+  }
+
+  void _applyParsedSwapIntent(
+    EquinoxParsedIntent intent, {
+    required bool triggerFetch,
+  }) {
+    setState(() {
+      _section = _SwapSection.swap;
+      if (intent.fromToken != null && intent.fromToken!.isNotEmpty) {
+        _fromCoin = _resolveCoin(intent.fromToken!);
+      }
+      if (intent.toToken != null && intent.toToken!.isNotEmpty) {
+        _toCoin = _resolveCoin(intent.toToken!);
+      }
+      if (intent.amountText.isNotEmpty) {
+        _amountCtrl.text = intent.amountText;
+      }
+      if (intent.feeTierBps != null) {
+        _selectedFeeTierBps = intent.feeTierBps!;
+      }
+      if (intent.hookId != null && intent.hookId!.isNotEmpty) {
+        _applyHookChoice(intent.hookId!);
+      }
+      _quote = null;
+      _dexQuote = null;
+      _error = null;
+    });
+    if (triggerFetch) {
+      unawaited(_refreshDexState().then((_) => _fetchQuote()));
+    }
+  }
+
+  void _applyHookChoice(String hookId) {
+    if (hookId == 'standard' ||
+        hookId == 'anti_whale_2pct' ||
+        hookId == 'auto_dca') {
+      _selectedHookId = hookId;
+    } else if (hookId.startsWith('@')) {
+      _selectedHookId = '@handle';
+      _customHookCtrl.text = hookId;
+    } else {
+      _selectedHookId = hookId;
+    }
+  }
+
+  SwapCoin _resolveCoin(String rawSymbol) {
+    final trimmed = rawSymbol.trim();
+    if (trimmed.toLowerCase() == 'arbitrum usdt' ||
+        trimmed.toUpperCase() == 'ARB-USDT' ||
+        trimmed.toUpperCase() == 'USDT-ARB') {
+      for (final c in _availableCoins()) {
+        if (c.symbol == 'ARB-USDT') return c;
+      }
+    }
+    final normalized = EquinoxParsedIntent.normalizeToken(rawSymbol);
+    for (final c in _availableCoins()) {
+      if (c.symbol.toLowerCase() == normalized.toLowerCase()) {
+        return c;
+      }
+    }
+    return SwapCoin(
+      symbol: normalized,
+      name: normalized.startsWith('t')
+          ? 'Testnet ${normalized.substring(1)}'
+          : '$normalized Token',
+      chainHint: SwapAggregatorService.chainForSymbol(normalized),
+    );
+  }
+
+  void _onNetworkChanged() {
+    if (!mounted) return;
+    setState(() {
+      _dexQuote = null;
+      _quote = null;
+    });
+    if (NetworkController.instance.backgroundPollingEnabled ||
+        widget.dexService != null) {
+      unawaited(_bootstrapDexAndQuote());
+    }
+  }
+
+  Future<void> _bootstrapDexAndQuote() async {
+    await _resolveTraderAddress();
+    await _refreshDexState();
+    await _fetchQuote();
+  }
+
+  Future<void> _resolveTraderAddress() async {
+    if (widget.initialTraderAddress != null &&
+        widget.initialTraderAddress!.trim().isNotEmpty) {
+      _traderAddress = widget.initialTraderAddress!.trim();
+      return;
+    }
+    if (!EqxMultiChainVault.isUnlocked) return;
+    try {
+      final seed = await EqxMultiChainVault.requireUnlockedSeed();
+      final kp = await EqxMultiChainVault.deriveEqxSigningKeyPair(
+        seed,
+        networkConfig: NetworkController.instance.config,
+      );
+      if (mounted) {
+        setState(() => _traderAddress = kp.address);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _refreshDexState() async {
+    final isTestnet = NetworkController.instance.config.isTestnet ||
+        widget.dexService != null;
+    if (!isTestnet) {
+      if (mounted) {
+        setState(() {
+          _dexNodeLive = false;
+          _pools = const [];
+          _feeSnapshot = null;
+          _hooksSnapshot = null;
+          _hookLogs = const [];
+        });
+      }
+      return;
+    }
+
+    try {
+      final provider = _traderAddress.isEmpty ? null : _traderAddress;
+      final pools = await _dex.listPools(provider: provider);
+      final targetPoolId = pools.any((p) => p.poolId == _selectedPoolId)
+          ? _selectedPoolId
+          : (pools.isNotEmpty ? pools.first.poolId : _selectedPoolId);
+      final feeSnap = await _dex.getFeeTiers(poolId: targetPoolId);
+      final hookSnap = await _dex.listSwapHooks(poolId: targetPoolId);
+      final logs = await _dex.getSwapHookLogs(poolId: targetPoolId, limit: 20);
+      if (!mounted) return;
+      setState(() {
+        _dexNodeLive = true;
+        _pools = pools;
+        _selectedPoolId = targetPoolId;
+        _feeSnapshot = feeSnap;
+        _hooksSnapshot = hookSnap;
+        _hookLogs = logs;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _dexNodeLive = false);
+    }
+  }
+
+  DexPoolInfo? _matchingPoolForPair(String fromSym, String toSym) {
+    final from = EquinoxParsedIntent.canonicalPoolSymbol(fromSym).toUpperCase();
+    final to = EquinoxParsedIntent.canonicalPoolSymbol(toSym).toUpperCase();
+    for (final p in _pools) {
+      if ((p.tokenA == from && p.tokenB == to) ||
+          (p.tokenA == to && p.tokenB == from)) {
+        return p;
+      }
+    }
+    return null;
+  }
+
+  String _effectiveHookId() {
+    if (_selectedHookId == '@handle') {
+      final custom = _customHookCtrl.text.trim();
+      return custom.isEmpty ? 'standard' : custom;
+    }
+    return _selectedHookId;
+  }
+
   void _onAmountChanged(String _) {
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 600), _fetchQuote);
+    _debounce = Timer(const Duration(milliseconds: 500), _fetchQuote);
   }
 
   Future<void> _fetchQuote() async {
+    if (!mounted) return;
     final amount = double.tryParse(_amountCtrl.text.trim()) ?? 0;
     if (amount <= 0) {
       setState(() {
         _quote = null;
+        _dexQuote = null;
         _error = null;
       });
       return;
@@ -60,23 +317,318 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
     });
 
     try {
+      final matchedPool = _matchingPoolForPair(
+        _fromCoin.symbol,
+        _toCoin.symbol,
+      );
+      if (_dexNodeLive && matchedPool != null) {
+        final atomicIn = EquinoxDexService.decimalToAtomic(
+          amount.toStringAsFixed(8),
+        );
+        final poolInputToken =
+            matchedPool.tokenA == _fromCoin.symbol.toUpperCase() ||
+                    matchedPool.tokenB == _fromCoin.symbol.toUpperCase()
+                ? _fromCoin.symbol.toUpperCase()
+                : EquinoxParsedIntent.canonicalPoolSymbol(_fromCoin.symbol);
+        final dexQ = await _dex.getDexQuote(
+          poolId: matchedPool.poolId,
+          inputToken: poolInputToken,
+          amountInAtomic: atomicIn,
+          feeTierBps: _selectedFeeTierBps,
+          hookId: _effectiveHookId(),
+          trader: _traderAddress.isEmpty ? null : _traderAddress,
+        );
+        if (!mounted) return;
+        setState(() {
+          _selectedPoolId = matchedPool.poolId;
+          _dexQuote = dexQ;
+          _quote = SwapQuote(
+            provider: SwapProvider.equinoxDex,
+            fromSymbol: _fromCoin.symbol,
+            toSymbol: _toCoin.symbol,
+            inputAmount: dexQ.amountInDouble,
+            estimatedOutput: dexQ.estimatedOutputDouble,
+            platformFeePct: dexQ.effectiveFeePct,
+            platformFeeAmount: dexQ.totalFeeDouble,
+            estimatedTime: '~5s',
+            routeDescription:
+                'Pool ${dexQ.poolId} • Hook ${dexQ.hookId} (${dexQ.effectiveFeeBps} bps)',
+            isLive: true,
+          );
+          _loading = false;
+        });
+        return;
+      }
+
       final q = await SwapAggregatorService.getQuote(
-        fromSymbol: _fromCoin.symbol,
-        toSymbol: _toCoin.symbol,
+        fromSymbol: EquinoxParsedIntent.canonicalPoolSymbol(_fromCoin.symbol),
+        toSymbol: EquinoxParsedIntent.canonicalPoolSymbol(_toCoin.symbol),
         amount: amount,
       );
       if (!mounted) return;
       setState(() {
-        _quote = q;
+        _dexQuote = null;
+        _quote = SwapQuote(
+          provider: q.provider,
+          fromSymbol: _fromCoin.symbol,
+          toSymbol: _toCoin.symbol,
+          inputAmount: q.inputAmount,
+          estimatedOutput: q.estimatedOutput,
+          platformFeePct: q.platformFeePct,
+          platformFeeAmount: q.platformFeeAmount,
+          estimatedTime: q.estimatedTime,
+          routeDescription: q.routeDescription,
+          isLive: q.isLive,
+        );
         _loading = false;
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
+        _dexQuote = null;
         _error = e.toString();
         _loading = false;
       });
     }
+  }
+
+  Future<void> _executeDexSwap() async {
+    final dexQ = _dexQuote;
+    if (dexQ == null || !dexQ.allowed) return;
+
+    setState(() => _dexBusy = true);
+    try {
+      final minOutNum =
+          (dexQ.estimatedOutputAtomic.toDouble() * (1 - (_slippagePct / 100)))
+              .floor();
+      final minOut = minOutNum > 0 ? BigInt.from(minOutNum) : BigInt.one;
+      final exec = await _dex.executeSwap(
+        poolId: dexQ.poolId,
+        inputToken: dexQ.inputToken,
+        amountInAtomic: dexQ.amountInAtomic,
+        minOutputAtomic: minOut,
+        feeTierBps: _selectedFeeTierBps,
+        hookId: _effectiveHookId(),
+        trader: _traderAddress.isEmpty ? null : _traderAddress,
+      );
+      if (!mounted) return;
+      await _refreshDexState();
+      await _fetchQuote();
+      NetworkController.instance.notifyBalanceUpdated();
+      if (!mounted) return;
+      _toast(
+        'Swapped ${EquinoxDexService.formatAtomic(exec.quote.amountInAtomic)} ${exec.quote.inputToken} '
+        '→ ${EquinoxDexService.formatAtomic(exec.quote.estimatedOutputAtomic)} ${exec.quote.outputToken} '
+        '(${exec.quote.effectiveFeeBps} bps)',
+      );
+    } catch (e) {
+      if (mounted) _toast('DEX swap failed: $e', err: true);
+    } finally {
+      if (mounted) setState(() => _dexBusy = false);
+    }
+  }
+
+  Future<void> _applyFeeTier({
+    required String poolId,
+    required String tier,
+    required bool dynamicEnabled,
+  }) async {
+    setState(() => _dexBusy = true);
+    try {
+      await _dex.setPoolFeeTier(
+        poolId: poolId,
+        tier: tier,
+        dynamicEnabled: dynamicEnabled,
+      );
+      if (mounted) {
+        setState(() {
+          _selectedFeeTierBps = tier == 'stable'
+              ? 3
+              : (tier == 'high_volatility' ? 90 : 30);
+        });
+      }
+      await _refreshDexState();
+      await _fetchQuote();
+      NetworkController.instance.notifyBalanceUpdated();
+      if (mounted) {
+        _toast(
+          'Updated $poolId fee tier to $tier (${dynamicEnabled ? "dynamic" : "static"})',
+        );
+      }
+    } catch (e) {
+      if (mounted) _toast('Fee tier update failed: $e', err: true);
+    } finally {
+      if (mounted) setState(() => _dexBusy = false);
+    }
+  }
+
+  Future<void> _registerHook({
+    required String name,
+    required String poolId,
+    required String phase,
+    required int priority,
+    String? customHookId,
+    required List<DexHookRuleSpec> rules,
+  }) async {
+    setState(() => _dexBusy = true);
+    try {
+      final created = await _dex.registerSwapHook(
+        name: name,
+        poolId: poolId,
+        owner: _traderAddress.isEmpty ? null : _traderAddress,
+        phase: phase,
+        priority: priority,
+        rules: rules,
+        hookId: customHookId,
+      );
+      await _refreshDexState();
+      if (mounted) {
+        setState(() => _selectedHookId = created.hookId);
+        await _fetchQuote();
+        _toast('Registered hook ${created.hookId}');
+      }
+    } catch (e) {
+      if (mounted) _toast('Register hook failed: $e', err: true);
+    } finally {
+      if (mounted) setState(() => _dexBusy = false);
+    }
+  }
+
+  Future<void> _toggleHook(String hookId, bool enabled) async {
+    setState(() => _dexBusy = true);
+    try {
+      await _dex.setSwapHookEnabled(hookId: hookId, enabled: enabled);
+      await _refreshDexState();
+      await _fetchQuote();
+      NetworkController.instance.notifyBalanceUpdated();
+      if (mounted) {
+        _toast('Hook $hookId ${enabled ? "enabled" : "disabled"}');
+      }
+    } catch (e) {
+      if (mounted) _toast('Hook update failed: $e', err: true);
+    } finally {
+      if (mounted) setState(() => _dexBusy = false);
+    }
+  }
+
+  Future<void> _removeHook(String hookId) async {
+    setState(() => _dexBusy = true);
+    try {
+      await _dex.removeSwapHook(hookId);
+      if (_selectedHookId == hookId) {
+        _selectedHookId = 'standard';
+      }
+      await _refreshDexState();
+      await _fetchQuote();
+      if (mounted) _toast('Removed hook $hookId');
+    } catch (e) {
+      if (mounted) _toast('Remove hook failed: $e', err: true);
+    } finally {
+      if (mounted) setState(() => _dexBusy = false);
+    }
+  }
+
+  Future<void> _createPool({
+    required String tokenA,
+    required String tokenB,
+    required String tier,
+    required bool dynamicEnabled,
+    required BigInt amountAAtomic,
+    required BigInt amountBAtomic,
+  }) async {
+    setState(() => _dexBusy = true);
+    try {
+      final created = await _dex.createPool(
+        tokenA: tokenA,
+        tokenB: tokenB,
+        tier: tier,
+        dynamicEnabled: dynamicEnabled,
+        amountAAtomic: amountAAtomic,
+        amountBAtomic: amountBAtomic,
+        provider: _traderAddress.isEmpty ? null : _traderAddress,
+      );
+      _selectedPoolId = created.poolId;
+      await _refreshDexState();
+      if (mounted) _toast('Created pool ${created.poolId}');
+    } catch (e) {
+      if (mounted) _toast('Create pool failed: $e', err: true);
+    } finally {
+      if (mounted) setState(() => _dexBusy = false);
+    }
+  }
+
+  Future<void> _addLiquidity({
+    required String poolId,
+    required BigInt amountAAtomic,
+    required BigInt amountBAtomic,
+    int? lockUntilHeight,
+  }) async {
+    setState(() => _dexBusy = true);
+    try {
+      final res = await _dex.addLiquidity(
+        poolId: poolId,
+        provider: _traderAddress,
+        amountAAtomic: amountAAtomic,
+        amountBAtomic: amountBAtomic,
+        lockUntilHeight: lockUntilHeight,
+      );
+      await _refreshDexState();
+      await _fetchQuote();
+      NetworkController.instance.notifyBalanceUpdated();
+      if (mounted) {
+        _toast(
+          'Added liquidity to ${res.poolId} (+${res.mintedLpShares} LP shares)',
+        );
+      }
+    } catch (e) {
+      if (mounted) _toast('Add liquidity failed: $e', err: true);
+    } finally {
+      if (mounted) setState(() => _dexBusy = false);
+    }
+  }
+
+  Future<void> _removeLiquidity({
+    required String poolId,
+    required BigInt lpSharesAtomic,
+  }) async {
+    setState(() => _dexBusy = true);
+    try {
+      final res = await _dex.removeLiquidity(
+        poolId: poolId,
+        provider: _traderAddress,
+        lpSharesAtomic: lpSharesAtomic,
+      );
+      await _refreshDexState();
+      await _fetchQuote();
+      NetworkController.instance.notifyBalanceUpdated();
+      if (mounted) {
+        _toast(
+          'Withdrew ${EquinoxDexService.formatAtomic(res.withdrawnAAtomic)} / '
+          '${EquinoxDexService.formatAtomic(res.withdrawnBAtomic)} from ${res.poolId}',
+        );
+      }
+    } catch (e) {
+      if (mounted) _toast('Remove liquidity failed: $e', err: true);
+    } finally {
+      if (mounted) setState(() => _dexBusy = false);
+    }
+  }
+
+  void _toast(String msg, {bool err = false}) {
+    final palette = ThemeController.paletteFor(ThemeController.currentSkin);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: err ? const Color(0xFFF43F5E) : palette.primary,
+        content: Text(
+          msg,
+          style: TextStyle(
+            color: err ? Colors.white : palette.onPrimary,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ),
+    );
   }
 
   void _swapDirection() {
@@ -85,8 +637,26 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
       _fromCoin = _toCoin;
       _toCoin = tmp;
       _quote = null;
+      _dexQuote = null;
     });
     _fetchQuote();
+  }
+
+  List<SwapCoin> _availableCoins() {
+    final map = <String, SwapCoin>{
+      for (final c in SwapAggregatorService.popularCoins) c.symbol: c,
+    };
+    for (final p in _pools) {
+      map.putIfAbsent(
+        p.tokenA,
+        () => SwapCoin(symbol: p.tokenA, name: '${p.tokenA} Pool Token'),
+      );
+      map.putIfAbsent(
+        p.tokenB,
+        () => SwapCoin(symbol: p.tokenB, name: '${p.tokenB} Pool Token'),
+      );
+    }
+    return map.values.toList();
   }
 
   void _selectCoin(bool isFrom) {
@@ -100,6 +670,7 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
       ),
       builder: (_) => _CoinPickerSheet(
         palette: palette,
+        coins: _availableCoins(),
         exclude: isFrom ? _toCoin : _fromCoin,
       ),
     ).then((coin) {
@@ -111,6 +682,7 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
             _toCoin = coin;
           }
           _quote = null;
+          _dexQuote = null;
         });
         _fetchQuote();
       }
@@ -169,7 +741,7 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
                 ),
                 Center(
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 480),
+                    constraints: const BoxConstraints(maxWidth: 520),
                     child: ListView(
                       padding: const EdgeInsets.fromLTRB(20, 24, 20, 24),
                       children: [
@@ -183,351 +755,813 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
                                     )
                                   : const SizedBox.shrink(),
                         ),
-                        // Obsidian Terminal Header Card
-                        Container(
-                          padding: const EdgeInsets.all(16),
-                          decoration: eqxElevatedCardDecoration(
-                            palette,
-                            radius: 20,
+                        _buildHeaderCard(palette),
+                        const SizedBox(height: 10),
+                        _buildTopLiquidityActionBar(palette),
+                        const SizedBox(height: 12),
+                        _buildSectionTabs(palette),
+                        const SizedBox(height: 14),
+                        if (_section == _SwapSection.swap)
+                          _buildSwapTab(palette)
+                        else if (_section == _SwapSection.feeTiers)
+                          DexFeeTiersPanel(
+                            palette: palette,
+                            pools: _pools,
+                            selectedPoolId: _selectedPoolId,
+                            feeSnapshot: _feeSnapshot,
+                            nodeLive: _dexNodeLive,
+                            busy: _dexBusy,
+                            onSelectPool: (pid) {
+                              setState(() => _selectedPoolId = pid);
+                              unawaited(_refreshDexState());
+                            },
+                            onRefresh: () => unawaited(_refreshDexState()),
+                            onApplyFeeTier: _applyFeeTier,
+                          )
+                        else if (_section == _SwapSection.hooks)
+                          DexHooksPanel(
+                            palette: palette,
+                            pools: _pools,
+                            selectedPoolId: _selectedPoolId,
+                            activeHookId: _selectedHookId,
+                            hooksSnapshot: _hooksSnapshot,
+                            hookLogs: _hookLogs,
+                            nodeLive: _dexNodeLive,
+                            busy: _dexBusy,
+                            onSelectPool: (pid) {
+                              setState(() => _selectedPoolId = pid);
+                              unawaited(_refreshDexState());
+                            },
+                            onSelectActiveHook: (hid) {
+                              setState(() {
+                                _selectedHookId = hid;
+                                _section = _SwapSection.swap;
+                              });
+                              unawaited(_fetchQuote());
+                            },
+                            onRefresh: () => unawaited(_refreshDexState()),
+                            onRegisterHook: _registerHook,
+                            onToggleHook: _toggleHook,
+                            onRemoveHook: _removeHook,
+                          )
+                        else
+                          DexLiquidityPanel(
+                            palette: palette,
+                            pools: _pools,
+                            selectedPoolId: _selectedPoolId,
+                            providerAddress: _traderAddress,
+                            nodeLive: _dexNodeLive,
+                            busy: _dexBusy,
+                            onSelectPool: (pid) {
+                              setState(() => _selectedPoolId = pid);
+                              unawaited(_refreshDexState());
+                            },
+                            onRefresh: () => unawaited(_refreshDexState()),
+                            onCreatePool: _createPool,
+                            onAddLiquidity: _addLiquidity,
+                            onRemoveLiquidity: _removeLiquidity,
                           ),
-                          child: Row(
-                            children: [
-                              Container(
-                                width: 42,
-                                height: 42,
-                                decoration: BoxDecoration(
-                                  gradient: LinearGradient(
-                                    begin: Alignment.topLeft,
-                                    end: Alignment.bottomRight,
-                                    colors: [
-                                      palette.primary.withValues(alpha: 0.24),
-                                      palette.primary.withValues(alpha: 0.06),
-                                    ],
-                                  ),
-                                  borderRadius: BorderRadius.circular(13),
-                                  border: Border.all(
-                                    color:
-                                        palette.primary.withValues(alpha: 0.42),
-                                  ),
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: palette.primary
-                                          .withValues(alpha: 0.18),
-                                      blurRadius: 12,
-                                    ),
-                                  ],
-                                ),
-                                child: Icon(
-                                  Icons.swap_horiz_rounded,
-                                  color: palette.primary,
-                                  size: 22,
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    const Text(
-                                      'Multi-Coin Swap',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 18.5,
-                                        fontWeight: FontWeight.w800,
-                                        letterSpacing: -0.3,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 3),
-                                    Text(
-                                      'LI.FI • ChangeNOW • Equinox DEX',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        color: ThemePalette.disabledText,
-                                        fontSize: 11.5,
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 5,
-                                ),
-                                decoration: BoxDecoration(
-                                  color:
-                                      palette.primary.withValues(alpha: 0.12),
-                                  borderRadius: BorderRadius.circular(999),
-                                  border: Border.all(
-                                    color:
-                                        palette.primary.withValues(alpha: 0.35),
-                                  ),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Container(
-                                      width: 6,
-                                      height: 6,
-                                      decoration: BoxDecoration(
-                                        color: palette.primary,
-                                        shape: BoxShape.circle,
-                                        boxShadow: [
-                                          BoxShadow(
-                                            color: palette.primary
-                                                .withValues(alpha: 0.7),
-                                            blurRadius: 6,
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Text(
-                                      '3 ROUTES',
-                                      style: TextStyle(
-                                        color: palette.primary,
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w800,
-                                        letterSpacing: 0.5,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-
-                  // Floating Glassmorphic Pro Swap Terminal Card
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(22),
-                    child: Container(
-                      decoration: eqxElevatedCardDecoration(
-                        palette,
-                        radius: 22,
-                      ),
-                      child: Stack(
-                        children: [
-                          Positioned(
-                            top: -70,
-                            right: -50,
-                            child: IgnorePointer(
-                              child: Container(
-                                width: 190,
-                                height: 190,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  gradient: RadialGradient(
-                                    colors: [
-                                      palette.primary.withValues(alpha: 0.11),
-                                      Colors.transparent,
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          Padding(
-                            padding: const EdgeInsets.all(16),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                _buildCoinCard(
-                                  palette: palette,
-                                  label: 'You Pay',
-                                  coin: _fromCoin,
-                                  isFrom: true,
-                                  showInput: true,
-                                ),
-                                Transform.translate(
-                                  offset: const Offset(0, 0),
-                                  child: Padding(
-                                    padding:
-                                        const EdgeInsets.symmetric(vertical: 8),
-                                    child: Center(
-                                      child: EqxHoverSurface(
-                                        borderRadius: BorderRadius.circular(22),
-                                        onTap: _swapDirection,
-                                        builder: (context, hovered) =>
-                                            Container(
-                                          width: 42,
-                                          height: 42,
-                                          decoration: BoxDecoration(
-                                            gradient: LinearGradient(
-                                              begin: Alignment.topLeft,
-                                              end: Alignment.bottomRight,
-                                              colors: [
-                                                palette.raisedSurface,
-                                                palette.inputWell,
-                                              ],
-                                            ),
-                                            shape: BoxShape.circle,
-                                            border: Border.all(
-                                              color: palette.primary.withValues(
-                                                alpha: hovered ? 0.95 : 0.65,
-                                              ),
-                                              width: 1.5,
-                                            ),
-                                            boxShadow: [
-                                              BoxShadow(
-                                                color: palette.primary
-                                                    .withValues(
-                                                  alpha: hovered ? 0.36 : 0.22,
-                                                ),
-                                                blurRadius: hovered ? 16 : 10,
-                                              ),
-                                            ],
-                                          ),
-                                          child: Icon(
-                                            Icons.swap_vert_rounded,
-                                            color: palette.primary,
-                                            size: 21,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                                _buildCoinCard(
-                                  palette: palette,
-                                  label: 'You Receive',
-                                  coin: _toCoin,
-                                  isFrom: false,
-                                  showInput: false,
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-
-                  const SizedBox(height: 16),
-
-                  // Quote details
-                  if (_loading)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 16),
-                      child: Center(
-                        child: SizedBox(
-                          width: 22,
-                          height: 22,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2.5,
-                            color: palette.primary,
-                          ),
-                        ),
-                      ),
-                    )
-                  else if (_error != null)
-                    _buildInfoBox(
-                      'Quote Error',
-                      _error!,
-                      Colors.redAccent,
-                    )
-                  else if (_quote != null)
-                    _buildQuoteCard(palette, _quote!),
-
-                  const SizedBox(height: 12),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 9,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFF59E0B).withValues(alpha: 0.08),
-                      borderRadius: BorderRadius.circular(11),
-                      border: Border.all(
-                        color: const Color(0xFFF59E0B).withValues(alpha: 0.24),
-                      ),
-                    ),
-                    child: const Row(
-                      children: [
-                        Icon(
-                          Icons.info_outline_rounded,
-                          color: Color(0xFFF59E0B),
-                          size: 15,
-                        ),
-                        SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            'Quote preview only. This screen cannot submit a swap; no funds have moved.',
-                            style: TextStyle(
-                              color: Color(0xFFFBBF24),
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ),
                       ],
                     ),
                   ),
-                  const SizedBox(height: 16),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
 
-                  // Keep ElevatedButton for transaction_preview_audit_test compatibility
-                  // while using muted slate surface + crisp border + soft-silver text.
-                  ElevatedButton(
-                    onPressed: null,
-                    style: ButtonStyle(
-                      backgroundColor: WidgetStateProperty.resolveWith((states) {
-                        if (states.contains(WidgetState.disabled)) {
-                          return ThemePalette.disabledSurface;
-                        }
-                        return palette.primary;
-                      }),
-                      foregroundColor: WidgetStateProperty.resolveWith((states) {
-                        if (states.contains(WidgetState.disabled)) {
-                          return const Color(0xFFCBD5E1);
-                        }
-                        return palette.onPrimary;
-                      }),
-                      overlayColor:
-                          const WidgetStatePropertyAll(Colors.transparent),
-                      side: WidgetStateProperty.resolveWith((states) {
-                        if (states.contains(WidgetState.disabled)) {
-                          return const BorderSide(
-                            color: ThemePalette.disabledBorder,
-                          );
-                        }
-                        return BorderSide.none;
-                      }),
-                      elevation: const WidgetStatePropertyAll(0),
-                      padding: const WidgetStatePropertyAll(
-                        EdgeInsets.symmetric(vertical: 16),
-                      ),
-                      shape: const WidgetStatePropertyAll(
-                        RoundedRectangleBorder(
-                          borderRadius: BorderRadius.all(Radius.circular(14)),
+  Widget _buildHeaderCard(ThemePalette palette) {
+    final badgeColor =
+        _dexNodeLive ? const Color(0xFF00E599) : const Color(0xFFF5B731);
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: eqxElevatedCardDecoration(palette, radius: 20),
+      child: Row(
+        children: [
+          Container(
+            width: 42,
+            height: 42,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  palette.primary.withValues(alpha: 0.24),
+                  palette.primary.withValues(alpha: 0.06),
+                ],
+              ),
+              borderRadius: BorderRadius.circular(13),
+              border: Border.all(
+                color: palette.primary.withValues(alpha: 0.42),
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: palette.primary.withValues(alpha: 0.18),
+                  blurRadius: 12,
+                ),
+              ],
+            ),
+            child: Icon(
+              Icons.swap_horiz_rounded,
+              color: palette.primary,
+              size: 22,
+            ),
+          ),
+          const SizedBox(width: 12),
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Multi-Coin & DEX Swap',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.3,
+                  ),
+                ),
+                SizedBox(height: 3),
+                Text(
+                  'Dynamic Fees • Programmable Hooks • AMM Pools',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: ThemePalette.disabledText,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: badgeColor.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: badgeColor.withValues(alpha: 0.35)),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: badgeColor,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  _dexNodeLive ? 'DEX LIVE' : 'PREVIEW',
+                  style: TextStyle(
+                    color: badgeColor,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.5,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _openManageLiquiditySheet() async {
+    final palette = ThemeController.paletteFor(ThemeController.currentSkin);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => ManageLiquiditySheet(
+        palette: palette,
+        dex: _dex,
+        initialPoolId: _selectedPoolId,
+        initialFeeTierBps: _selectedFeeTierBps,
+        providerAddress: _traderAddress,
+        pools: _pools,
+        onPoolStateChanged: () async {
+          await _refreshDexState();
+          await _fetchQuote();
+        },
+      ),
+    );
+  }
+
+  Widget _buildTopLiquidityActionBar(ThemePalette palette) {
+    return Row(
+      children: [
+        Expanded(
+          child: OutlinedButton.icon(
+            key: const ValueKey('manage-liquidity-btn'),
+            onPressed: _openManageLiquiditySheet,
+            icon: Icon(
+              Icons.water_drop_outlined,
+              size: 16,
+              color: palette.primary,
+            ),
+            label: Text(
+              'Manage Liquidity',
+              style: TextStyle(
+                color: palette.primary,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            style: OutlinedButton.styleFrom(
+              backgroundColor: palette.primary.withValues(alpha: 0.08),
+              side: BorderSide(color: palette.primary.withValues(alpha: 0.35)),
+              padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 14),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSectionTabs(ThemePalette palette) {
+    final items = <(_SwapSection, String, IconData)>[
+      (_SwapSection.swap, 'Swap', Icons.swap_horiz_rounded),
+      (_SwapSection.feeTiers, 'Fee Tiers', Icons.tune_rounded),
+      (_SwapSection.hooks, 'Hooks', Icons.webhook_rounded),
+      (_SwapSection.liquidity, 'Liquidity', Icons.water_drop_rounded),
+    ];
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: palette.inputWell,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: palette.border),
+      ),
+      child: Row(
+        children: items.map((item) {
+          final active = _section == item.$1;
+          return Expanded(
+            child: InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: () => setState(() => _section = item.$1),
+              child: Container(
+                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+                decoration: BoxDecoration(
+                  color: active
+                      ? palette.primary.withValues(alpha: 0.16)
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(10),
+                  border: active
+                      ? Border.all(
+                          color: palette.primary.withValues(alpha: 0.45),
+                        )
+                      : null,
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      item.$3,
+                      size: 14,
+                      color: active
+                          ? palette.primary
+                          : ThemePalette.disabledText,
+                    ),
+                    const SizedBox(width: 4),
+                    Flexible(
+                      child: Text(
+                        item.$2,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: active
+                              ? palette.primary
+                              : ThemePalette.disabledText,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
                     ),
-                    child: Text(
-                      _quote != null && !_loading
-                          ? 'Swap unavailable — preview only'
-                          : 'Enter Amount to Get Quote',
-                      style: const TextStyle(
-                        color: Color(0xFFCBD5E1),
-                        fontWeight: FontWeight.w700,
-                        fontSize: 14.5,
+                  ],
+                ),
+              ),
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+
+  Widget _buildSwapTab(ThemePalette palette) {
+    final matchedPool = _matchingPoolForPair(_fromCoin.symbol, _toCoin.symbol);
+    final isLiveDexSwap = _dexNodeLive &&
+        matchedPool != null &&
+        _dexQuote != null &&
+        _quote?.isLive == true;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_dexNodeLive) _buildDexControlsBar(palette, matchedPool),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(22),
+          child: Container(
+            decoration: eqxElevatedCardDecoration(palette, radius: 22),
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _buildCoinCard(
+                    palette: palette,
+                    label: 'You Pay',
+                    coin: _fromCoin,
+                    isFrom: true,
+                    showInput: true,
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Center(
+                      child: EqxHoverSurface(
+                        borderRadius: BorderRadius.circular(22),
+                        onTap: _swapDirection,
+                        builder: (context, hovered) => Container(
+                          width: 42,
+                          height: 42,
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: [
+                                palette.raisedSurface,
+                                palette.inputWell,
+                              ],
+                            ),
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: palette.primary.withValues(
+                                alpha: hovered ? 0.95 : 0.65,
+                              ),
+                              width: 1.5,
+                            ),
+                          ),
+                          child: Icon(
+                            Icons.swap_vert_rounded,
+                            color: palette.primary,
+                            size: 21,
+                          ),
+                        ),
                       ),
                     ),
+                  ),
+                  _buildCoinCard(
+                    palette: palette,
+                    label: 'You Receive',
+                    coin: _toCoin,
+                    isFrom: false,
+                    showInput: false,
                   ),
                 ],
               ),
             ),
           ),
+        ),
+        const SizedBox(height: 12),
+        _buildFeeTierAndHookPanel(palette),
+        const SizedBox(height: 14),
+        if (_loading)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 16),
+            child: Center(
+              child: SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2.5,
+                  color: palette.primary,
+                ),
+              ),
+            ),
+          )
+        else if (_error != null)
+          _buildInfoBox('Quote Error', _error!, Colors.redAccent)
+        else if (_quote != null)
+          _buildQuoteCard(palette, _quote!, _dexQuote),
+        const SizedBox(height: 12),
+        if (!isLiveDexSwap) ...[
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF59E0B).withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(11),
+              border: Border.all(
+                color: const Color(0xFFF59E0B).withValues(alpha: 0.24),
+              ),
+            ),
+            child: const Row(
+              children: [
+                Icon(
+                  Icons.info_outline_rounded,
+                  color: Color(0xFFF59E0B),
+                  size: 15,
+                ),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Quote preview only. This screen cannot submit a swap; no funds have moved.',
+                    style: TextStyle(
+                      color: Color(0xFFFBBF24),
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+        ],
+        ElevatedButton(
+          onPressed: isLiveDexSwap && _dexQuote!.allowed && !_dexBusy
+              ? _executeDexSwap
+              : null,
+          style: ButtonStyle(
+            backgroundColor: WidgetStateProperty.resolveWith((states) {
+              if (states.contains(WidgetState.disabled)) {
+                return ThemePalette.disabledSurface;
+              }
+              return palette.primary;
+            }),
+            foregroundColor: WidgetStateProperty.resolveWith((states) {
+              if (states.contains(WidgetState.disabled)) {
+                return const Color(0xFFCBD5E1);
+              }
+              return palette.onPrimary;
+            }),
+            overlayColor: const WidgetStatePropertyAll(Colors.transparent),
+            side: WidgetStateProperty.resolveWith((states) {
+              if (states.contains(WidgetState.disabled)) {
+                return const BorderSide(color: ThemePalette.disabledBorder);
+              }
+              return BorderSide.none;
+            }),
+            elevation: const WidgetStatePropertyAll(0),
+            padding: const WidgetStatePropertyAll(
+              EdgeInsets.symmetric(vertical: 16),
+            ),
+            shape: const WidgetStatePropertyAll(
+              RoundedRectangleBorder(
+                borderRadius: BorderRadius.all(Radius.circular(14)),
+              ),
+            ),
+          ),
+          child: Text(
+            isLiveDexSwap
+                ? (_dexBusy
+                    ? 'Executing DEX Swap...'
+                    : !_dexQuote!.allowed
+                        ? 'Blocked by Hook / Circuit Breaker'
+                        : 'Execute DEX Swap')
+                : (_quote != null && !_loading
+                    ? 'Swap unavailable — preview only'
+                    : 'Enter Amount to Get Quote'),
+            style: TextStyle(
+              color: isLiveDexSwap && _dexQuote!.allowed
+                  ? palette.onPrimary
+                  : const Color(0xFFCBD5E1),
+              fontWeight: FontWeight.w700,
+              fontSize: 14.5,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  String _hookDisplayLabel(String hookId) {
+    switch (hookId) {
+      case 'standard':
+        return 'Standard';
+      case 'anti_whale_2pct':
+        return 'Anti-Whale (2% Cap)';
+      case 'auto_dca':
+        return 'Auto-DCA';
+      default:
+        return hookId;
+    }
+  }
+
+  Widget _buildFeeTierAndHookPanel(ThemePalette palette) {
+    const tiers = <(int, String)>[
+      (3, '0.03% Stable'),
+      (30, '0.30% Standard'),
+      (90, '0.90% Volatile'),
+    ];
+    const hooks = <(String, String)>[
+      ('standard', 'Standard'),
+      ('anti_whale_2pct', 'Anti-Whale (2% Cap)'),
+      ('auto_dca', 'Auto-DCA'),
+    ];
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: eqxElevatedCardDecoration(palette, radius: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text(
+                'Dynamic Fee Tier',
+                style: TextStyle(
+                  color: ThemePalette.disabledText,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              Text(
+                '$_selectedFeeTierBps bps',
+                style: TextStyle(
+                  color: palette.primary,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w800,
+                  fontFamily: 'monospace',
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              for (var i = 0; i < tiers.length; i++) ...[
+                if (i > 0) const SizedBox(width: 8),
+                Expanded(
+                  child: ChoiceChip(
+                    label: Center(
+                      child: Text(
+                        tiers[i].$2,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    selected: _selectedFeeTierBps == tiers[i].$1,
+                    showCheckmark: false,
+                    selectedColor: palette.primary.withValues(alpha: 0.18),
+                    backgroundColor: palette.inputWell,
+                    labelStyle: TextStyle(
+                      color: _selectedFeeTierBps == tiers[i].$1
+                          ? palette.primary
+                          : Colors.white70,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                    ),
+                    side: BorderSide(
+                      color: _selectedFeeTierBps == tiers[i].$1
+                          ? palette.primary
+                          : palette.border,
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 6,
+                    ),
+                    onSelected: (_) {
+                      setState(() => _selectedFeeTierBps = tiers[i].$1);
+                      unawaited(_fetchQuote());
+                    },
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text(
+                'Add a Hook',
+                style: TextStyle(
+                  color: ThemePalette.disabledText,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              Text(
+                _hookDisplayLabel(_effectiveHookId()),
+                style: TextStyle(
+                  color: palette.accent,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final h in hooks)
+                ChoiceChip(
+                  label: Text(h.$2),
+                  selected: _selectedHookId == h.$1,
+                  showCheckmark: false,
+                  selectedColor: palette.accent.withValues(alpha: 0.2),
+                  backgroundColor: palette.inputWell,
+                  labelStyle: TextStyle(
+                    color: _selectedHookId == h.$1
+                        ? const Color(0xFFC4B5FD)
+                        : Colors.white70,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                  side: BorderSide(
+                    color: _selectedHookId == h.$1
+                        ? palette.accent
+                        : palette.border,
+                  ),
+                  onSelected: (_) {
+                    setState(() => _selectedHookId = h.$1);
+                    unawaited(_fetchQuote());
+                  },
+                ),
+            ],
+          ),
         ],
       ),
-    ),
-  );
-      },
+    );
+  }
+
+  Widget _buildDexControlsBar(ThemePalette palette, DexPoolInfo? matchedPool) {
+    final hookChoices = <String>[
+      'standard',
+      'anti_whale_2pct',
+      'auto_dca',
+      if (_hooksSnapshot != null)
+        for (final h in _hooksSnapshot!.hooks)
+          if (h.enabled && !const {'standard', 'anti_whale_2pct', 'auto_dca'}.contains(h.hookId))
+            h.hookId,
+      '@handle',
+    ];
+    final currentHook = hookChoices.contains(_selectedHookId)
+        ? _selectedHookId
+        : 'standard';
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(12),
+      decoration: eqxElevatedCardDecoration(palette, radius: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (matchedPool != null)
+                      ActionChip(
+                        avatar: Icon(
+                          Icons.tune_rounded,
+                          size: 14,
+                          color: palette.primary,
+                        ),
+                        label: Text(
+                          '${matchedPool.poolId} • ${matchedPool.feeTier.effectiveFeeBps} bps '
+                          '(${matchedPool.feeTier.mode})',
+                          style: TextStyle(
+                            color: palette.primary,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        backgroundColor:
+                            palette.primary.withValues(alpha: 0.12),
+                        side: BorderSide(
+                          color: palette.primary.withValues(alpha: 0.35),
+                        ),
+                        onPressed: () =>
+                            setState(() => _section = _SwapSection.feeTiers),
+                      )
+                    else if (_pools.isNotEmpty)
+                      ActionChip(
+                        label: Text(
+                          'Use ${_pools.first.tokenA}/${_pools.first.tokenB} DEX Pool',
+                          style: TextStyle(
+                            color: palette.primary,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        backgroundColor:
+                            palette.primary.withValues(alpha: 0.12),
+                        side: BorderSide(
+                          color: palette.primary.withValues(alpha: 0.35),
+                        ),
+                        onPressed: () {
+                          final p = _pools.first;
+                          setState(() {
+                            _fromCoin = SwapCoin(
+                              symbol: p.tokenA,
+                              name: '${p.tokenA} Pool Token',
+                            );
+                            _toCoin = SwapCoin(
+                              symbol: p.tokenB,
+                              name: '${p.tokenB} Pool Token',
+                            );
+                          });
+                          _fetchQuote();
+                        },
+                      ),
+                  ],
+                ),
+              ),
+              DropdownButton<double>(
+                value: _slippagePct,
+                dropdownColor: palette.raisedSurface,
+                underline: const SizedBox.shrink(),
+                style: const TextStyle(
+                  color: Colors.white70,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                ),
+                items: const [0.5, 1.0, 2.0, 5.0]
+                    .map(
+                      (s) => DropdownMenuItem(
+                        value: s,
+                        child: Text('Slippage ${s.toStringAsFixed(1)}%'),
+                      ),
+                    )
+                    .toList(),
+                onChanged: (v) {
+                  if (v != null) setState(() => _slippagePct = v);
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          DropdownButtonFormField<String>(
+            key: ValueKey('swap-hook-$currentHook'),
+            initialValue: currentHook,
+            dropdownColor: palette.raisedSurface,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+            ),
+            decoration: InputDecoration(
+              labelText: 'Programmable Hook',
+              isDense: true,
+              filled: true,
+              fillColor: palette.inputWell,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+                borderSide: BorderSide(color: palette.border),
+              ),
+            ),
+            items: hookChoices
+                .map(
+                  (id) => DropdownMenuItem(
+                    value: id,
+                    child: Text(
+                      id == '@handle' ? 'Custom @handle.eqx Hook' : id,
+                    ),
+                  ),
+                )
+                .toList(),
+            onChanged: (val) {
+              if (val != null) {
+                setState(() => _selectedHookId = val);
+                _fetchQuote();
+              }
+            },
+          ),
+          if (_selectedHookId == '@handle') ...[
+            const SizedBox(height: 8),
+            TextField(
+              controller: _customHookCtrl,
+              onChanged: (_) => _onAmountChanged(''),
+              style: const TextStyle(color: Colors.white, fontSize: 12.5),
+              decoration: const InputDecoration(
+                isDense: true,
+                labelText: 'Custom Handle',
+                hintText: '@builder.eqx',
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -539,6 +1573,8 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
     required bool showInput,
   }) {
     final cColor = _coinColor(coin.symbol);
+    final chainLabel =
+        coin.chainHint ?? SwapAggregatorService.chainForSymbol(coin.symbol);
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -561,7 +1597,7 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
                 ),
               ),
               Text(
-                coin.name,
+                '${coin.name} • $chainLabel',
                 style: const TextStyle(
                   color: Color(0xFF64748B),
                   fontSize: 10.5,
@@ -688,63 +1724,143 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
     );
   }
 
-  Widget _buildQuoteCard(ThemePalette palette, SwapQuote q) {
+  Widget _buildQuoteCard(
+    ThemePalette palette,
+    SwapQuote q,
+    DexSwapQuote? dexQ,
+  ) {
     final pColor = _providerColor(q.provider);
+    final activeHookLabel = _hookDisplayLabel(dexQ?.hookId ?? _effectiveHookId());
+    final isCrossChain = dexQ == null &&
+        SwapAggregatorService.isCrossChainPair(_fromCoin, _toCoin);
+    final double builderCrossFeeAmt =
+        q.inputAmount * SwapAggregatorService.crossChainBuilderFeePct;
+    final double protocolCrossFeeAmt =
+        q.inputAmount * SwapAggregatorService.crossChainProtocolFeePct;
+    final double lpShareAmt = dexQ != null
+        ? dexQ.lpFeeAtomic.toDouble() / EquinoxRpcService.atomicUnitsPerEqx
+        : q.platformFeeAmount * 0.50;
+    final double builderShareAmt = dexQ != null
+        ? dexQ.builderFeeAtomic.toDouble() / EquinoxRpcService.atomicUnitsPerEqx
+        : q.platformFeeAmount * 0.3333;
+    final double protocolShareAmt = dexQ != null
+        ? dexQ.founderFeeAtomic.toDouble() / EquinoxRpcService.atomicUnitsPerEqx
+        : (q.platformFeeAmount - lpShareAmt - builderShareAmt).clamp(0, double.infinity);
+
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: eqxElevatedCardDecoration(palette, radius: 18),
       child: Column(
         children: [
-          // Single clean status badge for preview; provider + live badge when live
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: [
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: pColor.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(
-                        color: pColor.withValues(alpha: 0.45),
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (isCrossChain)
+                      Container(
+                        key: const ValueKey('cross-chain-intent-badge'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF38BDF8).withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: const Color(0xFF38BDF8).withValues(alpha: 0.45),
+                          ),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.bolt_rounded,
+                              size: 13,
+                              color: Color(0xFF38BDF8),
+                            ),
+                            SizedBox(width: 4),
+                            Text(
+                              'Cross-Chain Intent Route',
+                              style: TextStyle(
+                                color: Color(0xFF38BDF8),
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                    child: Text(
-                      q.providerLabel,
-                      style: TextStyle(
-                        color: pColor,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                  if (q.isLive) ...[
-                    const SizedBox(width: 8),
                     Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 7,
-                        vertical: 3,
-                      ),
+                      padding:
+                          const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF00E599).withValues(alpha: 0.14),
+                        color: pColor.withValues(alpha: 0.14),
                         borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: pColor.withValues(alpha: 0.45),
+                        ),
                       ),
-                      child: const Text(
-                        'Live quote',
+                      child: Text(
+                        q.providerLabel,
                         style: TextStyle(
-                          color: Color(0xFF00E599),
-                          fontSize: 9.5,
+                          color: pColor,
+                          fontSize: 11,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
                     ),
+                    Container(
+                      key: const ValueKey('active-hook-badge'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: palette.accent.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: palette.accent.withValues(alpha: 0.45),
+                        ),
+                      ),
+                      child: Text(
+                        'Hook: $activeHookLabel',
+                        style: const TextStyle(
+                          color: Color(0xFFC4B5FD),
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    if (q.isLive)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF00E599).withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: const Text(
+                          'Live quote',
+                          style: TextStyle(
+                            color: Color(0xFF00E599),
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
                   ],
-                ],
+                ),
               ),
+              const SizedBox(width: 8),
               Text(
-                q.estimatedTime,
+                isCrossChain ? '~15s' : q.estimatedTime,
                 style: const TextStyle(
                   color: Color(0xFFCBD5E1),
                   fontSize: 12,
@@ -754,7 +1870,14 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
               ),
             ],
           ),
-          if (q.isLive) ...[
+          if (dexQ != null && !dexQ.allowed && dexQ.revertReason != null) ...[
+            const SizedBox(height: 10),
+            _buildInfoBox(
+              'Hook / Circuit Breaker Guard',
+              dexQ.revertReason!,
+              const Color(0xFFF43F5E),
+            ),
+          ] else if (q.isLive && dexQ == null) ...[
             const SizedBox(height: 8),
             const Align(
               alignment: Alignment.centerLeft,
@@ -772,12 +1895,141 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
             '1 ${q.fromSymbol} ≈ ${(q.estimatedOutput / q.inputAmount).toStringAsFixed(6)} ${q.toSymbol}',
           ),
           const SizedBox(height: 8),
-          _quoteRow(
-            q.platformFeePct > 0 ? 'Configured fee estimate' : 'Provider fee',
-            q.platformFeePct > 0
-                ? '${q.platformFeePct.toStringAsFixed(2)}% (${q.platformFeeAmount.toStringAsFixed(6)} ${q.fromSymbol})'
-                : 'Not available in this quote',
-          ),
+          if (isCrossChain) ...[
+            _quoteRow(
+              'Gas Abstraction',
+              'Paid in ${q.fromSymbol} (no separate gas coin)',
+            ),
+            const SizedBox(height: 8),
+            _quoteRow(
+              'Intent Fee (0.10% + 0.05%)',
+              '0.15% (${(builderCrossFeeAmt + protocolCrossFeeAmt).toStringAsFixed(6)} ${q.fromSymbol})',
+            ),
+            const SizedBox(height: 8),
+            Container(
+              key: const ValueKey('cross-chain-fee-breakdown'),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: palette.inputWell,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: palette.border),
+              ),
+              child: Column(
+                children: [
+                  Row(
+                    key: const ValueKey('gas-abstraction-row'),
+                    children: [
+                      const Icon(
+                        Icons.local_gas_station_rounded,
+                        size: 14,
+                        color: Color(0xFF00E599),
+                      ),
+                      const SizedBox(width: 6),
+                      const Expanded(
+                        child: Text(
+                          'Gas Abstraction Enabled',
+                          style: TextStyle(
+                            color: Color(0xFF00E599),
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      Text(
+                        '${SwapAggregatorService.chainForSymbol(q.fromSymbol)} → ${SwapAggregatorService.chainForSymbol(q.toSymbol)} • ~15s',
+                        style: const TextStyle(
+                          color: Color(0xFFCBD5E1),
+                          fontSize: 10.5,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  _quoteRow(
+                    '0.10% Builder Fee',
+                    '${builderCrossFeeAmt.toStringAsFixed(6)} ${q.fromSymbol}',
+                  ),
+                  const SizedBox(height: 4),
+                  _quoteRow(
+                    '0.05% Protocol Fee',
+                    '${protocolCrossFeeAmt.toStringAsFixed(6)} ${q.fromSymbol}',
+                  ),
+                ],
+              ),
+            ),
+          ] else ...[
+            _quoteRow(
+              dexQ != null
+                  ? 'Total Fee (${dexQ.effectiveFeeBps} bps)'
+                  : (q.platformFeePct > 0
+                      ? 'Configured fee estimate'
+                      : 'Provider fee'),
+              q.platformFeePct > 0
+                  ? '${q.platformFeePct.toStringAsFixed(2)}% (${q.platformFeeAmount.toStringAsFixed(6)} ${q.fromSymbol})'
+                  : 'Not available in this quote',
+            ),
+            if (dexQ != null || q.platformFeeAmount > 0) ...[
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: palette.inputWell,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: palette.border),
+                ),
+                child: Column(
+                  children: [
+                    AtomicFeeSplitBar(
+                      palette: palette,
+                      lpAmount: lpShareAmt,
+                      builderAmount: builderShareAmt,
+                      protocolAmount: protocolShareAmt,
+                      tokenSymbol: q.fromSymbol,
+                      builderHandle: _selectedHookId == '@handle' &&
+                              _customHookCtrl.text.trim().isNotEmpty
+                          ? _customHookCtrl.text.trim()
+                          : '@builder.eqx',
+                      feeBps: dexQ?.effectiveFeeBps,
+                    ),
+                    const SizedBox(height: 10),
+                    _quoteRow(
+                      'LP Share (50%)',
+                      '${lpShareAmt.toStringAsFixed(6)} ${q.fromSymbol}',
+                    ),
+                    const SizedBox(height: 4),
+                    _quoteRow(
+                      'App Builder Share (33.33%)',
+                      '${builderShareAmt.toStringAsFixed(6)} ${q.fromSymbol}',
+                    ),
+                    const SizedBox(height: 4),
+                    _quoteRow(
+                      'Protocol Share (16.67%)',
+                      '${protocolShareAmt.toStringAsFixed(6)} ${q.fromSymbol}',
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ],
+          if (dexQ != null) ...[
+            const SizedBox(height: 8),
+            _quoteRow(
+              'Price Impact / Drain',
+              '${dexQ.priceImpactPct.toStringAsFixed(2)}% • ${(dexQ.reserveDrainBps / 100).toStringAsFixed(2)}% pool drain',
+            ),
+            if (dexQ.rebateAtomic > BigInt.zero) ...[
+              const SizedBox(height: 8),
+              _quoteRow(
+                'Protocol Cashback Rebate',
+                '+${EquinoxDexService.formatAtomic(dexQ.rebateAtomic)} ${dexQ.inputToken}',
+              ),
+            ],
+            if (dexQ.emittedEvents.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              _quoteRow('Hook Events', dexQ.emittedEvents.join(', ')),
+            ],
+          ],
           const SizedBox(height: 8),
           _quoteRow('Route', q.routeDescription),
         ],
@@ -841,8 +2093,9 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
 }
 
 Color _swapCoinColor(String sym) {
-  switch (sym) {
+  switch (sym.toUpperCase()) {
     case 'EQX':
+    case 'TEQX':
       return const Color(0xFFF5B731);
     case 'BTC':
       return const Color(0xFFF7931A);
@@ -850,11 +2103,17 @@ Color _swapCoinColor(String sym) {
       return const Color(0xFF627EEA);
     case 'SOL':
       return const Color(0xFF14F195);
+    case 'TON':
+      return const Color(0xFF0098EA);
+    case 'ARB-USDT':
+      return const Color(0xFF28A0F0);
     case 'BNB':
       return const Color(0xFFF3BA2F);
     case 'USDT':
+    case 'TUSDT':
       return const Color(0xFF26A17B);
     case 'USDC':
+    case 'TUSDC':
       return const Color(0xFF2775CA);
     case 'TRX':
       return const Color(0xFFEF0027);
@@ -866,18 +2125,19 @@ Color _swapCoinColor(String sym) {
 /// Bottom-sheet coin picker
 class _CoinPickerSheet extends StatelessWidget {
   final ThemePalette palette;
+  final List<SwapCoin> coins;
   final SwapCoin exclude;
 
   const _CoinPickerSheet({
     required this.palette,
+    required this.coins,
     required this.exclude,
   });
 
   @override
   Widget build(BuildContext context) {
-    final coins = SwapAggregatorService.popularCoins
-        .where((c) => c.symbol != exclude.symbol)
-        .toList();
+    final filtered =
+        coins.where((c) => c.symbol != exclude.symbol).toList();
     return Container(
       decoration: BoxDecoration(
         gradient: LinearGradient(
@@ -942,7 +2202,7 @@ class _CoinPickerSheet extends StatelessWidget {
                   border: Border.all(color: palette.border),
                 ),
                 child: Text(
-                  '${coins.length} ASSETS',
+                  '${filtered.length} ASSETS',
                   style: const TextStyle(
                     color: ThemePalette.disabledText,
                     fontSize: 10,
@@ -957,10 +2217,10 @@ class _CoinPickerSheet extends StatelessWidget {
           Flexible(
             child: ListView.separated(
               shrinkWrap: true,
-              itemCount: coins.length,
+              itemCount: filtered.length,
               separatorBuilder: (_, __) => const SizedBox(height: 8),
               itemBuilder: (ctx, i) {
-                final c = coins[i];
+                final c = filtered[i];
                 final color = _swapCoinColor(c.symbol);
                 return EqxHoverSurface(
                   borderRadius: BorderRadius.circular(14),
@@ -1018,7 +2278,7 @@ class _CoinPickerSheet extends StatelessWidget {
                                 ),
                               ),
                               Text(
-                                c.name,
+                                '${c.name} • ${c.chainHint ?? SwapAggregatorService.chainForSymbol(c.symbol)}',
                                 style: const TextStyle(
                                   color: ThemePalette.disabledText,
                                   fontSize: 12,

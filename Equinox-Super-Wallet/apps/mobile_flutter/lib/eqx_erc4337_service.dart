@@ -1,13 +1,12 @@
 import 'dart:convert';
 import 'dart:typed_data';
-import 'package:bip32/bip32.dart' as bip32;
-import 'package:bip39/bip39.dart' as bip39;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'services/biometric_service.dart';
 import 'package:web3dart/crypto.dart';
 import 'package:web3dart/web3dart.dart';
 import 'eqx_multichain_vault.dart';
+import 'services/multichain_wallet_service.dart';
 import 'services/network_controller.dart';
 
 class BaseSepoliaState {
@@ -59,10 +58,7 @@ class EqxErc4337Service {
 
   static Future<EthPrivateKey> _loadOwnerKey() async {
     final seed = await EqxMultiChainVault.requireUnlockedSeed();
-    final seedBytes = bip39.mnemonicToSeed(seed);
-    final root = bip32.BIP32.fromSeed(seedBytes);
-    final child = root.derivePath("m/44'/60'/0'/0/0");
-    return EthPrivateKey(child.privateKey!);
+    return MultichainWalletService.deriveVerifiedEvmPrivateKey(seed);
   }
 
   static Future<BaseSepoliaState> fetchBaseSepoliaState() async {

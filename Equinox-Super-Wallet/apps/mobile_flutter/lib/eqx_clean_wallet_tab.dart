@@ -11,15 +11,19 @@ import 'eqx_easy_pay_sheet.dart';
 import 'eqx_gasless_usdc_sheet.dart';
 import 'eqx_multichain_vault.dart';
 import 'eqx_pos_pay_any_coin.dart';
+import 'eqx_swap_screen.dart';
 import 'eqx_v2_rpc_sheet.dart';
 import 'screens/auto_earn_screen.dart';
 import 'screens/crypto_sip_screen.dart';
 import 'screens/rewards_screen.dart';
 import 'screens/scam_shield_screen.dart';
+import 'services/equinox_dex_service.dart';
+import 'services/equinox_intent_service.dart';
 import 'services/equinox_rpc_service.dart';
 import 'services/market_feed_service.dart';
 import 'services/network_controller.dart';
 import 'services/theme_controller.dart';
+import 'widgets/ai_intent_command_bar.dart';
 import 'widgets/buy_crypto_sheet.dart';
 import 'widgets/network_switcher_pill.dart';
 import 'widgets/pro_candlestick_chart.dart';
@@ -42,9 +46,18 @@ class _MarketSpot {
 }
 
 class EqxCleanWalletTab extends StatefulWidget {
-  const EqxCleanWalletTab({super.key, this.eqxHttpClient});
+  const EqxCleanWalletTab({
+    super.key,
+    this.eqxHttpClient,
+    this.onOpenSwapIntent,
+    this.swapDexService,
+    this.initialUsdPrices,
+  });
 
   final http.Client? eqxHttpClient;
+  final ValueChanged<EquinoxParsedIntent>? onOpenSwapIntent;
+  final EquinoxDexService? swapDexService;
+  final Map<String, double>? initialUsdPrices;
 
   @override
   State<EqxCleanWalletTab> createState() => _EqxCleanWalletTabState();
@@ -56,14 +69,26 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     'ETHUSDT',
     'BNBUSDT',
     'SOLUSDT',
+    'TONUSDT',
     'AVAXUSDT',
     'LINKUSDT',
+  ];
+
+  static const _chainFilters = <String>[
+    'All Chains',
+    'Equinox',
+    'Bitcoin',
+    'Ethereum',
+    'Arbitrum',
+    'Solana',
+    'TON',
   ];
 
   bool _loading = true;
   bool _hideBalance = false;
   bool _claimingFaucet = false;
   bool _opIsBuy = true;
+  String _selectedChainFilter = 'All Chains';
   int _lastNetworkEpoch = NetworkController.instance.cacheEpoch;
   int _lastBalanceRevision = NetworkController.instance.balanceRevision;
   int _eqxBalanceVersion = 0;
@@ -74,6 +99,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   MultiChainAddresses? _addrs;
   List<ChainBalance> _balances = [];
   Set<String> _visibleAssetIds = {};
+  late Map<String, double> _liveUsdPrices;
   List<_MarketSpot> _spots = const [
     _MarketSpot(
       symbol: 'BTC',
@@ -101,6 +127,11 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   @override
   void initState() {
     super.initState();
+    _liveUsdPrices = <String, double>{
+      'USDT': 1.0,
+      'USDC': 1.0,
+      ...?widget.initialUsdPrices,
+    };
     NetworkController.instance.addListener(_onNetworkChanged);
     if (NetworkController.instance.backgroundPollingEnabled) {
       _loadRealVault();
@@ -309,7 +340,10 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
       });
     } catch (_) {
       if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
-        setState(() => _loading = false);
+        setState(() {
+          _addrs = null;
+          _loading = false;
+        });
       }
     }
   }
@@ -360,13 +394,20 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
           return _buildSpot(sym, open, high, low, last, pct);
         }).toList();
         if (mounted && parsed.isNotEmpty) {
-          setState(() => _spots = parsed);
+          setState(() {
+            _spots = parsed;
+            for (final s in parsed) {
+              if (s.price > 0) {
+                _liveUsdPrices[s.symbol.toUpperCase()] = s.price;
+              }
+            }
+          });
           return;
         }
       }
 
       // 2. Fallback to Coinbase Exchange 24h stats
-      const cbCoins = ['BTC', 'ETH', 'SOL', 'AVAX', 'LINK'];
+      const cbCoins = ['BTC', 'ETH', 'SOL', 'TON', 'AVAX', 'LINK'];
       final results = await Future.wait(
         cbCoins.map((sym) async {
           final stats = await MarketFeedService.getCoinbaseJson(
@@ -387,7 +428,14 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
       );
       final parsed = results.whereType<_MarketSpot>().toList();
       if (mounted && parsed.isNotEmpty) {
-        setState(() => _spots = parsed);
+        setState(() {
+          _spots = parsed;
+          for (final s in parsed) {
+            if (s.price > 0) {
+              _liveUsdPrices[s.symbol.toUpperCase()] = s.price;
+            }
+          }
+        });
       }
     } catch (_) {
       // Keep graceful offline sparklines if all feeds are unreachable.
@@ -482,12 +530,89 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     );
   }
 
-  void _openSendSheet() {
+  void _openSendSheet({
+    String? initialAsset,
+    String? initialAmount,
+    String? initialRecipient,
+    String? initialNote,
+    String? intentSourceLabel,
+  }) {
+    final netCtrl = NetworkController.instance;
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (_) => const EqxEasyPaySheet(),
+      builder: (_) => EqxEasyPaySheet(
+        initialAsset:
+            initialAsset ?? (netCtrl.isTestnet ? netCtrl.symbol : null),
+        initialAmount: initialAmount,
+        initialRecipient: initialRecipient,
+        initialNote: initialNote,
+        intentSourceLabel: intentSourceLabel,
+        httpClient: widget.eqxHttpClient,
+      ),
+    );
+  }
+
+  Future<void> _executeParsedIntent(EquinoxParsedIntent intent) async {
+    await EquinoxDeepLinkController.applyNetworkHintIfNeeded(
+      intent.networkHint,
+    );
+    if (!mounted) return;
+
+    if (intent.kind == EquinoxIntentKind.send) {
+      _openSendSheet(
+        initialAsset: intent.asset,
+        initialAmount: intent.amountText,
+        initialRecipient: intent.recipient,
+        initialNote: intent.memo,
+        intentSourceLabel: intent.source == EquinoxIntentSource.deepLink
+            ? 'equinox://pay Deep Link'
+            : 'AI Intent Command',
+      );
+      return;
+    }
+
+    if (widget.onOpenSwapIntent != null) {
+      widget.onOpenSwapIntent!(intent);
+      return;
+    }
+
+    final palette = ThemeController.paletteFor(ThemeController.currentSkin);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: palette.background,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => SizedBox(
+        height: MediaQuery.of(ctx).size.height * 0.88,
+        child: Column(
+          children: [
+            const SizedBox(height: 10),
+            Container(
+              width: 42,
+              height: 4,
+              decoration: BoxDecoration(
+                color: Colors.white24,
+                borderRadius: BorderRadius.circular(4),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: EqxSwapScreen(
+                dexService: widget.swapDexService,
+                initialFromSymbol: intent.fromToken,
+                initialToSymbol: intent.toToken,
+                initialAmount: intent.amountText,
+                initialFeeTierBps: intent.feeTierBps,
+                initialHookId: intent.hookId,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -502,7 +627,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     );
   }
 
-  void _openReceiveSheet() {
+  void _openReceiveSheet([String? initialChain]) {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -523,7 +648,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                 borderRadius: BorderRadius.circular(4),
               ),
             ),
-            const Expanded(child: EqxCleanMerchantTab()),
+            Expanded(child: EqxCleanMerchantTab(initialChain: initialChain)),
           ],
         ),
       ),
@@ -549,6 +674,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
         return const Color(0xFFEF0027);
       case 'SOL':
         return const Color(0xFF14F195);
+      case 'TON':
+        return const Color(0xFF0098EA);
       case 'USDT':
         return const Color(0xFF26A17B);
       case 'LINK':
@@ -634,6 +761,12 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               children: [
                 const TestnetModeBanner(),
                 if (netConfig.isTestnet) const SizedBox(height: 14),
+                AiIntentCommandBar(
+                  palette: palette,
+                  onExecuteIntent: (intent) =>
+                      unawaited(_executeParsedIntent(intent)),
+                ),
+                const SizedBox(height: 14),
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -726,6 +859,13 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
             children: [
               const TestnetModeBanner(),
               if (netConfig.isTestnet) const SizedBox(height: 10),
+              AiIntentCommandBar(
+                palette: palette,
+                compact: true,
+                onExecuteIntent: (intent) =>
+                    unawaited(_executeParsedIntent(intent)),
+              ),
+              const SizedBox(height: 12),
               _buildHorizonBalanceCard(
                 palette: palette,
                 netConfig: netConfig,
@@ -2014,10 +2154,73 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     );
   }
 
+  bool _matchesChainFilter(ChainBalance item) {
+    switch (_selectedChainFilter) {
+      case 'All Chains':
+        return true;
+      case 'Equinox':
+        return item.symbol == 'EQX' ||
+            item.symbol == 'tEQX' ||
+            item.chainName.toLowerCase().contains('equinox');
+      case 'Bitcoin':
+        return item.symbol == 'BTC' || item.chainName == 'Bitcoin';
+      case 'Ethereum':
+        return item.chainName == 'Ethereum';
+      case 'Arbitrum':
+        return item.chainName.startsWith('Arbitrum');
+      case 'Solana':
+        return item.chainName == 'Solana' || item.symbol == 'SOL';
+      case 'TON':
+        return item.chainName == 'TON' || item.symbol == 'TON';
+      default:
+        return true;
+    }
+  }
+
+  String _receiveChainCodeForAsset(ChainBalance item) {
+    if (item.symbol == 'BTC' || item.chainName == 'Bitcoin') return 'BTC';
+    if (item.symbol == 'SOL' || item.chainName == 'Solana') return 'SOL';
+    if (item.symbol == 'TON' || item.chainName == 'TON') return 'TON';
+    if (item.chainName.startsWith('Arbitrum')) return 'ARB';
+    if (item.symbol == 'USDT') return 'USDT';
+    if (item.symbol == 'USDC') return 'USDC';
+    if (item.symbol == 'EQX' ||
+        item.symbol == 'tEQX' ||
+        item.chainName.toLowerCase().contains('equinox')) {
+      return 'EQX';
+    }
+    return 'ETH';
+  }
+
+  String? _formatLiveUsdLabel(ChainBalance item) {
+    final unitPrice = _liveUsdPrices[item.symbol.toUpperCase()];
+    if (unitPrice == null || unitPrice <= 0) return null;
+    final parsedBal = double.tryParse(item.balance.trim());
+    if (parsedBal != null && parsedBal >= 0) {
+      final usdVal = parsedBal * unitPrice;
+      final formattedVal = usdVal >= 1000
+          ? usdVal.toStringAsFixed(2)
+          : usdVal >= 1
+              ? usdVal.toStringAsFixed(2)
+              : usdVal.toStringAsFixed(4);
+      final formattedPrice = unitPrice >= 100
+          ? unitPrice.toStringAsFixed(2)
+          : unitPrice.toStringAsFixed(3);
+      return '\$$formattedVal (\$$formattedPrice)';
+    }
+    final formattedPrice = unitPrice >= 100
+        ? unitPrice.toStringAsFixed(2)
+        : unitPrice.toStringAsFixed(3);
+    return 'Spot \$$formattedPrice';
+  }
+
   Widget _buildAssetsSection(
     ThemePalette palette,
     List<ChainBalance> visibleBalances,
   ) {
+    final filteredBalances =
+        visibleBalances.where(_matchesChainFilter).toList(growable: false);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -2048,7 +2251,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                     border: Border.all(color: palette.border),
                   ),
                   child: Text(
-                    '${visibleBalances.length} Networks',
+                    '${filteredBalances.length} Networks',
                     style: const TextStyle(
                       color: Color(0xFFA1A1AA),
                       fontSize: 10,
@@ -2076,6 +2279,37 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
           ],
         ),
         const SizedBox(height: 10),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: _chainFilters.map((label) {
+            final selected = _selectedChainFilter == label;
+            return ChoiceChip(
+              key: ValueKey('dashboard-chain-filter-$label'),
+              label: Text(
+                label,
+                style: TextStyle(
+                  color: selected ? palette.onPrimary : const Color(0xFFD4D4D8),
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              selected: selected,
+              showCheckmark: false,
+              selectedColor: palette.primary,
+              backgroundColor: palette.raisedSurface,
+              side: BorderSide(
+                color: selected ? palette.primary : palette.border,
+              ),
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 0),
+              onSelected: (_) {
+                setState(() => _selectedChainFilter = label);
+              },
+            );
+          }).toList(),
+        ),
+        const SizedBox(height: 10),
         if (_loading)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 42),
@@ -2090,30 +2324,31 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
           Container(
             decoration: eqxElevatedCardDecoration(palette, radius: 18),
             child: Column(
-              children: visibleBalances.isEmpty
-                  ? const [
+              children: filteredBalances.isEmpty
+                  ? [
                       Padding(
-                        padding: EdgeInsets.all(20),
+                        padding: const EdgeInsets.all(20),
                         child: Text(
-                          'No assets selected. Manage Crypto to show assets.',
+                          visibleBalances.isEmpty
+                              ? 'No assets selected. Manage Crypto to show assets.'
+                              : 'No assets match $_selectedChainFilter.',
                           textAlign: TextAlign.center,
-                          style: TextStyle(color: Color(0xFF9CA3AF)),
+                          style: const TextStyle(color: Color(0xFF9CA3AF)),
                         ),
                       ),
                     ]
-                  : List.generate(visibleBalances.length, (i) {
-                      final item = visibleBalances[i];
-                      final isLast = i == visibleBalances.length - 1;
+                  : List.generate(filteredBalances.length, (i) {
+                      final item = filteredBalances[i];
+                      final isLast = i == filteredBalances.length - 1;
                       final col = _coinColor(item.symbol);
+                      final usdLabel = _formatLiveUsdLabel(item);
+                      final receiveCode = _receiveChainCodeForAsset(item);
                       return Column(
                         children: [
                           InkWell(
                             onTap: item.address.isEmpty
                                 ? null
-                                : () => _copy(
-                                      '${item.symbol} Address',
-                                      item.address,
-                                    ),
+                                : () => _openReceiveSheet(receiveCode),
                             borderRadius: BorderRadius.circular(18),
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
@@ -2188,16 +2423,61 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                                       ),
                                       const SizedBox(height: 3),
                                       Text(
-                                        item.address.isEmpty
-                                            ? 'Not configured'
-                                            : 'Tap to copy',
-                                        style: const TextStyle(
-                                          color: Color(0xFF71717A),
+                                        _hideBalance
+                                            ? '••••'
+                                            : (usdLabel ??
+                                                (item.address.isEmpty
+                                                    ? 'Not configured'
+                                                    : 'Tap for QR')),
+                                        style: TextStyle(
+                                          color: usdLabel != null
+                                              ? const Color(0xFF10B981)
+                                              : const Color(0xFF71717A),
                                           fontSize: 10,
+                                          fontFamily:
+                                              usdLabel != null ? 'monospace' : null,
                                         ),
                                       ),
                                     ],
                                   ),
+                                  if (item.address.isNotEmpty) ...[
+                                    const SizedBox(width: 8),
+                                    IconButton(
+                                      key: ValueKey('receive-qr-${item.chainName}'),
+                                      tooltip: 'Receive QR',
+                                      visualDensity: VisualDensity.compact,
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 30,
+                                        minHeight: 30,
+                                      ),
+                                      onPressed: () => _openReceiveSheet(receiveCode),
+                                      icon: Icon(
+                                        Icons.qr_code_2_rounded,
+                                        size: 18,
+                                        color: palette.primary,
+                                      ),
+                                    ),
+                                    IconButton(
+                                      key: ValueKey('copy-addr-${item.chainName}'),
+                                      tooltip: 'Copy Address',
+                                      visualDensity: VisualDensity.compact,
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 28,
+                                        minHeight: 28,
+                                      ),
+                                      onPressed: () => _copy(
+                                        '${item.chainName} Address',
+                                        item.address,
+                                      ),
+                                      icon: const Icon(
+                                        Icons.copy_rounded,
+                                        size: 15,
+                                        color: Color(0xFF94A3B8),
+                                      ),
+                                    ),
+                                  ],
                                 ],
                               ),
                             ),

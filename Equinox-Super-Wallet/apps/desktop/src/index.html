@@ -939,24 +939,105 @@
 
       <!-- MODULE 05: SWAP & BRIDGE -->
       <div id="page-05" class="mod-page">
-        <div class="card" style="max-width:600px;">
-          <div class="card-title"><span>INSTANT MULTI-ASSET AMM SWAP</span><span>0.1% FEE</span></div>
-          <select id="swpDirection" onchange="updateSwapQuoteLive()">
-            <option value="EQX_USDT">EQX -> USDT</option>
-            <option value="USDT_EQX">USDT -> EQX</option>
-            <option value="BNB_EQX">BNB -> EQX</option>
-            <option value="BTC_EQX">BTC -> EQX</option>
-            <option value="ETH_EQX">ETH -> EQX</option><option value="SOL_EQX">SOL -> EQX</option>
-          </select>
-          <input class="input-box" id="swpInput" type="number" value="100" oninput="updateSwapQuoteLive()" />
-          <div class="pct-row">
-            <button class="pct-btn" onclick="fillSwapPct(0.10)">10%</button>
-            <button class="pct-btn" onclick="fillSwapPct(0.25)">25%</button>
-            <button class="pct-btn" onclick="fillSwapPct(0.50)">50%</button>
-            <button class="pct-btn" onclick="fillSwapPct(0.95)">MAX</button>
+        <div class="card" style="max-width:760px;">
+          <div class="card-title">
+            <span>INSTANT MULTI-ASSET DEX SWAP</span>
+            <span id="dexNodeStatusPill" style="color:var(--gold);">LOCAL AMM PREVIEW</span>
           </div>
-          <div class="kv-row" style="margin-bottom:12px;"><span>Estimated Output:</span><span id="swpQuoteOut" style="color:var(--success); font-size:14px;">244.68 USDT</span></div>
-          <button class="q-btn gold" style="width:100%; padding:11px;" onclick="executeAmmSwap()">Swap Now</button>
+          <div style="display:flex; gap:8px; margin-bottom:14px; flex-wrap:wrap;">
+            <button class="pct-btn active" id="dex-tab-swap" onclick="EQX_DEX_SWAP.switchSubTab('swap')">Swap</button>
+            <button class="pct-btn" id="dex-tab-fees" onclick="EQX_DEX_SWAP.switchSubTab('fees')">Dynamic Fee Tiers</button>
+            <button class="pct-btn" id="dex-tab-hooks" onclick="EQX_DEX_SWAP.switchSubTab('hooks')">Programmable Hooks</button>
+            <button class="pct-btn" id="dex-tab-liquidity" onclick="EQX_DEX_SWAP.switchSubTab('liquidity')">Liquidity Management</button>
+            <button class="pct-btn" style="margin-left:auto;" onclick="EQX_DEX_SWAP.syncFromNode()">Sync Node</button>
+          </div>
+
+          <div id="dex-pane-swap">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <span style="font-size:12px; color:var(--muted);">Active Fee Tier</span>
+              <span id="dexSwapFeeBadge" style="font-size:11px; font-weight:700; color:var(--gold);">30 BPS (DYNAMIC)</span>
+            </div>
+            <select id="swpDirection" onchange="updateSwapQuoteLive()">
+              <option value="EQX_USDT">EQX -> USDT</option>
+              <option value="USDT_EQX">USDT -> EQX</option>
+              <option value="BNB_EQX">BNB -> EQX</option>
+              <option value="BTC_EQX">BTC -> EQX</option>
+              <option value="ETH_EQX">ETH -> EQX</option><option value="SOL_EQX">SOL -> EQX</option>
+            </select>
+            <select id="dexActiveHookSelect" onchange="EQX_DEX_SWAP.onHookModeChange(this.value)" style="margin-top:8px;">
+              <option value="standard">standard (Default)</option>
+              <option value="anti_whale_2pct">anti_whale_2pct (Max 2% Impact)</option>
+              <option value="auto_dca">auto_dca (Recurring Micro-Swap)</option>
+              <option value="@handle">@handle.eqx (Custom Handle)</option>
+            </select>
+            <div id="dexCustomHookWrap" style="display:none; margin-top:8px;">
+              <input class="input-box" id="dexCustomHookInput" placeholder="@builder.eqx" oninput="EQX_DEX_SWAP.refreshQuote()" />
+            </div>
+            <input class="input-box" id="swpInput" type="number" value="100" oninput="updateSwapQuoteLive()" style="margin-top:8px;" />
+            <div class="pct-row">
+              <button class="pct-btn" onclick="fillSwapPct(0.10)">10%</button>
+              <button class="pct-btn" onclick="fillSwapPct(0.25)">25%</button>
+              <button class="pct-btn" onclick="fillSwapPct(0.50)">50%</button>
+              <button class="pct-btn" onclick="fillSwapPct(0.95)">MAX</button>
+            </div>
+            <div class="kv-row" style="margin-bottom:8px;"><span>Estimated Output:</span><span id="swpQuoteOut" style="color:var(--success); font-size:14px;">244.68 USDT</span></div>
+            <div id="dexQuoteBreakdown" style="margin-bottom:12px; padding:10px; border-radius:10px; background:rgba(0,0,0,0.22); border:1px solid rgba(255,255,255,0.08);"></div>
+            <button class="q-btn gold" style="width:100%; padding:11px;" onclick="executeAmmSwap()">Swap Now</button>
+          </div>
+
+          <div id="dex-pane-fees" style="display:none;">
+            <select id="dexPoolSelect" onchange="EQX_DEX_SWAP.onPoolChange(this.value)"></select>
+            <select id="dexFeeTierSelect" style="margin-top:8px;">
+              <option value="stable">Stable Pairs — 0.03% (3 bps)</option>
+              <option value="standard">Standard Pairs — 0.30% (30 bps)</option>
+              <option value="high_volatility">High Volatility — 0.90% (90 bps)</option>
+            </select>
+            <label style="display:flex; align-items:center; gap:8px; margin:10px 0; font-size:12.5px;">
+              <input type="checkbox" id="dexDynamicFeeToggle" checked />
+              <span>Enable Dynamic Auto-Scaling (Impact + Volatility EMA + Mempool)</span>
+            </label>
+            <div class="kv-row"><span>3-Way Fee Split</span><span>50% LP • 33.33% Builder • 16.67% Founder</span></div>
+            <button class="q-btn primary" style="width:100%; margin-top:10px;" onclick="EQX_DEX_SWAP.applyFeeTier()">Apply Pool Fee Tier</button>
+          </div>
+
+          <div id="dex-pane-hooks" style="display:none;">
+            <div class="kv-row"><span>Register Custom Programmable Hook</span><span>Before / After / Both</span></div>
+            <input class="input-box" id="dexHookName" placeholder="Hook Name (e.g. Slippage Guard)" style="margin-top:8px;" />
+            <div style="display:flex; gap:8px; margin-top:8px;">
+              <select id="dexHookPhase" style="flex:1;">
+                <option value="before_swap">before_swap</option>
+                <option value="after_swap">after_swap</option>
+                <option value="both">both</option>
+              </select>
+              <select id="dexHookRuleType" style="flex:1;">
+                <option value="max_slippage_bps">Max Slippage (bps)</option>
+                <option value="max_trade_size_bps">Whale Guard (bps)</option>
+                <option value="cooldown_blocks">Cooldown (blocks)</option>
+                <option value="protocol_cashback_bps">Cashback Rebate (bps)</option>
+                <option value="fee_surcharge_bps">Fee Delta (bps)</option>
+                <option value="circuit_breaker_bps">Circuit Breaker (bps)</option>
+                <option value="emit_event">Emit Event Tag</option>
+              </select>
+            </div>
+            <input class="input-box" id="dexHookRuleValue" value="200" placeholder="Rule value (e.g. 200 bps or event tag)" style="margin-top:8px;" />
+            <button class="q-btn primary" style="width:100%; margin-top:8px; margin-bottom:12px;" onclick="EQX_DEX_SWAP.registerHook()">Register Swap Hook</button>
+            <div id="dexHooksList"></div>
+          </div>
+
+          <div id="dex-pane-liquidity" style="display:none;">
+            <div id="dexLpStats" style="margin-bottom:10px;"></div>
+            <div style="display:flex; gap:8px;">
+              <input class="input-box" id="dexLpAmtA" type="number" value="100" placeholder="Token A amount" style="flex:1;" />
+              <input class="input-box" id="dexLpAmtB" type="number" value="50" placeholder="Token B amount" style="flex:1;" />
+            </div>
+            <input class="input-box" id="dexLpLockHeight" type="number" placeholder="Optional LP Lock Until Block Height" style="margin-top:8px;" />
+            <button class="q-btn primary" style="width:100%; margin-top:8px;" onclick="EQX_DEX_SWAP.addLiquidity()">Add Liquidity</button>
+            <div style="display:flex; gap:8px; margin-top:10px;">
+              <button class="pct-btn" style="flex:1;" onclick="EQX_DEX_SWAP.removeLiquidity(25)">Remove 25% LP</button>
+              <button class="pct-btn" style="flex:1;" onclick="EQX_DEX_SWAP.removeLiquidity(50)">Remove 50% LP</button>
+              <button class="pct-btn" style="flex:1;" onclick="EQX_DEX_SWAP.removeLiquidity(100)">Remove 100% LP</button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -2439,6 +2520,7 @@ EQX_EXCHANGE_GATEWAY.startAutoDepositWatcher();
 <script src="js/jsQR.min.js"></script>
 <script src="js/eqx-corporate-qr.js"></script>
 <script src="js/eqx-v2-rpc.js"></script>
+<script src="js/dex-swap.js"></script>
 </body>
 </html>
 

@@ -11,6 +11,8 @@ use equinox_consensus::{
     calculate_block_subsidy, ATOMIC_UNITS_PER_EQX, GENESIS_PREMINE_ATOMIC, MAX_SUPPLY_ATOMIC,
     MINEABLE_SUPPLY_ATOMIC,
 };
+use equinox_crypto::pq::{verify_mldsa44, DOMAIN_X402_PAYMENT_V1};
+use equinox_crypto::session::{verify_x402_agent_payment, x402_payment_payload, SessionKeyGrant};
 use equinox_network::protocol::WireMessage;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -18,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::genesis::{from_hex, to_hex};
 use crate::runtime::{NetworkMode, NodeState, PeerBroadcaster, SharedNode};
 use crate::script::format_eqx_handle;
-use crate::tx::{OutputPayload, SignedTransaction};
+use crate::tx::{OutputPayload, SignedTransaction, TX_VERSION_V3};
 
 const MAX_HTTP_BYTES: usize = 262_144;
 
@@ -39,7 +41,7 @@ fn send_http_response(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
-fn route_http_request(
+pub(crate) fn route_http_request(
     head: &str,
     body: &[u8],
     node: &SharedNode,
@@ -68,6 +70,9 @@ fn route_http_request(
                     "network": st.mode.name(),
                     "chain_id": st.mode.chain_id(),
                     "faucet_enabled": st.mode == NetworkMode::Testnet,
+                    "dynamic_fee_tiers_enabled": st.is_testnet_9333(),
+                    "swap_hooks_enabled": st.is_testnet_9333(),
+                    "fair_launchpad_enabled": st.is_testnet_9333(),
                     "height": st.storage.tip_height(),
                     "tip_height": st.storage.tip_height(),
                     "finalized_height": st.bft.finalized_height,
@@ -136,6 +141,531 @@ fn extract_second_u64_param(params: &Value) -> Option<u64> {
     }
 }
 
+fn rpc_param_object(params: &Value) -> Option<&serde_json::Map<String, Value>> {
+    match params {
+        Value::Object(map) => Some(map),
+        Value::Array(arr) => arr.first().and_then(|v| v.as_object()),
+        _ => None,
+    }
+}
+
+fn rpc_parse_u128(v: &Value) -> Option<u128> {
+    v.as_u64()
+        .map(|n| n as u128)
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u128>().ok()))
+}
+
+fn rpc_parse_u64(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn rpc_parse_fixed_hex<const N: usize>(
+    map: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<[u8; N], String> {
+    let raw = map
+        .get(field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("Missing or invalid '{}' hex string", field))?;
+    let clean = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    let bytes = from_hex(clean)?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("Field '{}' must decode to exactly {} bytes", field, N))
+}
+
+fn handle_create_session_grant(params: &Value, id: &Value, st: &mut NodeState) -> Value {
+    let Some(map) = rpc_param_object(params) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "error": { "code": -32602, "message": "Expected object params for eqx_createSessionGrant" },
+            "id": id
+        });
+    };
+
+    let active_chain_id = st.mode.chain_id();
+    let owner_pubkey = match rpc_parse_fixed_hex::<32>(map, "owner_pubkey") {
+        Ok(k) => k,
+        Err(e) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32602, "message": e },
+                "id": id
+            });
+        }
+    };
+    let agent_pubkey = match rpc_parse_fixed_hex::<32>(map, "agent_pubkey") {
+        Ok(k) => k,
+        Err(e) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32602, "message": e },
+                "id": id
+            });
+        }
+    };
+    let owner_signature = match rpc_parse_fixed_hex::<64>(map, "owner_signature") {
+        Ok(s) => s,
+        Err(e) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32602, "message": e },
+                "id": id
+            });
+        }
+    };
+    let Some(max_spend_per_day) = map.get("max_spend_per_day").and_then(rpc_parse_u128) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "error": { "code": -32602, "message": "Missing or invalid 'max_spend_per_day'" },
+            "id": id
+        });
+    };
+    let Some(total_spend_cap) = map.get("total_spend_cap").and_then(rpc_parse_u128) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "error": { "code": -32602, "message": "Missing or invalid 'total_spend_cap'" },
+            "id": id
+        });
+    };
+    let Some(expires_at_height) = map.get("expires_at_height").and_then(rpc_parse_u64) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "error": { "code": -32602, "message": "Missing or invalid 'expires_at_height'" },
+            "id": id
+        });
+    };
+    let grant_chain_id = map
+        .get("chain_id")
+        .and_then(rpc_parse_u64)
+        .unwrap_or(active_chain_id);
+
+    let grant = SessionKeyGrant {
+        owner_pubkey,
+        agent_pubkey,
+        max_spend_per_day,
+        total_spend_cap,
+        expires_at_height,
+        chain_id: grant_chain_id,
+        owner_signature,
+    };
+
+    let current_height = st.storage.tip_height();
+    let owner_addr = st.format_address(&grant.owner_hash160());
+    match st
+        .session_tracker
+        .register_grant(grant.clone(), current_height, active_chain_id)
+    {
+        Ok(session_id) => {
+            let rec = st.session_tracker.get(&session_id).unwrap();
+            let spent_today = rec.effective_spent_today(current_height);
+            json!({
+                "jsonrpc": "2.0",
+                "result": {
+                    "session_id": to_hex(&session_id),
+                    "status": "active",
+                    "chain_id": active_chain_id,
+                    "owner_pubkey": to_hex(&grant.owner_pubkey),
+                    "agent_pubkey": to_hex(&grant.agent_pubkey),
+                    "owner_address": owner_addr,
+                    "max_spend_per_day": grant.max_spend_per_day.to_string(),
+                    "total_spend_cap": grant.total_spend_cap.to_string(),
+                    "expires_at_height": grant.expires_at_height,
+                    "spent_today": spent_today.to_string(),
+                    "total_spent": rec.total_spent.to_string(),
+                    "remaining_today": grant.max_spend_per_day.saturating_sub(spent_today).to_string(),
+                    "remaining_total": grant.total_spend_cap.saturating_sub(rec.total_spent).to_string(),
+                    "current_height": current_height
+                },
+                "id": id
+            })
+        }
+        Err(reason) => json!({
+            "jsonrpc": "2.0",
+            "error": { "code": -32010, "message": reason },
+            "id": id
+        }),
+    }
+}
+
+fn handle_verify_x402_payment(
+    params: &Value,
+    id: &Value,
+    st: &mut NodeState,
+    broadcast_tx: &mut Option<Vec<u8>>,
+) -> Value {
+    let Some(map) = rpc_param_object(params) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "error": { "code": -32602, "message": "Expected object params for eqx_verifyX402Payment" },
+            "id": id
+        });
+    };
+
+    let active_chain_id = st.mode.chain_id();
+    let settle = map.get("settle").and_then(|v| v.as_bool()).unwrap_or(true);
+    let resource = map
+        .get("resource")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let nonce = map
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    if let Some(raw_hex) = map.get("raw_tx").and_then(|v| v.as_str()) {
+        let clean = raw_hex
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| raw_hex.trim().strip_prefix("0X"))
+            .unwrap_or(raw_hex.trim());
+        let raw_bytes = match from_hex(clean) {
+            Ok(b) => b,
+            Err(e) => {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32602, "message": e },
+                    "id": id
+                });
+            }
+        };
+        let tx = match SignedTransaction::decode_bytes(&raw_bytes) {
+            Ok(t) => t,
+            Err(e) => {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32602, "message": e },
+                    "id": id
+                });
+            }
+        };
+
+        if let Some(expected_rec) = map.get("recipient").and_then(|v| v.as_str()) {
+            let expected_h160 = match st.decode_network_address(expected_rec) {
+                Ok(h) => h,
+                Err(e) => {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32602, "message": e },
+                        "id": id
+                    });
+                }
+            };
+            let min_amount = map
+                .get("min_amount_atomic")
+                .or_else(|| map.get("amount_atomic"))
+                .and_then(rpc_parse_u128)
+                .unwrap_or(1);
+            let paid_to_recipient: u128 = tx
+                .outputs
+                .iter()
+                .filter_map(|o| match &o.payload {
+                    OutputPayload::Lock(cond) if cond.script_hash160() == expected_h160 => {
+                        Some(o.value_atomic)
+                    }
+                    _ => None,
+                })
+                .fold(0u128, |acc, v| acc.saturating_add(v));
+            if paid_to_recipient < min_amount {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "error": {
+                        "code": -32010,
+                        "message": format!(
+                            "x402 payment amount insufficient for recipient: paid {}, required {}",
+                            paid_to_recipient, min_amount
+                        )
+                    },
+                    "id": id
+                });
+            }
+        }
+
+        let txid = tx.txid();
+        let pq_hybrid = tx.version == TX_VERSION_V3;
+        if settle {
+            match st.submit_transaction(tx.clone()) {
+                Ok((_, fee)) => {
+                    *broadcast_tx = Some(raw_bytes);
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "result": {
+                            "verified": true,
+                            "settled": true,
+                            "protocol": "x402",
+                            "status": "settled_in_mempool",
+                            "txid": to_hex(&txid),
+                            "tx_version": tx.version,
+                            "pq_hybrid_verified": pq_hybrid,
+                            "fee_atomic": fee.to_string(),
+                            "resource": resource,
+                            "nonce": nonce
+                        },
+                        "id": id
+                    });
+                }
+                Err(reason) => {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32010, "message": reason },
+                        "id": id
+                    });
+                }
+            }
+        } else {
+            let sighash = tx.sighash();
+            let eval_height = st.storage.tip_height().saturating_add(1);
+            let mut input_values = Vec::with_capacity(tx.inputs.len());
+            for (idx, inp) in tx.inputs.iter().enumerate() {
+                let Some(utxo) = st.storage.get_utxo(&inp.outpoint()) else {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32010, "message": "Referenced UTXO does not exist or already spent" },
+                        "id": id
+                    });
+                };
+                if let Err(e) = tx.verify_input_proof(idx, &sighash, utxo.script_hash160, eval_height) {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32010, "message": e },
+                        "id": id
+                    });
+                }
+                input_values.push(utxo.value_atomic);
+            }
+            if let Some((grant, net_spend)) = tx.session_spend_request(&input_values) {
+                if let Err(e) = st.session_tracker.preview_spend_for_grant(
+                    &grant,
+                    net_spend,
+                    eval_height,
+                    active_chain_id,
+                ) {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32010, "message": e },
+                        "id": id
+                    });
+                }
+            }
+            return json!({
+                "jsonrpc": "2.0",
+                "result": {
+                    "verified": true,
+                    "settled": false,
+                    "protocol": "x402",
+                    "status": "verified_dry_run",
+                    "txid": to_hex(&txid),
+                    "tx_version": tx.version,
+                    "pq_hybrid_verified": pq_hybrid,
+                    "resource": resource,
+                    "nonce": nonce
+                },
+                "id": id
+            });
+        }
+    }
+
+    // Session-key micro-payment verification & deterministic settlement
+    let session_id = match rpc_parse_fixed_hex::<32>(map, "session_id") {
+        Ok(s) => s,
+        Err(e) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32602, "message": format!("Provide either 'raw_tx' or 'session_id': {}", e) },
+                "id": id
+            });
+        }
+    };
+    let recipient_str = map
+        .get("recipient")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let recipient_h160 = match st.decode_network_address(recipient_str) {
+        Ok(h) => h,
+        Err(e) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32602, "message": e },
+                "id": id
+            });
+        }
+    };
+    let Some(amount_atomic) = map.get("amount_atomic").and_then(rpc_parse_u128).filter(|&a| a > 0) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "error": { "code": -32602, "message": "Missing or zero 'amount_atomic'" },
+            "id": id
+        });
+    };
+    let agent_signature = match rpc_parse_fixed_hex::<64>(map, "agent_signature") {
+        Ok(s) => s,
+        Err(e) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32602, "message": e },
+                "id": id
+            });
+        }
+    };
+
+    let Some(rec) = st.session_tracker.get(&session_id).cloned() else {
+        return json!({
+            "jsonrpc": "2.0",
+            "error": { "code": -32004, "message": "Unknown session_id" },
+            "id": id
+        });
+    };
+
+    if verify_x402_agent_payment(
+        &rec.grant.agent_pubkey,
+        active_chain_id,
+        &session_id,
+        &recipient_h160,
+        amount_atomic,
+        &nonce,
+        &resource,
+        &agent_signature,
+    )
+    .is_err()
+    {
+        return json!({
+            "jsonrpc": "2.0",
+            "error": { "code": -32010, "message": "Invalid x402 agent Ed25519 signature" },
+            "id": id
+        });
+    }
+
+    let pq_pk_hex = map.get("mldsa44_pubkey").and_then(|v| v.as_str());
+    let pq_sig_hex = map.get("mldsa44_signature").and_then(|v| v.as_str());
+    let pq_hybrid_verified = match (pq_pk_hex, pq_sig_hex) {
+        (Some(pk_h), Some(sig_h)) => {
+            let Ok(pk_bytes) = from_hex(pk_h) else {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32602, "message": "Invalid mldsa44_pubkey hex" },
+                    "id": id
+                });
+            };
+            let Ok(sig_bytes) = from_hex(sig_h) else {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32602, "message": "Invalid mldsa44_signature hex" },
+                    "id": id
+                });
+            };
+            let payload = x402_payment_payload(
+                active_chain_id,
+                &session_id,
+                &recipient_h160,
+                amount_atomic,
+                &nonce,
+                &resource,
+            );
+            if verify_mldsa44(&pk_bytes, DOMAIN_X402_PAYMENT_V1, &payload, &sig_bytes).is_err() {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32010, "message": "Invalid x402 ML-DSA-44 signature" },
+                    "id": id
+                });
+            }
+            true
+        }
+        (None, None) => false,
+        _ => {
+            return json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32602, "message": "Both mldsa44_pubkey and mldsa44_signature must be provided together" },
+                "id": id
+            });
+        }
+    };
+
+    let nonce_key = if !nonce.is_empty() {
+        let mut h = Sha256::new();
+        h.update(b"EQX_X402_NONCE_V1");
+        h.update(&session_id);
+        h.update(nonce.as_bytes());
+        let key: [u8; 32] = h.finalize().into();
+        if st.x402_spent_nonces.contains(&key) {
+            return json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32010, "message": "x402 payment nonce already settled (replay rejected)" },
+                "id": id
+            });
+        }
+        Some(key)
+    } else {
+        None
+    };
+
+    let eval_height = st.storage.tip_height();
+    let outcome = if settle {
+        st.session_tracker
+            .record_spend_by_id(&session_id, amount_atomic, eval_height)
+    } else {
+        st.session_tracker
+            .preview_spend_by_id(&session_id, amount_atomic, eval_height)
+    };
+
+    match outcome {
+        Ok((remaining_today, remaining_total)) => {
+            if settle {
+                if let Some(nk) = nonce_key {
+                    st.x402_spent_nonces.insert(nk);
+                }
+            }
+            let updated = st.session_tracker.get(&session_id).unwrap();
+            let receipt_hash: [u8; 32] = {
+                let mut h = Sha256::new();
+                h.update(&x402_payment_payload(
+                    active_chain_id,
+                    &session_id,
+                    &recipient_h160,
+                    amount_atomic,
+                    &nonce,
+                    &resource,
+                ));
+                h.update(&agent_signature);
+                h.finalize().into()
+            };
+            json!({
+                "jsonrpc": "2.0",
+                "result": {
+                    "verified": true,
+                    "settled": settle,
+                    "protocol": "x402",
+                    "status": if settle { "settled" } else { "verified_dry_run" },
+                    "session_id": to_hex(&session_id),
+                    "recipient": st.format_address(&recipient_h160),
+                    "amount_atomic": amount_atomic.to_string(),
+                    "spent_today": updated.effective_spent_today(eval_height).to_string(),
+                    "total_spent": updated.total_spent.to_string(),
+                    "remaining_today": remaining_today.to_string(),
+                    "remaining_total": remaining_total.to_string(),
+                    "expires_at_height": updated.grant.expires_at_height,
+                    "pq_hybrid_verified": pq_hybrid_verified,
+                    "receipt_hash": to_hex(&receipt_hash),
+                    "resource": resource,
+                    "nonce": nonce
+                },
+                "id": id
+            })
+        }
+        Err(reason) => json!({
+            "jsonrpc": "2.0",
+            "error": { "code": -32010, "message": reason },
+            "id": id
+        }),
+    }
+}
+
 fn sum_tx_output_atomic(tx: &SignedTransaction) -> u128 {
     tx.outputs
         .iter()
@@ -182,6 +712,7 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
         let mut st = node.lock().unwrap();
         let active_chain_id = st.mode.chain_id();
         let faucet_enabled = st.mode == NetworkMode::Testnet;
+        let is_testnet_9333 = st.is_testnet_9333();
 
         if matches!(
             method,
@@ -194,6 +725,20 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                     "code": -32601,
                     "message": format!(
                         "Faucet endpoint '{}' is strictly disabled on mainnet (faucet_enabled == false)",
+                        method
+                    )
+                },
+                "id": id
+            });
+        }
+
+        if crate::rpc_defi::is_testnet_defi_method(method) && !is_testnet_9333 {
+            return json!({
+                "jsonrpc": "2.0",
+                "error": {
+                    "code": -32601,
+                    "message": format!(
+                        "Endpoint '{}' is strictly enabled on Testnet (chain_id == 9333) only",
                         method
                     )
                 },
@@ -280,6 +825,9 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                         "network": st.mode.name(),
                         "chain_id": active_chain_id,
                         "faucet_enabled": faucet_enabled,
+                        "dynamic_fee_tiers_enabled": is_testnet_9333,
+                        "swap_hooks_enabled": is_testnet_9333,
+                        "fair_launchpad_enabled": is_testnet_9333,
                         "token_name": "Equinox",
                         "symbol": "EQX",
                         "decimals": 8,
@@ -785,6 +1333,13 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                     })
                     .collect();
                 json!({ "jsonrpc": "2.0", "result": blocks, "id": id })
+            }
+            "eqx_createSessionGrant" => handle_create_session_grant(&params, &id, &mut st),
+            "eqx_verifyX402Payment" => {
+                handle_verify_x402_payment(&params, &id, &mut st, &mut broadcast_tx)
+            }
+            _ if crate::rpc_defi::is_testnet_defi_method(method) => {
+                crate::rpc_defi::dispatch_testnet_defi_rpc(method, &params, &id, &mut st)
             }
             _ => json!({
                 "jsonrpc": "2.0",

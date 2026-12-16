@@ -5,15 +5,29 @@ import 'eqx_multichain_vault.dart';
 import 'services/network_controller.dart';
 
 class EqxCleanMerchantTab extends StatefulWidget {
-  const EqxCleanMerchantTab({super.key});
+  const EqxCleanMerchantTab({super.key, this.initialChain});
+
+  final String? initialChain;
 
   @override
   State<EqxCleanMerchantTab> createState() => _EqxCleanMerchantTabState();
 }
 
 class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
-  String _selectedChain = 'EQX';
+  static const List<String> _supportedChains = [
+    'EQX',
+    'BTC',
+    'ETH',
+    'ARB',
+    'SOL',
+    'TON',
+    'USDT',
+    'USDC',
+  ];
+
+  late String _selectedChain;
   MultiChainAddresses? _addrs;
+  String? _verificationError;
   bool _checking = false;
   int _lastNetworkEpoch = NetworkController.instance.cacheEpoch;
 
@@ -23,6 +37,10 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
   @override
   void initState() {
     super.initState();
+    final initial = widget.initialChain?.trim().toUpperCase();
+    _selectedChain = (initial != null && _supportedChains.contains(initial))
+        ? initial
+        : 'EQX';
     NetworkController.instance.addListener(_onNetworkChanged);
     _initAddresses();
   }
@@ -43,31 +61,58 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
       return;
     }
     _lastNetworkEpoch = controller.cacheEpoch;
-    setState(() => _addrs = null);
+    setState(() {
+      _addrs = null;
+      _verificationError = null;
+    });
     _initAddresses();
   }
 
   Future<void> _initAddresses() async {
     final config = NetworkController.instance.config;
     final requestEpoch = NetworkController.instance.cacheEpoch;
-    final seed = await EqxMultiChainVault.requireUnlockedSeed();
-    final addrs =
-        await EqxMultiChainVault.deriveAddresses(seed, networkConfig: config);
-    if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
-      setState(() => _addrs = addrs);
+    try {
+      final seed = await EqxMultiChainVault.requireUnlockedSeed();
+      final addrs =
+          await EqxMultiChainVault.deriveAddresses(seed, networkConfig: config);
+      if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
+        setState(() {
+          _addrs = addrs;
+          _verificationError = null;
+        });
+      }
+    } catch (error) {
+      if (mounted && requestEpoch == NetworkController.instance.cacheEpoch) {
+        setState(() {
+          _addrs = null;
+          _verificationError =
+              'Deposit address blocked: cryptographic verification failed ($error).';
+        });
+      }
     }
   }
 
   String get _activeAddress {
-    if (_addrs == null) return '';
+    if (_addrs == null || _verificationError != null) return '';
     if (_selectedChain == 'EQX') return _addrs!.eqxAddress;
+    if (_selectedChain == 'BTC') return _addrs!.bitcoinAddress;
     if (_selectedChain == 'SOL') return _addrs!.solanaAddress;
+    if (_selectedChain == 'TON') return _addrs!.tonAddress;
     return _addrs!.evmAddress;
+  }
+
+  String get _activePublicKeyHex {
+    if (_addrs == null || _verificationError != null) return '';
+    if (_selectedChain == 'EQX') return _addrs!.eqxPublicKeyHex;
+    if (_selectedChain == 'BTC') return _addrs!.bitcoinPublicKeyHex;
+    if (_selectedChain == 'SOL') return _addrs!.solanaPublicKeyHex;
+    if (_selectedChain == 'TON') return _addrs!.tonPublicKeyHex;
+    return _addrs!.evmPublicKeyHex;
   }
 
   String get _paymentUri {
     final addr = _activeAddress;
-    if (addr.isEmpty) return 'equinox:loading';
+    if (addr.isEmpty) return '';
     final config = NetworkController.instance.config;
     final amt = _amountCtrl.text.trim();
     final memo = Uri.encodeComponent(_memoCtrl.text.trim());
@@ -76,10 +121,20 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
           ? 'equinox:$addr?chain=${config.chainId}'
           : 'equinox:$addr?amount=$amt&chain=${config.chainId}${memo.isNotEmpty ? '&memo=$memo' : ''}';
     }
+    if (_selectedChain == 'BTC') {
+      return amt.isEmpty
+          ? 'bitcoin:$addr'
+          : 'bitcoin:$addr?amount=$amt${memo.isNotEmpty ? '&message=$memo' : ''}';
+    }
     if (_selectedChain == 'SOL') {
       return amt.isEmpty
           ? 'solana:$addr'
           : 'solana:$addr?amount=$amt${memo.isNotEmpty ? '&memo=$memo' : ''}';
+    }
+    if (_selectedChain == 'TON') {
+      return amt.isEmpty
+          ? 'ton://transfer/$addr'
+          : 'ton://transfer/$addr?amount=$amt${memo.isNotEmpty ? '&text=$memo' : ''}';
     }
     return 'ethereum:$addr';
   }
@@ -141,32 +196,31 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               // Minimal Network Pills
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: ['EQX', 'USDC', 'ETH', 'SOL'].map((sym) {
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 6,
+                runSpacing: 6,
+                children: _supportedChains.map((sym) {
                   final active = _selectedChain == sym;
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    child: ChoiceChip(
-                      label: Text(
-                        sym,
-                        style: TextStyle(
-                          color:
-                              active ? const Color(0xFF08090C) : Colors.white70,
-                          fontWeight: FontWeight.w700,
-                          fontSize: 12,
-                        ),
+                  return ChoiceChip(
+                    label: Text(
+                      sym,
+                      style: TextStyle(
+                        color:
+                            active ? const Color(0xFF08090C) : Colors.white70,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 12,
                       ),
-                      selected: active,
-                      showCheckmark: false,
-                      selectedColor: Colors.white,
-                      backgroundColor: const Color(0xFF13151C),
-                      side: BorderSide(
-                          color: Colors.white.withValues(alpha: 0.08)),
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(20)),
-                      onSelected: (_) => setState(() => _selectedChain = sym),
                     ),
+                    selected: active,
+                    showCheckmark: false,
+                    selectedColor: Colors.white,
+                    backgroundColor: const Color(0xFF13151C),
+                    side: BorderSide(
+                        color: Colors.white.withValues(alpha: 0.08)),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(20)),
+                    onSelected: (_) => setState(() => _selectedChain = sym),
                   );
                 }).toList(),
               ),
@@ -183,51 +237,86 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
                 ),
                 child: Column(
                   children: [
-                    Container(
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          QrImageView(
-                            data: _paymentUri,
-                            version: QrVersions.auto,
-                            size: 210,
-                            errorCorrectionLevel: QrErrorCorrectLevel.H,
-                            eyeStyle: const QrEyeStyle(
-                                eyeShape: QrEyeShape.circle,
-                                color: Color(0xFF08090C)),
-                            dataModuleStyle: const QrDataModuleStyle(
-                                dataModuleShape: QrDataModuleShape.circle,
-                                color: Color(0xFF08090C)),
-                          ),
-                          Container(
-                            width: 44,
-                            height: 44,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              gradient: const LinearGradient(colors: [
-                                Color(0xFFF5B731),
-                                Color(0xFF00D68F)
-                              ]),
-                              border:
-                                  Border.all(color: Colors.white, width: 3.5),
-                            ),
-                            alignment: Alignment.center,
-                            child: Text(
-                              _selectedChain,
+                    if (_verificationError != null)
+                      Container(
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF3B1219),
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: Colors.redAccent),
+                        ),
+                        child: Column(
+                          children: [
+                            const Icon(Icons.gpp_bad_outlined,
+                                color: Colors.redAccent, size: 36),
+                            const SizedBox(height: 10),
+                            Text(
+                              _verificationError!,
+                              textAlign: TextAlign.center,
                               style: const TextStyle(
-                                  color: Color(0xFF08090C),
-                                  fontWeight: FontWeight.w900,
-                                  fontSize: 10),
+                                color: Colors.redAccent,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
+                      )
+                    else ...[
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: _paymentUri.isEmpty
+                            ? const SizedBox(
+                                width: 210,
+                                height: 210,
+                                child: Center(
+                                  child: CircularProgressIndicator(),
+                                ),
+                              )
+                            : Stack(
+                                alignment: Alignment.center,
+                                children: [
+                                  QrImageView(
+                                    data: _paymentUri,
+                                    version: QrVersions.auto,
+                                    size: 210,
+                                    errorCorrectionLevel: QrErrorCorrectLevel.H,
+                                    eyeStyle: const QrEyeStyle(
+                                        eyeShape: QrEyeShape.circle,
+                                        color: Color(0xFF08090C)),
+                                    dataModuleStyle: const QrDataModuleStyle(
+                                        dataModuleShape: QrDataModuleShape.circle,
+                                        color: Color(0xFF08090C)),
+                                  ),
+                                  Container(
+                                    width: 44,
+                                    height: 44,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      gradient: const LinearGradient(colors: [
+                                        Color(0xFFF5B731),
+                                        Color(0xFF00D68F)
+                                      ]),
+                                      border: Border.all(
+                                          color: Colors.white, width: 3.5),
+                                    ),
+                                    alignment: Alignment.center,
+                                    child: Text(
+                                      _selectedChain,
+                                      style: const TextStyle(
+                                          color: Color(0xFF08090C),
+                                          fontWeight: FontWeight.w900,
+                                          fontSize: 10),
+                                    ),
+                                  ),
+                                ],
+                              ),
                       ),
-                    ),
+                    ],
                     const SizedBox(height: 18),
                     Text(
                       'Receive $_selectedChain',
@@ -268,23 +357,40 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
                           children: [
                             Expanded(
                               child: Text(
-                                _activeAddress.isEmpty
-                                    ? 'Generating...'
-                                    : _activeAddress,
+                                _verificationError != null
+                                    ? 'Address blocked — verification failed'
+                                    : (_activeAddress.isEmpty
+                                        ? 'Generating...'
+                                        : _activeAddress),
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                    color: Color(0xFF9CA3AF),
+                                style: TextStyle(
+                                    color: _verificationError != null
+                                        ? Colors.redAccent
+                                        : const Color(0xFF9CA3AF),
                                     fontSize: 12,
                                     fontFamily: 'monospace'),
                               ),
                             ),
-                            const SizedBox(width: 8),
-                            const Icon(Icons.copy_rounded,
-                                size: 15, color: Colors.white70),
+                            if (_activeAddress.isNotEmpty) ...[
+                              const SizedBox(width: 8),
+                              const Icon(Icons.copy_rounded,
+                                  size: 15, color: Colors.white70),
+                            ],
                           ],
                         ),
                       ),
                     ),
+                    if (_activePublicKeyHex.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        'PubKey: ${_activePublicKeyHex.length > 20 ? '${_activePublicKeyHex.substring(0, 10)}...${_activePublicKeyHex.substring(_activePublicKeyHex.length - 8)}' : _activePublicKeyHex}',
+                        style: const TextStyle(
+                          color: Color(0xFF6B7280),
+                          fontSize: 10.5,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 14),
                     Row(
                       children: [

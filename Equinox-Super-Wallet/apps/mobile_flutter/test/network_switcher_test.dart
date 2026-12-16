@@ -756,4 +756,164 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
   });
+
+  testWidgets(
+      'Dashboard Send flow and Easy Pay & Split broadcast live Testnet tEQX, show TXID, and refresh Dashboard balance',
+      (tester) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(450, 900));
+
+    var balanceAtomic = 2000000000; // 20.00000000 tEQX
+    const txidReturned =
+        'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+    final recipientAddrs = await EqxMultiChainVault.deriveAddresses(
+      'zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong',
+      networkConfig: EquinoxNetworkConfig.testnet,
+    );
+
+    final mockClient = MockClient((req) async {
+      final decoded = jsonDecode(req.body) as Map<String, dynamic>;
+      final method = decoded['method'] as String;
+      if (method == 'eqx_getBalance') {
+        final whole = balanceAtomic ~/ 100000000;
+        final frac = (balanceAtomic % 100000000).toString().padLeft(8, '0');
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': {
+              'balance_atomic': '$balanceAtomic',
+              'balance_eqx': '$whole.$frac',
+              'spendable_atomic': balanceAtomic,
+              'spendable_eqx': '$whole.$frac',
+              'total_atomic': balanceAtomic,
+            },
+          }),
+          200,
+        );
+      }
+      if (method == 'eqx_getMetrics') {
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': {'chain_id': 9333, 'tip_height': 40},
+          }),
+          200,
+        );
+      }
+      if (method == 'eqx_getFeeEstimate') {
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': {
+              'standard_fee_atomic': 1000,
+              'fast_fee_atomic': 2000,
+              'min_relay_fee_atomic': 1000,
+            },
+          }),
+          200,
+        );
+      }
+      if (method == 'eqx_getUtxos') {
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': [
+              {
+                'txid':
+                    'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                'vout': 0,
+                'value_atomic': '$balanceAtomic',
+              },
+            ],
+          }),
+          200,
+        );
+      }
+      if (method == 'eqx_sendRawTransaction') {
+        balanceAtomic = 1499999000; // 20 - 5 - 0.00001 fee = 14.99999000 tEQX
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': decoded['id'],
+            'result': {
+              'status': 'accepted_in_mempool',
+              'txid': txidReturned,
+              'fee_atomic': 1000,
+            },
+          }),
+          200,
+        );
+      }
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': decoded['id'],
+          'error': {'code': -32601, 'message': 'Method not found'},
+        }),
+        200,
+      );
+    });
+
+    await EqxMultiChainVault.createVault(
+      mnemonic: testMnemonic,
+      password: 'correct-horse-battery',
+    );
+
+    final controller = NetworkController.instance;
+    controller.resetForTesting(
+      network: EquinoxNetwork.testnet,
+      backgroundPollingEnabled: true,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: EqxCleanWalletTab(eqxHttpClient: mockClient)),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('20.00000000'), findsOneWidget);
+
+    // Open Dashboard Send sheet (defaults to tEQX on Testnet).
+    await tester.tap(find.text('Send').first);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Send unavailable — preview only'), findsNothing);
+    expect(find.text('Estimated Network Fee'), findsOneWidget);
+    expect(find.text('0.00001000 tEQX (1000 atomic)'), findsOneWidget);
+    expect(find.text('Send tEQX'), findsOneWidget);
+
+    // Enter recipient & amount and broadcast live transaction.
+    await tester.enterText(
+      find.byKey(const ValueKey('easy-pay-recipient-input')),
+      recipientAddrs.eqxAddress,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('easy-pay-amount-input')),
+      '5',
+    );
+    await tester.pump();
+
+    final submitBtn = find.byKey(const ValueKey('easy-pay-submit-btn'));
+    await tester.ensureVisible(submitBtn);
+    await tester.tap(submitBtn);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.byKey(const ValueKey('easy-pay-send-confirmation')),
+        findsOneWidget);
+    expect(find.textContaining(txidReturned), findsWidgets);
+
+    // Close Send sheet and confirm Dashboard already displays updated 14.99999000 tEQX balance.
+    Navigator.of(tester.element(submitBtn)).pop();
+    await tester.pumpAndSettle();
+    expect(find.text('14.99999000'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
 }

@@ -32,12 +32,14 @@ pub enum LockCondition {
         refund_height: u64,
         refund_recipient: [u8; 20],
     },
+    /// Post-quantum Hybrid P2PKH (commitment over Ed25519 + NIST ML-DSA-44 public keys)
+    HybridP2PKH([u8; 20]),
 }
 
 impl LockCondition {
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            LockCondition::P2PKH(_) => Ok(()),
+            LockCondition::P2PKH(_) | LockCondition::HybridP2PKH(_) => Ok(()),
             LockCondition::MultiSig { threshold, signers } => {
                 validate_multisig_params(*threshold, signers)
             }
@@ -65,7 +67,7 @@ impl LockCondition {
     /// Returns the deterministic 20-byte UTXO commitment hash stored in UtxoStorageEngine.
     pub fn script_hash160(&self) -> [u8; 20] {
         match self {
-            LockCondition::P2PKH(h160) => *h160,
+            LockCondition::P2PKH(h160) | LockCondition::HybridP2PKH(h160) => *h160,
             other => {
                 let mut h = Sha256::new();
                 h.update(b"EQX_LOCK_SCRIPT_V1");
@@ -113,6 +115,10 @@ impl LockCondition {
                 }
                 buf.extend_from_slice(&refund_height.to_le_bytes());
                 buf.extend_from_slice(refund_recipient);
+            }
+            LockCondition::HybridP2PKH(h160) => {
+                buf.push(0x05);
+                buf.extend_from_slice(h160);
             }
         }
         buf
@@ -196,6 +202,13 @@ impl LockCondition {
                 };
                 cond.validate()?;
                 Ok((cond, total))
+            }
+            0x05 => {
+                if raw.len() < 21 {
+                    return Err("Truncated HybridP2PKH LockCondition".to_string());
+                }
+                let h160: [u8; 20] = raw[1..21].try_into().unwrap();
+                Ok((LockCondition::HybridP2PKH(h160), 21))
             }
             _ => Err("Unknown LockCondition tag".to_string()),
         }

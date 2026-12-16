@@ -3,6 +3,11 @@
 use std::collections::HashSet;
 
 use equinox_crypto::address::hash160;
+use equinox_crypto::pq::{
+    compute_hybrid_hash160, verify_hybrid_signatures, verify_mldsa44, HybridKeyPair,
+    MlDsa44KeyPair, DOMAIN_PQ_HYBRID_TX_V3, ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES,
+};
+use equinox_crypto::session::{SessionKeyGrant, SESSION_GRANT_ENCODED_LEN};
 use equinox_crypto::signer::{verify_canonical, SecretSeed, DOMAIN_TX_MAINNET};
 use equinox_storage::types::OutPoint;
 use sha2::{Digest, Sha256};
@@ -10,6 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::script::{DataAnchor, LockCondition, MAX_MULTISIG_SIGNERS};
 
 pub const TX_VERSION_V2: u8 = 2;
+pub const TX_VERSION_V3: u8 = 3;
 pub const MAX_TX_IO: usize = 64;
 pub const MAX_ANCHORS_PER_TX: usize = 2;
 
@@ -36,6 +42,20 @@ pub enum UnlockProof {
         condition: LockCondition,
         pubkey: [u8; 32],
         signature: [u8; 64],
+    },
+    /// v3 Post-Quantum Hybrid Spend: verifies BOTH Ed25519 AND pure-Rust NIST ML-DSA-44.
+    HybridP2PKH {
+        ed25519_pubkey: [u8; 32],
+        ed25519_signature: [u8; 64],
+        mldsa44_pubkey: Vec<u8>,
+        mldsa44_signature: Vec<u8>,
+    },
+    /// v3 Deterministic AI Agent Session Spend: enforces owner grant + Ed25519 + ML-DSA-44.
+    SessionSpend {
+        grant: SessionKeyGrant,
+        agent_signature: [u8; 64],
+        mldsa44_pubkey: Vec<u8>,
+        mldsa44_signature: Vec<u8>,
     },
 }
 
@@ -91,6 +111,30 @@ impl UnlockProof {
                 buf.extend_from_slice(&condition.encode_bytes());
                 buf.extend_from_slice(pubkey);
                 buf.extend_from_slice(signature);
+            }
+            UnlockProof::HybridP2PKH {
+                ed25519_pubkey,
+                ed25519_signature,
+                mldsa44_pubkey,
+                mldsa44_signature,
+            } => {
+                buf.push(0x06);
+                buf.extend_from_slice(ed25519_pubkey);
+                buf.extend_from_slice(ed25519_signature);
+                buf.extend_from_slice(mldsa44_pubkey);
+                buf.extend_from_slice(mldsa44_signature);
+            }
+            UnlockProof::SessionSpend {
+                grant,
+                agent_signature,
+                mldsa44_pubkey,
+                mldsa44_signature,
+            } => {
+                buf.push(0x07);
+                buf.extend_from_slice(&grant.encode_bytes());
+                buf.extend_from_slice(agent_signature);
+                buf.extend_from_slice(mldsa44_pubkey);
+                buf.extend_from_slice(mldsa44_signature);
             }
         }
         buf
@@ -177,6 +221,54 @@ impl UnlockProof {
                     offset + 96,
                 ))
             }
+            0x06 => {
+                let needed = 1 + 32 + 64 + ML_DSA_44_PK_BYTES + ML_DSA_44_SIG_BYTES;
+                if raw.len() < needed {
+                    return Err("Truncated HybridP2PKH UnlockProof".to_string());
+                }
+                let ed25519_pubkey: [u8; 32] = raw[1..33].try_into().unwrap();
+                let ed25519_signature: [u8; 64] = raw[33..97].try_into().unwrap();
+                let pk_start = 97;
+                let sig_start = pk_start + ML_DSA_44_PK_BYTES;
+                let mldsa44_pubkey = raw[pk_start..sig_start].to_vec();
+                let mldsa44_signature = raw[sig_start..needed].to_vec();
+                Ok((
+                    UnlockProof::HybridP2PKH {
+                        ed25519_pubkey,
+                        ed25519_signature,
+                        mldsa44_pubkey,
+                        mldsa44_signature,
+                    },
+                    needed,
+                ))
+            }
+            0x07 => {
+                let needed = 1
+                    + SESSION_GRANT_ENCODED_LEN
+                    + 64
+                    + ML_DSA_44_PK_BYTES
+                    + ML_DSA_44_SIG_BYTES;
+                if raw.len() < needed {
+                    return Err("Truncated SessionSpend UnlockProof".to_string());
+                }
+                let (grant, grant_len) = SessionKeyGrant::decode_bytes(&raw[1..])?;
+                let mut offset = 1 + grant_len;
+                let agent_signature: [u8; 64] = raw[offset..offset + 64].try_into().unwrap();
+                offset += 64;
+                let mldsa44_pubkey = raw[offset..offset + ML_DSA_44_PK_BYTES].to_vec();
+                offset += ML_DSA_44_PK_BYTES;
+                let mldsa44_signature = raw[offset..offset + ML_DSA_44_SIG_BYTES].to_vec();
+                offset += ML_DSA_44_SIG_BYTES;
+                Ok((
+                    UnlockProof::SessionSpend {
+                        grant,
+                        agent_signature,
+                        mldsa44_pubkey,
+                        mldsa44_signature,
+                    },
+                    offset,
+                ))
+            }
             _ => Err("Unknown UnlockProof tag".to_string()),
         }
     }
@@ -215,6 +307,13 @@ impl TxOutput {
         Self {
             value_atomic,
             payload: OutputPayload::Lock(LockCondition::P2PKH(script_hash160)),
+        }
+    }
+
+    pub fn hybrid_p2pkh(value_atomic: u128, hybrid_script_hash160: [u8; 20]) -> Self {
+        Self {
+            value_atomic,
+            payload: OutputPayload::Lock(LockCondition::HybridP2PKH(hybrid_script_hash160)),
         }
     }
 
@@ -281,7 +380,11 @@ impl SignedTransaction {
         outputs: &[TxOutput],
     ) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"EQX_TX_SIGHASH_V2");
+        if version == TX_VERSION_V3 {
+            h.update(b"EQX_TX_SIGHASH_V3");
+        } else {
+            h.update(b"EQX_TX_SIGHASH_V2");
+        }
         h.update([version]);
         h.update(&chain_id.to_le_bytes());
         h.update(&(outpoints.len() as u16).to_le_bytes());
@@ -313,7 +416,11 @@ impl SignedTransaction {
 
     pub fn txid(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"EQX_TXID_V2");
+        if self.version == TX_VERSION_V3 {
+            h.update(b"EQX_TXID_V3");
+        } else {
+            h.update(b"EQX_TXID_V2");
+        }
         h.update(&self.encode_bytes());
         h.finalize().into()
     }
@@ -486,8 +593,97 @@ impl SignedTransaction {
         Ok(tx)
     }
 
+    /// Signs a v3 Post-Quantum Hybrid transaction verifying both Ed25519 and FIPS 204 ML-DSA-44.
+    pub fn sign_hybrid_v3_transfer(
+        hybrid_kp: &HybridKeyPair,
+        chain_id: u64,
+        inputs: Vec<OutPoint>,
+        outputs: Vec<TxOutput>,
+    ) -> Result<Self, String> {
+        if inputs.is_empty() || outputs.is_empty() {
+            return Err("Transaction requires at least 1 input and 1 output".to_string());
+        }
+        let sighash = Self::sighash_from_parts(TX_VERSION_V3, chain_id, &inputs, &outputs);
+        let ed25519_pubkey = hybrid_kp.ed25519_public_key();
+        let mldsa44_pubkey = hybrid_kp.mldsa44_public_key().to_vec();
+        let (ed25519_signature, mldsa44_signature) = hybrid_kp
+            .sign_hybrid_tx(&sighash)
+            .map_err(|_| "Failed to generate hybrid ML-DSA-44 signature".to_string())?;
+
+        let signed_inputs = inputs
+            .into_iter()
+            .map(|op| TxInput {
+                prev_txid: op.txid,
+                prev_vout: op.vout,
+                proof: UnlockProof::HybridP2PKH {
+                    ed25519_pubkey,
+                    ed25519_signature,
+                    mldsa44_pubkey: mldsa44_pubkey.clone(),
+                    mldsa44_signature: mldsa44_signature.clone(),
+                },
+            })
+            .collect();
+
+        let tx = Self {
+            version: TX_VERSION_V3,
+            chain_id,
+            inputs: signed_inputs,
+            outputs,
+        };
+        tx.verify_structure_and_outputs()?;
+        Ok(tx)
+    }
+
+    /// Signs a v3 Deterministic AI Agent SessionSpend transaction with hybrid Ed25519 + ML-DSA-44 proofs.
+    pub fn sign_session_v3_transfer(
+        grant: SessionKeyGrant,
+        agent_ed_seed: &SecretSeed,
+        agent_pq_kp: &MlDsa44KeyPair,
+        chain_id: u64,
+        inputs: Vec<OutPoint>,
+        outputs: Vec<TxOutput>,
+    ) -> Result<Self, String> {
+        if inputs.is_empty() || outputs.is_empty() {
+            return Err("Transaction requires at least 1 input and 1 output".to_string());
+        }
+        if agent_ed_seed.public_key_bytes() != grant.agent_pubkey {
+            return Err("Agent Ed25519 seed does not match SessionKeyGrant agent_pubkey".to_string());
+        }
+        grant.verify_owner_authorization(chain_id)?;
+
+        let sighash = Self::sighash_from_parts(TX_VERSION_V3, chain_id, &inputs, &outputs);
+        let agent_signature = agent_ed_seed.sign_domain(DOMAIN_PQ_HYBRID_TX_V3, &sighash);
+        let mldsa44_pubkey = agent_pq_kp.public_key_bytes().to_vec();
+        let mldsa44_signature = agent_pq_kp
+            .sign_domain(DOMAIN_PQ_HYBRID_TX_V3, &sighash)
+            .map_err(|_| "Failed to generate session ML-DSA-44 signature".to_string())?;
+
+        let signed_inputs = inputs
+            .into_iter()
+            .map(|op| TxInput {
+                prev_txid: op.txid,
+                prev_vout: op.vout,
+                proof: UnlockProof::SessionSpend {
+                    grant: grant.clone(),
+                    agent_signature,
+                    mldsa44_pubkey: mldsa44_pubkey.clone(),
+                    mldsa44_signature: mldsa44_signature.clone(),
+                },
+            })
+            .collect();
+
+        let tx = Self {
+            version: TX_VERSION_V3,
+            chain_id,
+            inputs: signed_inputs,
+            outputs,
+        };
+        tx.verify_structure_and_outputs()?;
+        Ok(tx)
+    }
+
     pub fn verify_structure_and_outputs(&self) -> Result<(), String> {
-        if self.version != TX_VERSION_V2 {
+        if self.version != TX_VERSION_V2 && self.version != TX_VERSION_V3 {
             return Err(format!("Unsupported transaction version {}", self.version));
         }
         if self.inputs.is_empty() || self.inputs.len() > MAX_TX_IO {
@@ -495,6 +691,60 @@ impl SignedTransaction {
         }
         if self.outputs.is_empty() || self.outputs.len() > MAX_TX_IO {
             return Err("Invalid transaction output count".to_string());
+        }
+
+        let mut active_session_id: Option<[u8; 32]> = None;
+        for inp in &self.inputs {
+            match &inp.proof {
+                UnlockProof::HybridP2PKH {
+                    mldsa44_pubkey,
+                    mldsa44_signature,
+                    ..
+                } => {
+                    if self.version != TX_VERSION_V3 {
+                        return Err("HybridP2PKH proof requires v3 transaction".to_string());
+                    }
+                    if mldsa44_pubkey.len() != ML_DSA_44_PK_BYTES
+                        || mldsa44_signature.len() != ML_DSA_44_SIG_BYTES
+                    {
+                        return Err("Invalid ML-DSA-44 key or signature length".to_string());
+                    }
+                }
+                UnlockProof::SessionSpend {
+                    grant,
+                    mldsa44_pubkey,
+                    mldsa44_signature,
+                    ..
+                } => {
+                    if self.version != TX_VERSION_V3 {
+                        return Err("SessionSpend proof requires v3 transaction".to_string());
+                    }
+                    if mldsa44_pubkey.len() != ML_DSA_44_PK_BYTES
+                        || mldsa44_signature.len() != ML_DSA_44_SIG_BYTES
+                    {
+                        return Err("Invalid ML-DSA-44 key or signature length".to_string());
+                    }
+                    let sid = grant.session_id();
+                    if let Some(prev) = active_session_id {
+                        if prev != sid {
+                            return Err(
+                                "Multiple distinct SessionKeyGrants in one tx are not permitted"
+                                    .to_string(),
+                            );
+                        }
+                    } else {
+                        active_session_id = Some(sid);
+                    }
+                }
+                _ => {
+                    if self.version == TX_VERSION_V3 {
+                        return Err(
+                            "v3 Post-Quantum transactions require HybridP2PKH or SessionSpend proofs on all inputs"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
         }
 
         let mut anchor_count = 0usize;
@@ -622,7 +872,97 @@ impl SignedTransaction {
                 verify_canonical(pubkey, DOMAIN_TX_MAINNET, sighash, signature)
                     .map_err(|_| "Invalid EscrowRefund Ed25519 signature".to_string())
             }
+            UnlockProof::HybridP2PKH {
+                ed25519_pubkey,
+                ed25519_signature,
+                mldsa44_pubkey,
+                mldsa44_signature,
+            } => {
+                let hybrid_h160 = compute_hybrid_hash160(ed25519_pubkey, mldsa44_pubkey);
+                let legacy_h160 = hash160(ed25519_pubkey);
+                if utxo_script_hash160 != hybrid_h160 && utxo_script_hash160 != legacy_h160 {
+                    return Err(
+                        "HybridP2PKH public keys do not match UTXO owner commitment".to_string()
+                    );
+                }
+                verify_hybrid_signatures(
+                    ed25519_pubkey,
+                    ed25519_signature,
+                    mldsa44_pubkey,
+                    mldsa44_signature,
+                    sighash,
+                )
+                .map_err(|_| {
+                    "Post-Quantum Hybrid signature verification failed (Ed25519 + ML-DSA-44 required)"
+                        .to_string()
+                })
+            }
+            UnlockProof::SessionSpend {
+                grant,
+                agent_signature,
+                mldsa44_pubkey,
+                mldsa44_signature,
+            } => {
+                grant.verify_owner_authorization(self.chain_id)?;
+                if eval_height >= grant.expires_at_height {
+                    return Err(format!(
+                        "Session key expired at height {} (expires_at_height: {})",
+                        eval_height, grant.expires_at_height
+                    ));
+                }
+                if grant.owner_hash160() != utxo_script_hash160 {
+                    return Err(
+                        "SessionSpend UTXO owner does not match SessionKeyGrant owner_pubkey"
+                            .to_string(),
+                    );
+                }
+                verify_canonical(
+                    &grant.agent_pubkey,
+                    DOMAIN_PQ_HYBRID_TX_V3,
+                    sighash,
+                    agent_signature,
+                )
+                .map_err(|_| "Invalid SessionSpend agent Ed25519 signature".to_string())?;
+                verify_mldsa44(
+                    mldsa44_pubkey,
+                    DOMAIN_PQ_HYBRID_TX_V3,
+                    sighash,
+                    mldsa44_signature,
+                )
+                .map_err(|_| "Invalid SessionSpend ML-DSA-44 signature".to_string())
+            }
         }
+    }
+
+    /// Computes `(grant, net_spend_atomic)` if any input uses `SessionSpend`.
+    /// Net spend equals total session-locked input value minus change returned to `grant.owner_hash160()`.
+    pub fn session_spend_request(&self, input_values: &[u128]) -> Option<(SessionKeyGrant, u128)> {
+        let mut active_grant: Option<SessionKeyGrant> = None;
+        let mut session_input_sum: u128 = 0;
+
+        for (inp, &val) in self.inputs.iter().zip(input_values.iter()) {
+            if let UnlockProof::SessionSpend { grant, .. } = &inp.proof {
+                if active_grant.is_none() {
+                    active_grant = Some(grant.clone());
+                }
+                session_input_sum = session_input_sum.saturating_add(val);
+            }
+        }
+
+        let grant = active_grant?;
+        let owner_h160 = grant.owner_hash160();
+        let owner_change: u128 = self
+            .outputs
+            .iter()
+            .filter_map(|out| match &out.payload {
+                OutputPayload::Lock(cond) if cond.script_hash160() == owner_h160 => {
+                    Some(out.value_atomic)
+                }
+                _ => None,
+            })
+            .fold(0u128, |acc, v| acc.saturating_add(v));
+
+        Some((grant, session_input_sum.saturating_sub(owner_change)))
     }
 
     /// Call only after all inputs have been verified with `verify_input_proof`.
@@ -639,6 +979,22 @@ impl SignedTransaction {
                 UnlockProof::MultiSig { signatures, .. }
                 | UnlockProof::EscrowRelease { signatures, .. } => {
                     if signatures.iter().any(|(pk, _)| &hash160(pk) == target) {
+                        return true;
+                    }
+                }
+                UnlockProof::HybridP2PKH {
+                    ed25519_pubkey,
+                    mldsa44_pubkey,
+                    ..
+                } => {
+                    if &compute_hybrid_hash160(ed25519_pubkey, mldsa44_pubkey) == target
+                        || &hash160(ed25519_pubkey) == target
+                    {
+                        return true;
+                    }
+                }
+                UnlockProof::SessionSpend { grant, .. } => {
+                    if &grant.owner_hash160() == target {
                         return true;
                     }
                 }
@@ -679,7 +1035,7 @@ impl SignedTransaction {
             return Err("Transaction payload too short".to_string());
         }
         let version = raw[0];
-        if version != TX_VERSION_V2 {
+        if version != TX_VERSION_V2 && version != TX_VERSION_V3 {
             return Err(format!("Unsupported transaction version {}", version));
         }
         let chain_id = u64::from_le_bytes(raw[1..9].try_into().unwrap());

@@ -10,9 +10,11 @@ use crate::config::{
 };
 use crate::consensus::pow::ProofOfWorkEngine;
 use crate::consensus::tokenomics::TokenomicsEngine;
-use crate::crypto::hash::{constant_time_eq, Hash256, ZERO_HASH};
+use crate::crypto::hash::{constant_time_eq, hash160, Hash256, ZERO_HASH};
+use crate::crypto::pq_shield::SessionSpendTracker;
 use crate::primitives::block::{Block, BlockHeader};
-use crate::primitives::transaction::TxOutput;
+use crate::primitives::transaction::{HybridProofV3, HybridTransactionV3, TxOutput};
+use crate::wallet::address::decode_address_payload;
 use crate::state::outpoint::OutPoint;
 use crate::state::utxo_set::UtxoSet;
 use serde::{Deserialize, Serialize};
@@ -468,6 +470,92 @@ impl ConsensusValidator {
         *spent_key_images = staged_key_images;
         Ok(restored_supply)
     }
+
+    /// Validates and atomically applies a Post-Quantum Hybrid Transaction v3 while enforcing
+    /// BOTH Ed25519 + ML-DSA-44 signatures, session spend caps / expiry, and the 21M MAX_SUPPLY invariant.
+    pub fn apply_v3_hybrid_transaction(
+        tx: &HybridTransactionV3,
+        eval_height: u64,
+        utxo_set: &mut UtxoSet,
+        spent_key_images: &mut HashSet<Hash256>,
+        session_tracker: &mut SessionSpendTracker,
+        current_total_supply: u64,
+        network_config: Option<&NetworkConfig>,
+    ) -> Result<Hash256, String> {
+        let expected_chain_id = network_config.map(|c| c.chain_id).unwrap_or(tx.chain_id);
+        tx.verify_signatures_for_chain(expected_chain_id)?;
+        let tx_out_sum =
+            tx.total_output_amount_for_network(network_config.map(|c| c.network))?;
+
+        let mut staged_utxos = utxo_set.clone();
+        let mut staged_key_images = spent_key_images.clone();
+        let mut staged_sessions = session_tracker.clone();
+
+        let mut tx_in_sum: u64 = 0;
+        let mut session_in_sum: u64 = 0;
+        let mut active_grant = None;
+
+        for inp in &tx.inputs {
+            let ki = inp.key_image();
+            if staged_key_images.contains(&ki) {
+                return Err("Double-spend prevented: Key-Image already spent".to_string());
+            }
+            let owner_pk = inp.owner_ed25519_pubkey();
+            let prev_utxo = staged_utxos
+                .verify_utxo_spendable(&inp.prev_out, &owner_pk, eval_height)?
+                .clone();
+            staged_utxos.remove_utxo(&inp.prev_out);
+            staged_key_images.insert(ki);
+            tx_in_sum = tx_in_sum
+                .checked_add(prev_utxo.amount)
+                .ok_or_else(|| "Transaction input sum overflow".to_string())?;
+            if let HybridProofV3::SessionSpend { grant, .. } = &inp.proof {
+                if active_grant.is_none() {
+                    active_grant = Some(grant.clone());
+                }
+                session_in_sum = session_in_sum.saturating_add(prev_utxo.amount);
+            }
+        }
+
+        let required_in = tx_out_sum
+            .checked_add(tx.fee)
+            .ok_or_else(|| "Output + fee overflow".to_string())?;
+        if tx_in_sum != required_in {
+            return Err("Conservation of value violated in v3 hybrid transaction".to_string());
+        }
+
+        if let Some(grant) = active_grant {
+            let owner_h160 = hash160(&grant.owner_pubkey);
+            let owner_change: u64 = tx
+                .outputs
+                .iter()
+                .filter(|o| {
+                    decode_address_payload(&o.recipient_address)
+                        .map(|(_, h)| h == owner_h160)
+                        .unwrap_or(false)
+                })
+                .map(|o| o.amount)
+                .fold(0u64, |acc, v| acc.saturating_add(v));
+            let net_spend = session_in_sum.saturating_sub(owner_change);
+            staged_sessions.record_spend(&grant, net_spend, eval_height, expected_chain_id)?;
+        }
+
+        let txid = tx.txid();
+        for (vout_idx, output) in tx.outputs.iter().enumerate() {
+            let outpoint = OutPoint::new(txid, vout_idx as u32);
+            staged_utxos.add_utxo_checked(outpoint, output.clone())?;
+        }
+
+        let ledger_supply = staged_utxos.verify_supply_invariant()?;
+        if ledger_supply > MAX_SUPPLY || ledger_supply > current_total_supply {
+            return Err("21M MAX_SUPPLY invariant violated by v3 transaction".to_string());
+        }
+
+        *utxo_set = staged_utxos;
+        *spent_key_images = staged_key_images;
+        *session_tracker = staged_sessions;
+        Ok(txid)
+    }
 }
 
 #[cfg(test)]
@@ -894,5 +982,166 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_cb.contains("block_height"), "{}", err_cb);
+    }
+
+    #[test]
+    fn test_v3_hybrid_tx_and_session_key_spend_cap_expiry_consensus() {
+        use crate::config::{CHAIN_ID, MIN_RELAY_TX_FEE};
+        use crate::crypto::pq_shield::{
+            HybridKeyPair, MlDsa44KeyPair, SessionKeyGrant, SessionSpendTracker, BLOCKS_PER_DAY,
+        };
+        use crate::primitives::transaction::{HybridProofV3, HybridTransactionV3};
+
+        let alice_hybrid = HybridKeyPair::generate().unwrap();
+        let alice_addr = pubkey_to_address(&alice_hybrid.ed25519.public_key());
+        let bob = KeyPair::generate();
+        let bob_addr = pubkey_to_address(&bob.public_key());
+        let miner = KeyPair::generate();
+        let miner_addr = pubkey_to_address(&miner.public_key());
+
+        let mut utxo_set = UtxoSet::new();
+        let mut spent_images = HashSet::new();
+        let mut genesis = Block::genesis(&alice_addr, &miner_addr, &miner_addr, &miner_addr);
+        genesis.mine(Some(50_000));
+        let gen_out = ConsensusValidator::validate_and_apply_block(
+            &genesis,
+            None,
+            &mut utxo_set,
+            &mut spent_images,
+            0,
+        )
+        .unwrap();
+
+        let owner_op = OutPoint::new(genesis.transactions[0].txid(), 3);
+        let owner_val = utxo_set.get_utxo(&owner_op).unwrap().amount;
+        let fee = MIN_RELAY_TX_FEE;
+
+        // 1. Valid HybridTransactionV3 (Ed25519 + ML-DSA-44)
+        let mut v3_tx = HybridTransactionV3::sign_hybrid(
+            &alice_hybrid,
+            CHAIN_ID,
+            vec![owner_op.clone()],
+            vec![
+                TxOutput::new(50_000 * COIN, bob_addr.clone()),
+                TxOutput::new(owner_val - 50_000 * COIN - fee, alice_addr.clone()),
+            ],
+            genesis.header.timestamp + 15,
+            fee,
+        )
+        .unwrap();
+        assert!(v3_tx.verify_signatures_for_chain(CHAIN_ID).is_ok());
+
+        // Tampering ML-DSA-44 fails consensus validation
+        let mut bad_pq = v3_tx.clone();
+        if let HybridProofV3::PqHybrid {
+            ref mut mldsa44_signature,
+            ..
+        } = bad_pq.inputs[0].proof
+        {
+            mldsa44_signature[0] ^= 0xFF;
+        }
+        let mut sessions = SessionSpendTracker::default();
+        assert!(ConsensusValidator::apply_v3_hybrid_transaction(
+            &bad_pq,
+            1,
+            &mut utxo_set,
+            &mut spent_images,
+            &mut sessions,
+            gen_out.new_total_supply_atomic,
+            None,
+        )
+        .is_err());
+
+        // Apply valid v3 tx
+        let v3_txid = ConsensusValidator::apply_v3_hybrid_transaction(
+            &mut v3_tx,
+            1,
+            &mut utxo_set,
+            &mut spent_images,
+            &mut sessions,
+            gen_out.new_total_supply_atomic,
+            None,
+        )
+        .unwrap();
+        assert!(utxo_set.verify_supply_invariant().unwrap() <= MAX_SUPPLY);
+
+        // 2. Session key grant spend cap + expiry enforcement in consensus
+        let change_op = OutPoint::new(v3_txid, 1);
+        let change_val = utxo_set.get_utxo(&change_op).unwrap().amount;
+        let agent = KeyPair::generate();
+        let agent_pq = MlDsa44KeyPair::generate().unwrap();
+        let grant = SessionKeyGrant::sign_grant(
+            &alice_hybrid.ed25519,
+            agent.public_key(),
+            10_000 * COIN,
+            20_000 * COIN,
+            BLOCKS_PER_DAY + 100,
+            CHAIN_ID,
+        )
+        .unwrap();
+
+        // Exceeds daily cap (12,000 EQX > 10,000 EQX/day) -> rejected
+        let over_cap_tx = HybridTransactionV3::sign_session(
+            grant.clone(),
+            &agent,
+            &agent_pq,
+            CHAIN_ID,
+            vec![change_op.clone()],
+            vec![
+                TxOutput::new(12_000 * COIN, bob_addr.clone()),
+                TxOutput::new(change_val - 12_000 * COIN - fee, alice_addr.clone()),
+            ],
+            genesis.header.timestamp + 30,
+            fee,
+        )
+        .unwrap();
+        assert!(ConsensusValidator::apply_v3_hybrid_transaction(
+            &over_cap_tx,
+            2,
+            &mut utxo_set,
+            &mut spent_images,
+            &mut sessions,
+            gen_out.new_total_supply_atomic,
+            None,
+        )
+        .is_err());
+
+        // Expired height (>= expires_at_height) -> rejected
+        let ok_tx = HybridTransactionV3::sign_session(
+            grant,
+            &agent,
+            &agent_pq,
+            CHAIN_ID,
+            vec![change_op],
+            vec![
+                TxOutput::new(5_000 * COIN, bob_addr),
+                TxOutput::new(change_val - 5_000 * COIN - fee, alice_addr),
+            ],
+            genesis.header.timestamp + 45,
+            fee,
+        )
+        .unwrap();
+        assert!(ConsensusValidator::apply_v3_hybrid_transaction(
+            &ok_tx,
+            BLOCKS_PER_DAY + 100,
+            &mut utxo_set,
+            &mut spent_images,
+            &mut sessions,
+            gen_out.new_total_supply_atomic,
+            None,
+        )
+        .is_err());
+
+        // Valid height (< expires_at_height) and within daily cap succeeds
+        assert!(ConsensusValidator::apply_v3_hybrid_transaction(
+            &ok_tx,
+            2,
+            &mut utxo_set,
+            &mut spent_images,
+            &mut sessions,
+            gen_out.new_total_supply_atomic,
+            None,
+        )
+        .is_ok());
     }
 }

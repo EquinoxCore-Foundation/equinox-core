@@ -23,12 +23,38 @@ jobs:
         with:
           channel: 'stable'
 
+      - name: Decode Android Release Keystore
+        working-directory: Equinox-Super-Wallet/apps/mobile_flutter
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            mkdir -p android/app
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > android/app/release.keystore
+            if [ ! -s android/app/release.keystore ]; then
+              echo "Decoded release.keystore is empty" >&2
+              exit 1
+            fi
+            cat > android/key.properties <<EOF
+          storePassword=${ANDROID_KEYSTORE_PASSWORD:-}
+          keyPassword=${ANDROID_KEY_PASSWORD:-${ANDROID_KEYSTORE_PASSWORD:-}}
+          keyAlias=${ANDROID_KEY_ALIAS:-}
+          storeFile=release.keystore
+          EOF
+            echo "Configured release signing with android/app/release.keystore"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; falling back to debug signing."
+          fi
+
       - name: Generate Android Platform Files & Build Release APK
         working-directory: Equinox-Super-Wallet/apps/mobile_flutter
         run: |
-          flutter create --platforms=android .
+          if [ ! -d "android" ]; then flutter create --platforms=android .; fi
           flutter pub get
-          flutter build apk --release
+          flutter build apk --release "--dart-define=GOOGLE_WEB_CLIENT_ID=${{ secrets.GOOGLE_WEB_CLIENT_ID }}" "--dart-define=GOOGLE_CLIENT_ID=${{ secrets.GOOGLE_CLIENT_ID }}"
 
       - name: Upload Ready-to-Install Android APK Artifact
         uses: actions/upload-artifact@v4

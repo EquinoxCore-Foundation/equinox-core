@@ -10,6 +10,9 @@ class EquinoxEd25519 {
   static final BigInt _d =
       BigInt.parse('37095705934669439343138083508754565189542113879843219016388785533085940283555');
   static final BigInt _two = BigInt.from(2);
+  static final BigInt _pMinus5Div8 = (_p - BigInt.from(5)) >> 3;
+  static final BigInt _sqrtM1 = BigInt.parse(
+      '19681161376707505956807079304988542015446066515923890162744021073123829784752');
   static final BigInt _bx =
       BigInt.parse('15112221349535400772501151409588531511454012693041857206046113283949847762202');
   static final BigInt _by =
@@ -39,18 +42,117 @@ class EquinoxEd25519 {
     );
   }
 
-  static _ExtPoint _scalarMultBase(BigInt s) {
-    var result = _ExtPoint(BigInt.zero, BigInt.one, BigInt.one, BigInt.zero);
-    var addend = _ExtPoint(_bx, _by, BigInt.one, _modP(_bx * _by));
-    var k = s;
-    while (k > BigInt.zero) {
-      if (k.isOdd) {
-        result = _pointAdd(result, addend);
+  static _ExtPoint _pointDouble(_ExtPoint p) {
+    final a = _modP(p.x * p.x);
+    final b = _modP(p.y * p.y);
+    final c = _modP(_two * p.z * p.z);
+    final d = _modP(-a);
+    final xy = _modP(p.x + p.y);
+    final e = _modP(xy * xy - a - b);
+    final g = _modP(d + b);
+    final f = _modP(g - c);
+    final h = _modP(d - b);
+    return _ExtPoint(
+      _modP(e * f),
+      _modP(g * h),
+      _modP(f * g),
+      _modP(e * h),
+    );
+  }
+
+  static final List<List<_ExtPoint>> _baseWindowTable = _buildBaseWindowTable();
+
+  static List<List<_ExtPoint>> _buildBaseWindowTable() {
+    final table = <List<_ExtPoint>>[];
+    var windowBase = _ExtPoint(_bx, _by, BigInt.one, _modP(_bx * _by));
+    for (var w = 0; w < 64; w++) {
+      final row = List<_ExtPoint>.filled(16, windowBase);
+      row[0] = _ExtPoint(BigInt.zero, BigInt.one, BigInt.one, BigInt.zero);
+      row[1] = windowBase;
+      for (var j = 2; j < 16; j++) {
+        row[j] = _pointAdd(row[j - 1], windowBase);
       }
-      addend = _pointAdd(addend, addend);
-      k >>= 1;
+      table.add(row);
+      windowBase = _pointDouble(_pointDouble(_pointDouble(_pointDouble(windowBase))));
+    }
+    return table;
+  }
+
+  static _ExtPoint _scalarMult(_ExtPoint base, BigInt s) {
+    if (s == BigInt.zero) {
+      return _ExtPoint(BigInt.zero, BigInt.one, BigInt.one, BigInt.zero);
+    }
+    final multiples = List<_ExtPoint>.filled(16, base);
+    multiples[0] = _ExtPoint(BigInt.zero, BigInt.one, BigInt.one, BigInt.zero);
+    multiples[1] = base;
+    for (var j = 2; j < 16; j++) {
+      multiples[j] = _pointAdd(multiples[j - 1], base);
+    }
+    var result = _ExtPoint(BigInt.zero, BigInt.one, BigInt.one, BigInt.zero);
+    final totalNibbles = (s.bitLength + 3) ~/ 4;
+    for (var i = totalNibbles - 1; i >= 0; i--) {
+      if (i < totalNibbles - 1) {
+        result = _pointDouble(_pointDouble(_pointDouble(_pointDouble(result))));
+      }
+      final nibble = ((s >> (i * 4)) & BigInt.from(0xf)).toInt();
+      if (nibble != 0) {
+        result = _pointAdd(result, multiples[nibble]);
+      }
     }
     return result;
+  }
+
+  static _ExtPoint _scalarMultBase(BigInt s) {
+    var result = _ExtPoint(BigInt.zero, BigInt.one, BigInt.one, BigInt.zero);
+    var k = s;
+    var w = 0;
+    while (k > BigInt.zero && w < 64) {
+      final nibble = (k & BigInt.from(0xf)).toInt();
+      if (nibble != 0) {
+        result = _pointAdd(result, _baseWindowTable[w][nibble]);
+      }
+      k >>= 4;
+      w++;
+    }
+    if (k > BigInt.zero) {
+      result = _pointAdd(
+        result,
+        _scalarMult(_baseWindowTable[63][1], k << 252),
+      );
+    }
+    return result;
+  }
+
+  static _ExtPoint? _decodePoint(List<int> encoded) {
+    if (encoded.length != 32) return null;
+    final yBytes = Uint8List.fromList(encoded);
+    final xSign = (yBytes[31] & 0x80) != 0;
+    yBytes[31] &= 0x7f;
+    final y = _leBytesToBigInt(yBytes);
+    if (y >= _p) return null;
+
+    final y2 = _modP(y * y);
+    final u = _modP(y2 - BigInt.one);
+    final v = _modP(_d * y2 + BigInt.one);
+    final v3 = _modP(_modP(v * v) * v);
+    final v7 = _modP(_modP(v3 * v3) * v);
+    var x = _modP(u * v3 * _modP(u * v7).modPow(_pMinus5Div8, _p));
+
+    final check = _modP(v * _modP(x * x));
+    if (check != u) {
+      if (check == _modP(-u)) {
+        x = _modP(x * _sqrtM1);
+      } else {
+        return null;
+      }
+    }
+    if (x == BigInt.zero && xSign) {
+      return null;
+    }
+    if (x.isOdd != xSign) {
+      x = _modP(-x);
+    }
+    return _ExtPoint(x, y, BigInt.one, _modP(x * y));
   }
 
   static Uint8List _encodePoint(_ExtPoint pt) {
@@ -121,6 +223,36 @@ class EquinoxEd25519 {
     final sEncoded = _bigIntToLeBytes(sVal, 32);
 
     return Uint8List.fromList(<int>[...rEncoded, ...sEncoded]);
+  }
+
+  /// Verifies an RFC 8032 Ed25519 `signature` against `publicKey` and `message`.
+  static bool verify(
+    Uint8List publicKey,
+    List<int> message,
+    Uint8List signature,
+  ) {
+    if (publicKey.length != 32 || signature.length != 64) {
+      return false;
+    }
+    final aPoint = _decodePoint(publicKey);
+    final rPoint = _decodePoint(signature.sublist(0, 32));
+    if (aPoint == null || rPoint == null) {
+      return false;
+    }
+    final sVal = _leBytesToBigInt(signature.sublist(32, 64));
+    if (sVal < BigInt.zero || sVal >= _l) {
+      return false;
+    }
+    final kDigest = sha512.convert(<int>[
+      ...signature.sublist(0, 32),
+      ...publicKey,
+      ...message,
+    ]).bytes;
+    final k = _leBytesToBigInt(kDigest) % _l;
+    final lhs = _scalarMultBase(sVal);
+    final rhs = _pointAdd(rPoint, _scalarMult(aPoint, k));
+    return _modP(lhs.x * rhs.z) == _modP(rhs.x * lhs.z) &&
+        _modP(lhs.y * rhs.z) == _modP(rhs.y * lhs.z);
   }
 }
 

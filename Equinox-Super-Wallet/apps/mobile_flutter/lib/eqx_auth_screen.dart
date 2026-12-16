@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:forui/forui.dart';
 import 'eqx_multichain_vault.dart';
+import 'services/multichain_wallet_service.dart';
+import 'services/network_controller.dart';
 import 'services/social_auth_service.dart';
 import 'services/theme_controller.dart';
 
@@ -17,15 +19,20 @@ enum _AuthStep {
 
 class EqxAuthScreen extends StatefulWidget {
   final void Function(String vaultName, String address) onAuthenticated;
+  final SocialAuthService socialAuthService;
 
-  const EqxAuthScreen({super.key, required this.onAuthenticated});
+  const EqxAuthScreen({
+    super.key,
+    required this.onAuthenticated,
+    this.socialAuthService = const SocialAuthService(),
+  });
 
   @override
   State<EqxAuthScreen> createState() => _EqxAuthScreenState();
 }
 
 class _EqxAuthScreenState extends State<EqxAuthScreen> {
-  static const _socialAuthService = SocialAuthService();
+  SocialAuthService get _socialAuthService => widget.socialAuthService;
 
   _AuthStep _step = _AuthStep.welcome;
   bool _hasExistingVault = false;
@@ -66,8 +73,20 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
           _step = _AuthStep.unlock;
         }
       });
-    } catch (_) {
-      // Safe fallback when secure storage plugin is unavailable in unit tests.
+    } on WalletStorageException catch (error) {
+      final cause = error.cause;
+      if (cause is MissingPluginException || cause is UnimplementedError) {
+        return;
+      }
+      if (!mounted) return;
+      setState(() => _error = 'Secure storage check failed: ${error.message}');
+    } on MissingPluginException {
+      // Secure storage plugin is unavailable in headless widget tests.
+    } on UnimplementedError {
+      // Secure storage plugin is unimplemented on this platform.
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() => _error = 'Secure storage check failed: $error');
     }
   }
 
@@ -375,6 +394,21 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
     }
   }
 
+  Future<void> _completeSocialAuth(SocialAuthResult result) async {
+    final mnemonic = result.mnemonic;
+    if (mnemonic == null || mnemonic.isEmpty) {
+      throw StateError('Social authentication did not return a vault seed.');
+    }
+    EqxMultiChainVault.unlockEphemeralSession(mnemonic);
+    final addresses = await EqxMultiChainVault.deriveAddresses(
+      mnemonic,
+      networkConfig: NetworkController.instance.config,
+    );
+    if (!mounted) return;
+    HapticFeedback.mediumImpact();
+    widget.onAuthenticated(result.vaultName, addresses.eqxAddress);
+  }
+
   Future<void> _signInWithProvider(SocialAuthProvider provider) async {
     if (_socialBusy) return;
     setState(() {
@@ -385,9 +419,18 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
     try {
       final result = await _socialAuthService.signInWithProvider(provider);
       if (!mounted) return;
-      widget.onAuthenticated(result.vaultName, '');
-    } on Object catch (error) {
-      if (mounted) setState(() => _error = 'Social sign-in failed: $error');
+      await _completeSocialAuth(result);
+    } on Object catch (error, stackTrace) {
+      debugPrint(
+        '[EquinoxAuth][${provider.name}] Social sign-in failed: $error\n$stackTrace',
+      );
+      final cleanMsg = error
+          .toString()
+          .replaceFirst(RegExp(r'^(Bad state|FormatException):\s*'), '');
+      final label = provider == SocialAuthProvider.google
+          ? 'Google sign-in failed'
+          : 'Social sign-in failed';
+      if (mounted) setState(() => _error = '$label: $cleanMsg');
     } finally {
       if (mounted) {
         setState(() {
@@ -450,7 +493,7 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
         otp: otp,
       );
       if (!mounted) return;
-      widget.onAuthenticated(result.vaultName, '');
+      await _completeSocialAuth(result);
     } on Object catch (error) {
       if (mounted) setState(() => _error = 'Phone sign-in failed: $error');
     } finally {
@@ -812,16 +855,19 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
             ),
           ),
         ],
-        if (_socialAuthService.testMode) ...[
+        if (_socialAuthService.isGoogleAvailable ||
+            _socialAuthService.testMode) ...[
           const SizedBox(height: 20),
-          const Row(
+          Row(
             children: [
-              Expanded(child: FDivider()),
+              const Expanded(child: FDivider()),
               Padding(
-                padding: EdgeInsets.symmetric(horizontal: 10),
+                padding: const EdgeInsets.symmetric(horizontal: 10),
                 child: Text(
-                  'TEST MODE QUICK SIGN-IN',
-                  style: TextStyle(
+                  _socialAuthService.isGoogleConfigured
+                      ? 'QUICK SOCIAL SIGN-IN'
+                      : 'TEST MODE QUICK SIGN-IN',
+                  style: const TextStyle(
                     color: Color(0xFF71717A),
                     fontSize: 10,
                     fontWeight: FontWeight.w700,
@@ -829,33 +875,27 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
                   ),
                 ),
               ),
-              Expanded(child: FDivider()),
+              const Expanded(child: FDivider()),
             ],
           ),
-          const SizedBox(height: 12),
-          _debugSocialButton(
-            palette: palette,
-            label: 'Continue with Google',
-            provider: SocialAuthProvider.google,
-            icon: const Icon(
-              Icons.g_mobiledata_rounded,
-              color: Color(0xFF60A5FA),
-              size: 22,
+          if (_socialAuthService.isGoogleAvailable) ...[
+            const SizedBox(height: 12),
+            _buildGoogleSignInButton(palette),
+          ],
+          if (_socialAuthService.testMode) ...[
+            const SizedBox(height: 8),
+            _debugSocialButton(
+              palette: palette,
+              label: 'Continue with Phone (OTP)',
+              provider: SocialAuthProvider.phone,
+              icon: const Icon(
+                Icons.sms_outlined,
+                color: Color(0xFF34D399),
+                size: 18,
+              ),
+              onTap: () => _signInWithPhone(themeContext, palette),
             ),
-            onTap: () => _signInWithProvider(SocialAuthProvider.google),
-          ),
-          const SizedBox(height: 8),
-          _debugSocialButton(
-            palette: palette,
-            label: 'Continue with Phone (OTP)',
-            provider: SocialAuthProvider.phone,
-            icon: const Icon(
-              Icons.sms_outlined,
-              color: Color(0xFF34D399),
-              size: 18,
-            ),
-            onTap: () => _signInWithPhone(themeContext, palette),
-          ),
+          ],
         ],
         if (_error != null) _buildErrorBanner(_error!),
       ],
@@ -898,6 +938,10 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
         ),
         const SizedBox(height: 18),
         const FDivider(),
+        if (_socialAuthService.isGoogleAvailable) ...[
+          const SizedBox(height: 12),
+          _buildGoogleSignInButton(palette),
+        ],
         const SizedBox(height: 10),
         Wrap(
           alignment: WrapAlignment.spaceBetween,
@@ -1410,6 +1454,20 @@ class _EqxAuthScreenState extends State<EqxAuthScreen> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildGoogleSignInButton(ThemePalette palette) {
+    return _debugSocialButton(
+      palette: palette,
+      label: 'Continue with Google',
+      provider: SocialAuthProvider.google,
+      icon: const Icon(
+        Icons.g_mobiledata_rounded,
+        color: Color(0xFF60A5FA),
+        size: 22,
+      ),
+      onTap: () => _signInWithProvider(SocialAuthProvider.google),
     );
   }
 

@@ -17,6 +17,7 @@ use equinox_crypto::address::{
     decode_and_verify_address_for_network, encode_address_for_network, encode_from_hash160,
     encode_from_hash160_for_network, encode_mainnet_address, AddressNetwork,
 };
+use equinox_crypto::session::SessionSpendTracker;
 use equinox_crypto::signer::SecretSeed;
 use equinox_network::banlist::BanManager;
 use equinox_network::nat::ConnectionSlotManager;
@@ -29,10 +30,12 @@ use sha2::{Digest, Sha256};
 use crate::block::{
     compute_tx_merkle_root, has_duplicate_txs, FullBlock, MAX_BLOCK_BYTES, MAX_SINGLE_TX_BYTES,
 };
+use crate::dex_hooks::TestnetDexEngine;
 use crate::genesis::{
     build_genesis_batch_for_chain, public_testnet_genesis_vault_spec, to_hex,
     DEVELOPER_VAULT_ATOMIC, FOUNDER_VAULT_ATOMIC, LIQUIDITY_VAULT_ATOMIC, MARKETING_VAULT_ATOMIC,
 };
+use crate::launchpad::FairLaunchpadRegistry;
 use crate::mempool::{Mempool, DEFAULT_MAX_MEMPOOL_TXS, DEFAULT_MIN_FEE_ATOMIC};
 use crate::script::{
     normalize_eqx_name, DataAnchor, DocumentProofRecord, NameRecord, NAME_LEASE_BLOCKS,
@@ -160,6 +163,10 @@ pub struct NodeState {
     pub recent_blocks: Vec<BlockSummary>,
     pub faucet_nonce: u64,
     pub faucet_minted_atomic: u128,
+    pub dex: TestnetDexEngine,
+    pub launchpad: FairLaunchpadRegistry,
+    pub session_tracker: SessionSpendTracker,
+    pub x402_spent_nonces: HashSet<[u8; 32]>,
 }
 
 pub type SharedNode = Arc<Mutex<NodeState>>;
@@ -385,6 +392,17 @@ impl NodeState {
             recent_blocks: vec![genesis_summary],
             faucet_nonce: 0,
             faucet_minted_atomic: 0,
+            dex: if mode == NetworkMode::Testnet {
+                TestnetDexEngine::new_with_testnet_defaults(
+                    spec.developer_address.clone(),
+                    spec.founder_address.clone(),
+                )
+            } else {
+                TestnetDexEngine::new_empty()
+            },
+            launchpad: FairLaunchpadRegistry::new(),
+            session_tracker: SessionSpendTracker::new(),
+            x402_spent_nonces: HashSet::new(),
         };
 
         if tip_h > 0 {
@@ -483,12 +501,13 @@ impl NodeState {
     pub fn submit_transaction(&mut self, tx: SignedTransaction) -> Result<([u8; 32], u128), String> {
         let chain_id = self.mode.chain_id();
         let next_height = self.storage.tip_height().saturating_add(1);
-        self.mempool.validate_and_insert(
+        self.mempool.validate_and_insert_with_sessions(
             tx,
             &mut self.storage,
             chain_id,
             next_height,
             &self.name_registry,
+            &self.session_tracker,
         )
     }
 
@@ -624,6 +643,7 @@ impl NodeState {
         let mut tx_creates: Vec<(OutPoint, UtxoEntry)> = Vec::new();
         let mut confirmed_txids: Vec<[u8; 32]> = Vec::with_capacity(block.txs.len());
         let mut newly_registered_names: Vec<String> = Vec::new();
+        let mut staged_sessions = self.session_tracker.clone();
 
         for tx in &block.txs {
             if tx.chain_id != chain_id {
@@ -640,6 +660,7 @@ impl NodeState {
             let sighash = tx.sighash();
 
             let mut total_in: u128 = 0;
+            let mut tx_input_values: Vec<u128> = Vec::with_capacity(tx.inputs.len());
             for (idx, inp) in tx.inputs.iter().enumerate() {
                 let op = inp.outpoint();
                 if !seen_spends.insert(op) {
@@ -653,6 +674,7 @@ impl NodeState {
                 total_in = total_in
                     .checked_add(utxo.value_atomic)
                     .ok_or_else(|| "Block tx input overflow".to_string())?;
+                tx_input_values.push(utxo.value_atomic);
                 spends.push(op);
                 spent_details.push((op, utxo));
             }
@@ -712,12 +734,22 @@ impl NodeState {
             if fee < tx_min_fee {
                 return Err("Block tx fee below minimum policy".to_string());
             }
+            if let Some((grant, net_spend)) = tx.session_spend_request(&tx_input_values) {
+                staged_sessions.record_spend(&grant, net_spend, block.height, chain_id)?;
+            }
             total_fees = total_fees.saturating_add(fee);
             confirmed_txids.push(txid);
         }
 
         let split = calculate_block_subsidy(self.already_mined_atomic)
             .map_err(|e| format!("Subsidy calculation error: {:?}", e))?;
+        let projected_supply = self
+            .circulating_supply_atomic()
+            .checked_add(split.total_subsidy)
+            .ok_or_else(|| "Supply calculation overflow".to_string())?;
+        if projected_supply > MAX_SUPPLY_ATOMIC {
+            return Err("Block subsidy violates 21,000,000 EQX hard supply cap".to_string());
+        }
 
         let mut tx_h = Sha256::new();
         tx_h.update(b"EQX_COINBASE_TX_V1");
@@ -788,6 +820,7 @@ impl NodeState {
         for tx in &block.txs {
             self.index_anchors_from_tx(tx, block.height, block.timestamp);
         }
+        self.session_tracker = staged_sessions;
 
         let included_user_txs = confirmed_txids.len() as u32;
         self.mempool.remove_confirmed(&confirmed_txids);
@@ -912,6 +945,22 @@ impl NodeState {
             .saturating_add(self.already_mined_atomic)
             .saturating_add(self.faucet_minted_atomic)
             .min(MAX_SUPPLY_ATOMIC)
+    }
+
+    pub fn is_testnet_9333(&self) -> bool {
+        self.mode == NetworkMode::Testnet && self.mode.chain_id() == 9333
+    }
+
+    pub fn ensure_testnet_9333(&self) -> Result<(), String> {
+        if self.is_testnet_9333() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Feature is only enabled on Testnet (chain_id == 9333), current mode: {} (chain_id == {})",
+                self.mode.name(),
+                self.mode.chain_id()
+            ))
+        }
     }
 
     pub fn format_eqx(atomic: u128) -> String {

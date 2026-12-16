@@ -1,16 +1,14 @@
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
-import 'package:bip32/bip32.dart' as bip32;
 import 'package:bip39/bip39.dart' as bip39;
 import 'package:crypto/crypto.dart';
-import 'package:ed25519_hd_key/ed25519_hd_key.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:pointycastle/export.dart';
-import 'package:web3dart/web3dart.dart';
 import 'services/biometric_service.dart';
 import 'services/equinox_rpc_service.dart';
+import 'services/multichain_wallet_service.dart';
 import 'services/network_controller.dart';
 
 class MultiChainAddresses {
@@ -19,6 +17,12 @@ class MultiChainAddresses {
   final String eqxAddress;
   final String standardEqxAddress;
   final String bitcoinAddress;
+  final String tonAddress;
+  final String eqxPublicKeyHex;
+  final String bitcoinPublicKeyHex;
+  final String evmPublicKeyHex;
+  final String solanaPublicKeyHex;
+  final String tonPublicKeyHex;
   final int chainId;
   final String addressPrefix;
 
@@ -28,9 +32,20 @@ class MultiChainAddresses {
     required this.eqxAddress,
     this.standardEqxAddress = '',
     required this.bitcoinAddress,
+    this.tonAddress = '',
+    this.eqxPublicKeyHex = '',
+    this.bitcoinPublicKeyHex = '',
+    this.evmPublicKeyHex = '',
+    this.solanaPublicKeyHex = '',
+    this.tonPublicKeyHex = '',
     this.chainId = 9333,
     this.addressPrefix = 'teqx',
   });
+
+  String get ethereumAddress => evmAddress;
+  String get arbitrumAddress => evmAddress;
+  String get arbitrumPublicKeyHex => evmPublicKeyHex;
+  String get ethereumPublicKeyHex => evmPublicKeyHex;
 }
 
 class ChainBalance {
@@ -82,22 +97,43 @@ class EqxMultiChainVault {
   static const _bscUsdtContract = '0x55d398326f99059fF775485246999027B3197955';
   static const _polygonUsdtContract =
       '0xc2132d05d31c914a87c6611c10748aeb04b58e8f';
+  static const _arbitrumUsdtContract =
+      '0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9';
 
-  static String generateNewMnemonic() => bip39.generateMnemonic(strength: 128);
+  static String generateNewMnemonic() =>
+      MultichainWalletService.generateNewMnemonic();
+
+  /// Derives a valid deterministic 12-word BIP-39 mnemonic from [domainSeed].
+  static String deriveDeterministicMnemonic(String domainSeed) {
+    final digest = sha256.convert(utf8.encode(domainSeed)).bytes;
+    final entropyBytes = digest.sublist(0, 16);
+    final hexEntropy =
+        entropyBytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    final mnemonic = normalizeMnemonic(bip39.entropyToMnemonic(hexEntropy));
+    if (!isValidMnemonic(mnemonic)) {
+      throw const FormatException('Failed to derive deterministic mnemonic');
+    }
+    return mnemonic;
+  }
 
   static String normalizeMnemonic(String phrase) =>
-      phrase.trim().toLowerCase().split(RegExp(r'\s+')).join(' ');
+      MultichainWalletService.normalizeMnemonic(phrase);
 
-  static bool isValidMnemonic(String phrase) {
-    final normalized = normalizeMnemonic(phrase);
-    return normalized.split(' ').length == 12 &&
-        bip39.validateMnemonic(normalized);
-  }
+  static bool isValidMnemonic(String phrase) =>
+      MultichainWalletService.isValidMnemonic(phrase);
 
   static bool get isUnlocked => _unlockedMnemonic != null;
 
-  static Future<bool> hasEncryptedVault() async =>
-      await _storage.read(key: _storageKeyVault) != null;
+  static Future<bool> hasEncryptedVault() async {
+    try {
+      return await _storage.read(key: _storageKeyVault) != null;
+    } on Object catch (error) {
+      throw WalletStorageException(
+        'Failed to read encrypted vault metadata from secure storage.',
+        error,
+      );
+    }
+  }
 
   static Map<String, String> encryptMnemonic(
     String mnemonic,
@@ -194,16 +230,40 @@ class EqxMultiChainVault {
       throw StateError('A wallet vault already exists on this device.');
     }
     final encrypted = encryptMnemonic(mnemonic, password);
-    await _storage.write(
-      key: _storageKeyVault,
-      value: jsonEncode(encrypted),
-    );
-    await _storage.delete(key: _storageKeyLegacySeed);
+    final encodedVault = jsonEncode(encrypted);
+    try {
+      await _storage.write(
+        key: _storageKeyVault,
+        value: encodedVault,
+      );
+      final persisted = await _storage.read(key: _storageKeyVault);
+      if (persisted == null || persisted.isEmpty) {
+        throw const WalletStorageException(
+          'Secure storage write verification failed: encrypted vault was not persisted.',
+        );
+      }
+      await _storage.delete(key: _storageKeyLegacySeed);
+    } on WalletStorageException {
+      rethrow;
+    } on Object catch (error) {
+      throw WalletStorageException(
+        'Failed to persist encrypted wallet vault to secure storage.',
+        error,
+      );
+    }
     _unlockedMnemonic = normalizeMnemonic(mnemonic);
   }
 
   static Future<String> unlockVault(String password) async {
-    final serialized = await _storage.read(key: _storageKeyVault);
+    final String? serialized;
+    try {
+      serialized = await _storage.read(key: _storageKeyVault);
+    } on Object catch (error) {
+      throw WalletStorageException(
+        'Failed to read encrypted wallet vault from secure storage.',
+        error,
+      );
+    }
     if (serialized == null) {
       throw StateError('No encrypted wallet vault exists on this device.');
     }
@@ -212,9 +272,28 @@ class EqxMultiChainVault {
       throw const FormatException('Invalid encrypted wallet vault.');
     }
     final mnemonic = decryptMnemonic(decoded, password);
-    await _storage.delete(key: _storageKeyLegacySeed);
+    try {
+      await _storage.delete(key: _storageKeyLegacySeed);
+    } on Object catch (error) {
+      throw WalletStorageException(
+        'Failed to clean up legacy vault storage.',
+        error,
+      );
+    }
     _unlockedMnemonic = mnemonic;
     return mnemonic;
+  }
+
+  /// Opens an in-memory vault session for an authenticated social login
+  /// without overwriting any encrypted password vault stored on disk.
+  static void unlockEphemeralSession(String mnemonic) {
+    final normalized = normalizeMnemonic(mnemonic);
+    if (!isValidMnemonic(normalized)) {
+      throw const FormatException(
+        'Invalid 12-word BIP-39 recovery phrase',
+      );
+    }
+    _unlockedMnemonic = normalized;
   }
 
   static void lockVault() {
@@ -281,10 +360,7 @@ class EqxMultiChainVault {
     if (addresses.evmAddress.toLowerCase() != address.toLowerCase()) {
       throw StateError('The dApp requested a different wallet account.');
     }
-    final child = bip32.BIP32
-        .fromSeed(bip39.mnemonicToSeed(seed))
-        .derivePath("m/44'/60'/0'/0/0");
-    final privateKey = EthPrivateKey(child.privateKey!);
+    final privateKey = MultichainWalletService.deriveVerifiedEvmPrivateKey(seed);
     final message = Uint8List.fromList([
       for (var index = 2; index < messageHex.length; index += 2)
         int.parse(messageHex.substring(index, index + 2), radix: 16),
@@ -294,7 +370,15 @@ class EqxMultiChainVault {
   }
 
   static Future<Set<String>?> loadVisibleAssetIds() async {
-    final value = await _storage.read(key: _storageKeyVisibleAssets);
+    final String? value;
+    try {
+      value = await _storage.read(key: _storageKeyVisibleAssets);
+    } on Object catch (error) {
+      throw WalletStorageException(
+        'Failed to read visible asset preferences from secure storage.',
+        error,
+      );
+    }
     if (value == null) return null;
     final decoded = jsonDecode(value);
     if (decoded is! List || decoded.any((item) => item is! String)) {
@@ -306,89 +390,65 @@ class EqxMultiChainVault {
 
   static Future<void> saveVisibleAssetIds(Set<String> assetIds) async {
     final sortedIds = assetIds.toList()..sort();
-    await _storage.write(
-      key: _storageKeyVisibleAssets,
-      value: jsonEncode(sortedIds),
-    );
+    try {
+      await _storage.write(
+        key: _storageKeyVisibleAssets,
+        value: jsonEncode(sortedIds),
+      );
+    } on Object catch (error) {
+      throw WalletStorageException(
+        'Failed to persist visible asset preferences to secure storage.',
+        error,
+      );
+    }
   }
 
   static Future<MultiChainAddresses> deriveAddresses(
     String mnemonic, {
     EquinoxNetworkConfig? networkConfig,
   }) async {
-    if (!isValidMnemonic(mnemonic)) {
-      throw const FormatException('Invalid 12-word BIP-39 recovery phrase');
-    }
-    final netConfig = networkConfig ?? NetworkController.instance.config;
-    final seed = bip39.mnemonicToSeed(normalizeMnemonic(mnemonic));
-
-    // EVM (Ethereum and EVM-compatible networks) -> m/44'/60'/0'/0/0
-    final rootEvm = bip32.BIP32.fromSeed(seed);
-    final evmChild = rootEvm.derivePath("m/44'/60'/0'/0/0");
-    final evmPriv = EthPrivateKey(evmChild.privateKey!);
-    final evmAddr = evmPriv.address.hexEip55;
-
-    // Bitcoin native SegWit (BIP-84) -> m/84'/0'/0'/0/0
-    final btcChild = bip32.BIP32.fromSeed(seed).derivePath("m/84'/0'/0'/0/0");
-    final btcPublicKey = btcChild.publicKey;
-    final btcPubKeyHash = RIPEMD160Digest().process(
-      Uint8List.fromList(sha256.convert(btcPublicKey).bytes),
+    final verified = MultichainWalletService.deriveVerifiedWallet(
+      mnemonic,
+      networkConfig: networkConfig,
     );
-    final btcAddr = _encodeSegwitAddress('bc', 0, btcPubKeyHash);
-
-    // Solana (SOL) -> m/44'/501'/0'/0'
-    final solKey = await ED25519_HD_KEY.derivePath("m/44'/501'/0'/0'", seed);
-    final solPub = await ED25519_HD_KEY.getPublicKey(solKey.key, false);
-    final solAddr = _base58Encode(Uint8List.fromList(solPub));
-
-    // 3. Equinox (EQX) -> m/44'/9333'/0'/0' (network-isolated prefix + Base58Check Hash160)
-    final eqxKey = await ED25519_HD_KEY.derivePath("m/44'/9333'/0'/0'", seed);
-    final eqxPub = await ED25519_HD_KEY.getPublicKey(eqxKey.key, false);
-    final eqxHash = RIPEMD160Digest().process(
-      Uint8List.fromList(sha256.convert(eqxPub).bytes),
-    );
-    final eqxAddr = _encodeNetworkPrefixedAddress(
-      prefix: netConfig.addressPrefix,
-      versionByte: netConfig.addressVersionByte,
-      hash20: eqxHash,
-    );
-    final standardEqxAddr = _encodeNetworkPrefixedAddress(
-      prefix: '',
-      versionByte: 0x21,
-      hash20: eqxHash,
-    );
-
     return MultiChainAddresses(
-      evmAddress: evmAddr,
-      solanaAddress: solAddr,
-      eqxAddress: eqxAddr,
-      standardEqxAddress: standardEqxAddr,
-      bitcoinAddress: btcAddr,
-      chainId: netConfig.chainId,
-      addressPrefix: netConfig.addressPrefix,
+      evmAddress: verified.evmAddress,
+      solanaAddress: verified.solanaAddress,
+      eqxAddress: verified.eqxAddress,
+      standardEqxAddress: verified.standardEqxAddress,
+      bitcoinAddress: verified.bitcoinAddress,
+      tonAddress: verified.tonAddress,
+      eqxPublicKeyHex: verified.eqxPublicKeyHex,
+      bitcoinPublicKeyHex: verified.bitcoinPublicKeyHex,
+      evmPublicKeyHex: verified.ethereumPublicKeyHex,
+      solanaPublicKeyHex: verified.solanaPublicKeyHex,
+      tonPublicKeyHex: verified.tonPublicKeyHex,
+      chainId: verified.chainId,
+      addressPrefix: verified.addressPrefix,
     );
   }
 
-  static String _encodeNetworkPrefixedAddress({
-    required String prefix,
-    required int versionByte,
-    required List<int> hash20,
-  }) {
-    final payload = Uint8List.fromList([versionByte, ...hash20]);
-    final first = sha256.convert(payload).bytes;
-    final second = sha256.convert(first).bytes;
-    final full = Uint8List.fromList([...payload, ...second.sublist(0, 4)]);
-    return '$prefix${_base58Encode(full)}';
-  }
+  static Uint8List hash160(List<int> publicKey) =>
+      MultichainWalletService.hash160(publicKey);
 
   static String deriveStandardEqxAddress(List<int> publicKey) {
-    final hash20 = RIPEMD160Digest().process(
-      Uint8List.fromList(sha256.convert(publicKey).bytes),
-    );
-    return _encodeNetworkPrefixedAddress(
+    return MultichainWalletService.encodeNetworkPrefixedBase58Check(
       prefix: '',
       versionByte: 0x21,
-      hash20: hash20,
+      hash20: hash160(publicKey),
+    );
+  }
+
+  /// Decodes a network-validated Equinox address (`teqx...`, `eqx...`, or `E...`)
+  /// into its 20-byte Hash160 commitment after verifying Base58Check version and checksum.
+  static Uint8List decodeEquinoxAddressHash160(
+    String address, {
+    EquinoxNetworkConfig? networkConfig,
+  }) {
+    final netConfig = networkConfig ?? NetworkController.instance.config;
+    return MultichainWalletService.decodeEquinoxAddressHash160(
+      address,
+      networkConfig: netConfig,
     );
   }
 
@@ -397,27 +457,9 @@ class EqxMultiChainVault {
     String mnemonic, {
     EquinoxNetworkConfig? networkConfig,
   }) async {
-    if (!isValidMnemonic(mnemonic)) {
-      throw const FormatException('Invalid 12-word BIP-39 recovery phrase');
-    }
-    final netConfig = networkConfig ?? NetworkController.instance.config;
-    final seed = bip39.mnemonicToSeed(normalizeMnemonic(mnemonic));
-    final eqxKey = await ED25519_HD_KEY.derivePath("m/44'/9333'/0'/0'", seed);
-    final eqxPub = Uint8List.fromList(
-      await ED25519_HD_KEY.getPublicKey(eqxKey.key, false),
-    );
-    final eqxHash = RIPEMD160Digest().process(
-      Uint8List.fromList(sha256.convert(eqxPub).bytes),
-    );
-    final eqxAddr = _encodeNetworkPrefixedAddress(
-      prefix: netConfig.addressPrefix,
-      versionByte: netConfig.addressVersionByte,
-      hash20: eqxHash,
-    );
-    return (
-      address: eqxAddr,
-      publicKey: eqxPub,
-      seed32: Uint8List.fromList(eqxKey.key),
+    return MultichainWalletService.deriveEqxSigningKeyPair(
+      mnemonic,
+      networkConfig: networkConfig,
     );
   }
 
@@ -448,26 +490,30 @@ class EqxMultiChainVault {
       );
     }
     final seed = await requireUnlockedSeed();
-    final addrs = await deriveAddresses(seed, networkConfig: netConfig);
-    final seedBytes = bip39.mnemonicToSeed(normalizeMnemonic(seed));
-    final eqxKey =
-        await ED25519_HD_KEY.derivePath("m/44'/9333'/0'/0'", seedBytes);
-    final keyDigest = sha256.convert(eqxKey.key).bytes;
-    final canonical = utf8.encode(
-      'EQX_TX_V2|chain_id=${netConfig.chainId}|prefix=${netConfig.addressPrefix}|'
-      'from=${addrs.eqxAddress}|to=${toAddress.trim()}|amount=$amountAtomic|nonce=$nonce',
+    final kp = MultichainWalletService.deriveEqxSigningKeyPair(
+      seed,
+      networkConfig: netConfig,
     );
-    final authDigest = Hmac(sha256, keyDigest).convert(canonical).toString();
-    return <String, dynamic>{
-      'chain_id': netConfig.chainId,
-      'address_prefix': netConfig.addressPrefix,
-      'network': netConfig.network.name,
-      'from': addrs.eqxAddress,
-      'to': toAddress.trim(),
-      'amount_atomic': amountAtomic,
-      'nonce': nonce,
-      'signature_digest': authDigest,
-    };
+    try {
+      final keyDigest = sha256.convert(kp.seed32).bytes;
+      final canonical = utf8.encode(
+        'EQX_TX_V2|chain_id=${netConfig.chainId}|prefix=${netConfig.addressPrefix}|'
+        'from=${kp.address}|to=${toAddress.trim()}|amount=$amountAtomic|nonce=$nonce',
+      );
+      final authDigest = Hmac(sha256, keyDigest).convert(canonical).toString();
+      return <String, dynamic>{
+        'chain_id': netConfig.chainId,
+        'address_prefix': netConfig.addressPrefix,
+        'network': netConfig.network.name,
+        'from': kp.address,
+        'to': toAddress.trim(),
+        'amount_atomic': amountAtomic,
+        'nonce': nonce,
+        'signature_digest': authDigest,
+      };
+    } finally {
+      kp.seed32.fillRange(0, kp.seed32.length, 0);
+    }
   }
 
   static Future<List<ChainBalance>> fetchAllBalances(
@@ -500,7 +546,15 @@ class EqxMultiChainVault {
         _polygonUsdtContract,
         6,
       ),
+      _fetchErc20Balance(
+        'Arbitrum One USDT',
+        addrs.evmAddress,
+        _evmMainnetRpcs['Arbitrum One']!,
+        _arbitrumUsdtContract,
+        6,
+      ),
       _fetchSolanaBalance(addrs.solanaAddress),
+      _fetchTonBalance(addrs.tonAddress),
       fetchEqxBalance(
         addrs,
         eqxRpcUrl: targetEqxRpcUrl,
@@ -508,15 +562,6 @@ class EqxMultiChainVault {
         httpClient: eqxHttpClient,
       ),
       _fetchBitcoinBalance(addrs.bitcoinAddress),
-      Future.value(
-        ChainBalance(
-          chainName: 'TRON',
-          symbol: 'TRX',
-          address: '',
-          balance: '—',
-          status: 'Coming soon',
-        ),
-      ),
     ]);
     return results;
   }
@@ -839,114 +884,43 @@ class EqxMultiChainVault {
     );
   }
 
-  static String _base58Encode(Uint8List bytes) {
-    const alphabet =
-        '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-    BigInt intData = BigInt.zero;
-    for (final b in bytes) {
-      intData = (intData << 8) | BigInt.from(b);
+  static Future<ChainBalance> _fetchTonBalance(String address) async {
+    if (address.trim().isEmpty) {
+      return const ChainBalance(
+        chainName: 'TON',
+        symbol: 'TON',
+        address: '',
+        balance: '—',
+        status: 'Unavailable',
+      );
     }
-    final sb = StringBuffer();
-    final base = BigInt.from(58);
-    while (intData > BigInt.zero) {
-      final rem = (intData % base).toInt();
-      intData = intData ~/ base;
-      sb.write(alphabet[rem]);
-    }
-    for (final b in bytes) {
-      if (b == 0) {
-        sb.write(alphabet[0]);
-      } else {
-        break;
+    try {
+      final uri = Uri.parse(
+        'https://toncenter.com/api/v2/getAddressBalance?address=${Uri.encodeQueryComponent(address)}',
+      );
+      final res = await http.get(uri).timeout(const Duration(seconds: 5));
+      if (res.statusCode == 200) {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map<String, dynamic> && decoded['ok'] == true) {
+          final nanoRaw = BigInt.tryParse(decoded['result']?.toString() ?? '');
+          if (nanoRaw != null && nanoRaw >= BigInt.zero) {
+            return ChainBalance(
+              chainName: 'TON',
+              symbol: 'TON',
+              address: address,
+              balance: _formatTokenAmount(nanoRaw, 9),
+              status: 'Live RPC',
+            );
+          }
+        }
       }
-    }
-    return sb.toString().split('').reversed.join();
-  }
-
-  static String _encodeSegwitAddress(
-    String hrp,
-    int witnessVersion,
-    List<int> witnessProgram,
-  ) {
-    const charset = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
-    final data = [
-      witnessVersion,
-      ..._convertBits(witnessProgram, 8, 5, true),
-    ];
-    final values = [
-      ..._expandHrp(hrp),
-      ...data,
-      0,
-      0,
-      0,
-      0,
-      0,
-      0,
-    ];
-    final polymod = _bech32Polymod(values) ^ 1;
-    final checksum = List<int>.generate(
-      6,
-      (index) => (polymod >> (5 * (5 - index))) & 31,
+    } catch (_) {}
+    return ChainBalance(
+      chainName: 'TON',
+      symbol: 'TON',
+      address: address,
+      balance: '—',
+      status: 'Offline',
     );
-    return '${hrp}1${[
-      ...data,
-      ...checksum
-    ].map((value) => charset[value]).join()}';
-  }
-
-  static List<int> _expandHrp(String hrp) => [
-        ...hrp.codeUnits.map((value) => value >> 5),
-        0,
-        ...hrp.codeUnits.map((value) => value & 31),
-      ];
-
-  static int _bech32Polymod(List<int> values) {
-    const generators = [
-      0x3b6a57b2,
-      0x26508e6d,
-      0x1ea119fa,
-      0x3d4233dd,
-      0x2a1462b3
-    ];
-    var checksum = 1;
-    for (final value in values) {
-      final top = checksum >> 25;
-      checksum = ((checksum & 0x1ffffff) << 5) ^ value;
-      for (var index = 0; index < generators.length; index++) {
-        if (((top >> index) & 1) != 0) checksum ^= generators[index];
-      }
-    }
-    return checksum;
-  }
-
-  static List<int> _convertBits(
-    List<int> values,
-    int fromBits,
-    int toBits,
-    bool pad,
-  ) {
-    var accumulator = 0;
-    var bits = 0;
-    final output = <int>[];
-    final maxValue = (1 << toBits) - 1;
-    final maxAccumulator = (1 << (fromBits + toBits - 1)) - 1;
-    for (final value in values) {
-      if (value < 0 || (value >> fromBits) != 0) {
-        throw const FormatException('Invalid witness program value.');
-      }
-      accumulator = ((accumulator << fromBits) | value) & maxAccumulator;
-      bits += fromBits;
-      while (bits >= toBits) {
-        bits -= toBits;
-        output.add((accumulator >> bits) & maxValue);
-      }
-    }
-    if (pad) {
-      if (bits > 0) output.add((accumulator << (toBits - bits)) & maxValue);
-    } else if (bits >= fromBits ||
-        ((accumulator << (toBits - bits)) & maxValue) != 0) {
-      throw const FormatException('Invalid witness program padding.');
-    }
-    return output;
   }
 }

@@ -6,13 +6,14 @@ use crate::config::{
 };
 use crate::consensus::tokenomics::TokenomicsEngine;
 use crate::consensus::validator::BlockUndoData;
-use crate::crypto::hash::{constant_time_eq, sha256d, Hash256};
+use crate::crypto::hash::{constant_time_eq, sha256d, sha256d_tagged, Hash256};
+use crate::crypto::pq_shield::{verify_x402_agent_payment, SessionKeyGrant, SessionSpendTracker};
 use crate::dex::LiquidityPool;
 use crate::evm_engine::EquinoxEvmEngine;
 use crate::mempool::fee_estimator::FeeEstimator;
 use crate::mempool::pool::Mempool;
 use crate::primitives::block::Block;
-use crate::primitives::transaction::{Transaction, TxOutput};
+use crate::primitives::transaction::{HybridTransactionV3, Transaction, TxOutput};
 use crate::state::outpoint::OutPoint;
 use crate::state::utxo_set::UtxoSet;
 use crate::storage::flatfile::FlatFileStorage;
@@ -20,7 +21,7 @@ use crate::token_registry::NativeTokenRegistry;
 use crate::wallet::address::is_valid_address_for_network;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -121,6 +122,8 @@ pub struct RpcSharedState {
     pub block_undo_data: HashMap<Hash256, BlockUndoData>,
     pub known_blocks_by_hash: HashMap<Hash256, Block>,
     pub faucet_nonce: u64,
+    pub session_tracker: SessionSpendTracker,
+    pub x402_spent_nonces: HashSet<Hash256>,
 }
 
 impl RpcSharedState {
@@ -207,6 +210,8 @@ impl RpcSharedState {
             block_undo_data: HashMap::new(),
             known_blocks_by_hash: HashMap::new(),
             faucet_nonce: 0,
+            session_tracker: SessionSpendTracker::default(),
+            x402_spent_nonces: HashSet::new(),
         }
     }
 }
@@ -1337,6 +1342,150 @@ Connection: close\r\n\r\n{}",
             }
 
             "eqx_chainId" => JsonRpcResponse::success(req_id, json!(active_chain_id)),
+
+            "eqx_createSessionGrant" => {
+                let obj = match &req.params {
+                    Value::Object(m) => Some(m),
+                    Value::Array(arr) => arr.first().and_then(|v| v.as_object()),
+                    _ => None,
+                };
+                let Some(map) = obj else {
+                    return JsonRpcResponse::error(req_id, -32602, "Expected object params");
+                };
+                let decode_32 = |field: &str| -> Result<[u8; 32], String> {
+                    let s = map.get(field).and_then(|v| v.as_str()).ok_or_else(|| format!("Missing {}", field))?;
+                    let b = hex::decode(s.trim().trim_start_matches("0x")).map_err(|e| e.to_string())?;
+                    b.try_into().map_err(|_| format!("{} must be 32 bytes", field))
+                };
+                let decode_u64 = |field: &str| -> Option<u64> {
+                    map.get(field).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                };
+                let owner_pubkey = match decode_32("owner_pubkey") {
+                    Ok(k) => k,
+                    Err(e) => return JsonRpcResponse::error(req_id, -32602, e),
+                };
+                let agent_pubkey = match decode_32("agent_pubkey") {
+                    Ok(k) => k,
+                    Err(e) => return JsonRpcResponse::error(req_id, -32602, e),
+                };
+                let owner_sig_hex = match map.get("owner_signature").and_then(|v| v.as_str()) {
+                    Some(s) => s,
+                    None => return JsonRpcResponse::error(req_id, -32602, "Missing owner_signature"),
+                };
+                let Ok(owner_signature) = hex::decode(owner_sig_hex.trim().trim_start_matches("0x")) else {
+                    return JsonRpcResponse::error(req_id, -32602, "Invalid owner_signature hex");
+                };
+                let Some(max_spend_per_day) = decode_u64("max_spend_per_day") else {
+                    return JsonRpcResponse::error(req_id, -32602, "Invalid max_spend_per_day");
+                };
+                let Some(total_spend_cap) = decode_u64("total_spend_cap") else {
+                    return JsonRpcResponse::error(req_id, -32602, "Invalid total_spend_cap");
+                };
+                let Some(expires_at_height) = decode_u64("expires_at_height") else {
+                    return JsonRpcResponse::error(req_id, -32602, "Invalid expires_at_height");
+                };
+                let grant = SessionKeyGrant {
+                    owner_pubkey,
+                    agent_pubkey,
+                    max_spend_per_day,
+                    total_spend_cap,
+                    expires_at_height,
+                    chain_id: decode_u64("chain_id").unwrap_or(active_chain_id),
+                    owner_signature,
+                };
+                let best_height = state.best_height;
+                match state.session_tracker.register_grant(grant.clone(), best_height, active_chain_id) {
+                    Ok(sid) => JsonRpcResponse::success(req_id, json!({
+                        "session_id": hex::encode(sid),
+                        "status": "active",
+                        "chain_id": active_chain_id,
+                        "max_spend_per_day": grant.max_spend_per_day.to_string(),
+                        "total_spend_cap": grant.total_spend_cap.to_string(),
+                        "expires_at_height": grant.expires_at_height,
+                        "current_height": best_height
+                    })),
+                    Err(e) => JsonRpcResponse::error(req_id, -32010, e),
+                }
+            }
+
+            "eqx_verifyX402Payment" => {
+                let obj = match &req.params {
+                    Value::Object(m) => Some(m),
+                    Value::Array(arr) => arr.first().and_then(|v| v.as_object()),
+                    _ => None,
+                };
+                let Some(map) = obj else {
+                    return JsonRpcResponse::error(req_id, -32602, "Expected object params");
+                };
+                if let Some(raw_hex) = map.get("raw_tx").and_then(|v| v.as_str()) {
+                    let Ok(bytes) = hex::decode(raw_hex.trim().trim_start_matches("0x")) else {
+                        return JsonRpcResponse::error(req_id, -32602, "Invalid raw_tx hex");
+                    };
+                    let Ok(v3_tx) = bincode::deserialize::<HybridTransactionV3>(&bytes) else {
+                        return JsonRpcResponse::error(req_id, -32602, "Invalid HybridTransactionV3 payload");
+                    };
+                    if let Err(e) = v3_tx.verify_signatures_for_chain(active_chain_id) {
+                        return JsonRpcResponse::error(req_id, -32010, e);
+                    }
+                    return JsonRpcResponse::success(req_id, json!({
+                        "verified": true,
+                        "protocol": "x402",
+                        "tx_version": v3_tx.version,
+                        "pq_hybrid_verified": true,
+                        "txid": hex::encode(v3_tx.txid())
+                    }));
+                }
+
+                let Some(sid_hex) = map.get("session_id").and_then(|v| v.as_str()) else {
+                    return JsonRpcResponse::error(req_id, -32602, "Missing session_id or raw_tx");
+                };
+                let Ok(sid_vec) = hex::decode(sid_hex.trim().trim_start_matches("0x")) else {
+                    return JsonRpcResponse::error(req_id, -32602, "Invalid session_id hex");
+                };
+                let Ok(sid) = <[u8; 32]>::try_from(sid_vec.as_slice()) else {
+                    return JsonRpcResponse::error(req_id, -32602, "session_id must be 32 bytes");
+                };
+                let recipient = map.get("recipient").and_then(|v| v.as_str()).unwrap_or("");
+                let amount_atomic = map.get("amount_atomic").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0);
+                if amount_atomic == 0 {
+                    return JsonRpcResponse::error(req_id, -32602, "amount_atomic must be > 0");
+                }
+                let nonce = map.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+                let resource = map.get("resource").and_then(|v| v.as_str()).unwrap_or("");
+                let sig_hex = map.get("agent_signature").and_then(|v| v.as_str()).unwrap_or("");
+                let Ok(sig_vec) = hex::decode(sig_hex.trim().trim_start_matches("0x")) else {
+                    return JsonRpcResponse::error(req_id, -32602, "Invalid agent_signature hex");
+                };
+                let Ok(sig_arr) = <[u8; 64]>::try_from(sig_vec.as_slice()) else {
+                    return JsonRpcResponse::error(req_id, -32602, "agent_signature must be 64 bytes");
+                };
+                let Some(rec) = state.session_tracker.grants.get(&sid).cloned() else {
+                    return JsonRpcResponse::error(req_id, -32004, "Unknown session_id");
+                };
+                if !verify_x402_agent_payment(&rec.grant.agent_pubkey, active_chain_id, &sid, recipient, amount_atomic, nonce, resource, &sig_arr) {
+                    return JsonRpcResponse::error(req_id, -32010, "Invalid x402 agent signature");
+                }
+                if !nonce.is_empty() {
+                    let mut nbuf = sid.to_vec();
+                    nbuf.extend_from_slice(nonce.as_bytes());
+                    let nkey = sha256d_tagged(b"EQX_X402_NONCE_V1", &nbuf);
+                    if !state.x402_spent_nonces.insert(nkey) {
+                        return JsonRpcResponse::error(req_id, -32010, "x402 nonce already settled");
+                    }
+                }
+                let best_height = state.best_height;
+                match state.session_tracker.record_spend_by_id(&sid, amount_atomic, best_height) {
+                    Ok((rem_day, rem_total)) => JsonRpcResponse::success(req_id, json!({
+                        "verified": true,
+                        "settled": true,
+                        "protocol": "x402",
+                        "session_id": hex::encode(sid),
+                        "remaining_today": rem_day.to_string(),
+                        "remaining_total": rem_total.to_string()
+                    })),
+                    Err(e) => JsonRpcResponse::error(req_id, -32010, e),
+                }
+            }
 
             other => {
                 JsonRpcResponse::error(req_id, -32601, format!("Method not found: '{}'", other))

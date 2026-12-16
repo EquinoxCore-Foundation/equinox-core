@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use equinox_crypto::session::{SessionKeyGrant, SessionSpendTracker};
 use equinox_storage::engine::UtxoStorageEngine;
 use equinox_storage::types::OutPoint;
 
@@ -24,6 +25,7 @@ pub struct MempoolEntry {
     pub fee_atomic: u128,
     pub spends: Vec<OutPoint>,
     pub registered_names: Vec<String>,
+    pub session_spend: Option<(SessionKeyGrant, u128)>,
 }
 
 pub struct Mempool {
@@ -67,6 +69,25 @@ impl Mempool {
         next_height: u64,
         active_names: &HashMap<String, NameRecord>,
     ) -> Result<([u8; 32], u128), String> {
+        self.validate_and_insert_with_sessions(
+            tx,
+            storage,
+            expected_chain_id,
+            next_height,
+            active_names,
+            &SessionSpendTracker::new(),
+        )
+    }
+
+    pub fn validate_and_insert_with_sessions(
+        &mut self,
+        tx: SignedTransaction,
+        storage: &mut UtxoStorageEngine,
+        expected_chain_id: u64,
+        next_height: u64,
+        active_names: &HashMap<String, NameRecord>,
+        session_tracker: &SessionSpendTracker,
+    ) -> Result<([u8; 32], u128), String> {
         if self.pending.len() >= self.max_txs {
             return Err("Mempool is full".to_string());
         }
@@ -96,6 +117,7 @@ impl Mempool {
         let mut seen_in_tx = HashSet::with_capacity(tx.inputs.len());
         let mut total_in: u128 = 0;
         let mut spends = Vec::with_capacity(tx.inputs.len());
+        let mut input_values = Vec::with_capacity(tx.inputs.len());
 
         for (idx, inp) in tx.inputs.iter().enumerate() {
             let op = inp.outpoint();
@@ -116,6 +138,7 @@ impl Mempool {
                 .checked_add(utxo.value_atomic)
                 .ok_or_else(|| "Input value overflow".to_string())?;
             spends.push(op);
+            input_values.push(utxo.value_atomic);
         }
 
         let mut total_out: u128 = 0;
@@ -173,6 +196,25 @@ impl Mempool {
             ));
         }
 
+        let session_spend = tx.session_spend_request(&input_values);
+        if let Some((ref grant, net_spend)) = session_spend {
+            let sid = grant.session_id();
+            let mut staged_sessions = session_tracker.clone();
+            for existing in self.pending.values() {
+                if let Some((ref pending_grant, pending_amt)) = existing.session_spend {
+                    if pending_grant.session_id() == sid {
+                        staged_sessions.record_spend(
+                            pending_grant,
+                            pending_amt,
+                            next_height,
+                            expected_chain_id,
+                        )?;
+                    }
+                }
+            }
+            staged_sessions.record_spend(grant, net_spend, next_height, expected_chain_id)?;
+        }
+
         for &op in &spends {
             self.spent_outpoints.insert(op);
         }
@@ -188,6 +230,7 @@ impl Mempool {
                 fee_atomic,
                 spends,
                 registered_names,
+                session_spend,
             },
         );
         Ok((txid, fee_atomic))

@@ -116,12 +116,7 @@ class _EqxLiveMarketTabState extends State<EqxLiveMarketTab> {
 
   final List<MarketTrade> _myTrades = [];
   final List<PerpPosition> _perpPositions = [];
-  final List<TrackedWallet> _trackedWallets = [
-    const TrackedWallet(
-      label: 'Base Whale #1',
-      address: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
-    ),
-  ];
+  final List<TrackedWallet> _trackedWallets = [];
 
   bool _loading = true;
   bool _showWatchlist = true;

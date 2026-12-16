@@ -2,6 +2,8 @@
 
 pub mod address;
 pub mod keystore;
+pub mod pq;
+pub mod session;
 pub mod signer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +17,8 @@ pub enum CryptoError {
     KdfFailure,
     EncryptionFailed,
     DecryptionFailed,
+    KeyGenFailed,
+    SigningFailed,
 }
 
 #[cfg(test)]
@@ -132,5 +136,107 @@ mod tests {
         // Tampering with Chain ID metadata must break AAD authentication
         ks.chain_id = 1;
         assert_eq!(ks.decrypt(pass), Err(CryptoError::DecryptionFailed));
+    }
+
+    #[test]
+    fn test_hybrid_ed25519_plus_mldsa44_requires_both_signatures() {
+        use crate::pq::{
+            verify_hybrid_signatures, HybridKeyPair, ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES,
+        };
+
+        let kp = HybridKeyPair::generate().unwrap();
+        assert_eq!(kp.mldsa44_public_key().len(), ML_DSA_44_PK_BYTES);
+
+        let sighash = [0x42u8; 32];
+        let (ed_sig, pq_sig) = kp.sign_hybrid_tx(&sighash).unwrap();
+        assert_eq!(pq_sig.len(), ML_DSA_44_SIG_BYTES);
+
+        assert!(verify_hybrid_signatures(
+            &kp.ed25519_public_key(),
+            &ed_sig,
+            kp.mldsa44_public_key(),
+            &pq_sig,
+            &sighash,
+        )
+        .is_ok());
+
+        // Tampering Ed25519 signature must fail even when ML-DSA-44 is valid
+        let mut bad_ed = ed_sig;
+        bad_ed[0] ^= 0x01;
+        assert_eq!(
+            verify_hybrid_signatures(
+                &kp.ed25519_public_key(),
+                &bad_ed,
+                kp.mldsa44_public_key(),
+                &pq_sig,
+                &sighash,
+            ),
+            Err(CryptoError::InvalidSignature)
+        );
+
+        // Tampering ML-DSA-44 signature must fail even when Ed25519 is valid
+        let mut bad_pq = pq_sig;
+        bad_pq[10] ^= 0x01;
+        assert_eq!(
+            verify_hybrid_signatures(
+                &kp.ed25519_public_key(),
+                &ed_sig,
+                kp.mldsa44_public_key(),
+                &bad_pq,
+                &sighash,
+            ),
+            Err(CryptoError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn test_session_key_grant_daily_cap_rollover_and_expiry() {
+        use crate::session::{SessionKeyGrant, SessionSpendTracker, BLOCKS_PER_DAY};
+
+        let owner = SecretSeed::generate();
+        let agent = SecretSeed::generate();
+        let grant = SessionKeyGrant::sign_grant(
+            &owner,
+            agent.public_key_bytes(),
+            1_000_000,
+            2_500_000,
+            BLOCKS_PER_DAY * 3,
+            9333,
+        )
+        .unwrap();
+
+        let mut tracker = SessionSpendTracker::new();
+        let sid = tracker.register_grant(grant.clone(), 10, 9333).unwrap();
+
+        // Day 0 spends: 600k + 400k = 1M (exact daily cap), +1 must fail
+        tracker.record_spend_by_id(&sid, 600_000, 10).unwrap();
+        tracker.record_spend_by_id(&sid, 400_000, 100).unwrap();
+        assert!(tracker.record_spend_by_id(&sid, 1, 101).is_err());
+
+        // Day 1 rollover resets daily bucket, cumulative total is 2M <= 2.5M
+        tracker
+            .record_spend_by_id(&sid, 1_000_000, BLOCKS_PER_DAY + 5)
+            .unwrap();
+        // Day 2: 600k exceeds total_spend_cap (2M + 600k > 2.5M)
+        assert!(tracker
+            .record_spend_by_id(&sid, 600_000, BLOCKS_PER_DAY * 2 + 1)
+            .is_err());
+        // 500k succeeds (total == 2.5M)
+        tracker
+            .record_spend_by_id(&sid, 500_000, BLOCKS_PER_DAY * 2 + 1)
+            .unwrap();
+
+        // Expired at expires_at_height
+        let grant2 = SessionKeyGrant::sign_grant(
+            &owner,
+            agent.public_key_bytes(),
+            1_000_000,
+            5_000_000,
+            50,
+            9333,
+        )
+        .unwrap();
+        let sid2 = tracker.register_grant(grant2, 10, 9333).unwrap();
+        assert!(tracker.record_spend_by_id(&sid2, 100, 50).is_err());
     }
 }

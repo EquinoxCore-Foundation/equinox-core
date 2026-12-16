@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
 mod block;
+mod dex_hooks;
 mod genesis;
+mod launchpad;
 mod mempool;
 mod miner;
 mod p2p_tcp;
+mod rpc_defi;
 mod rpc_http;
 mod runtime;
 mod script;
@@ -1195,5 +1198,303 @@ mod tests {
         let _ = retry_handle.join();
         cleanup_wal(&wal_a);
         cleanup_wal(&wal_b);
+    }
+
+    #[test]
+    fn test_v3_post_quantum_hybrid_tx_consensus_and_v2_compatibility() {
+        use equinox_crypto::pq::{HybridKeyPair, ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES};
+
+        let wal = temp_wal("pq_v3_hybrid");
+        let hybrid_alice = HybridKeyPair::generate().unwrap();
+        let alice_ed_pk = hybrid_alice.ed25519_public_key();
+        let alice_ed_h160 = hash160(&alice_ed_pk);
+        let alice_hybrid_h160 = hybrid_alice.hybrid_script_hash160();
+        let alice_legacy_addr = encode_from_hash160_for_network(&alice_ed_h160, AddressNetwork::Testnet);
+
+        let bob_hybrid = HybridKeyPair::generate().unwrap();
+        let bob_hybrid_h160 = bob_hybrid.hybrid_script_hash160();
+
+        let state = NodeState::bootstrap(NetworkMode::Testnet, &wal, Some(alice_legacy_addr)).unwrap();
+        let chain_id = state.mode.chain_id();
+        let node = Arc::new(Mutex::new(state));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // Block #1 awards coinbase UTXO to alice_ed_h160 (standard v2 mined UTXO)
+        let blk1 = miner::mine_one_block(&node, &shutdown).unwrap().unwrap();
+        assert_eq!(blk1.0.height, 1);
+
+        let alice_utxos = node.lock().unwrap().utxos_for_hash160(&alice_ed_h160);
+        let (coinbase_op, coinbase_val) = alice_utxos[0];
+
+        // 1. Construct v3 Hybrid transaction (Ed25519 + ML-DSA-44) locking output to Bob's HybridP2PKH
+        let send_amt: u128 = 25_000_000;
+        let fee: u128 = 10_000;
+        let v3_tx = SignedTransaction::sign_hybrid_v3_transfer(
+            &hybrid_alice,
+            chain_id,
+            vec![coinbase_op],
+            vec![
+                TxOutput::hybrid_p2pkh(send_amt, bob_hybrid_h160),
+                TxOutput::hybrid_p2pkh(coinbase_val - send_amt - fee, alice_hybrid_h160),
+            ],
+        )
+        .unwrap();
+        assert_eq!(v3_tx.version, crate::tx::TX_VERSION_V3);
+        let encoded_v3 = v3_tx.encode_bytes();
+        let decoded_v3 = SignedTransaction::decode_bytes(&encoded_v3).unwrap();
+        assert_eq!(decoded_v3, v3_tx);
+
+        // 2. Corrupting ML-DSA-44 signature alone must cause mempool rejection
+        let mut bad_pq_tx = v3_tx.clone();
+        if let crate::tx::UnlockProof::HybridP2PKH {
+            ref mut mldsa44_signature,
+            ..
+        } = bad_pq_tx.inputs[0].proof
+        {
+            assert_eq!(mldsa44_signature.len(), ML_DSA_44_SIG_BYTES);
+            mldsa44_signature[0] ^= 0xFF;
+        }
+        assert!(node
+            .lock()
+            .unwrap()
+            .submit_transaction(bad_pq_tx)
+            .is_err());
+
+        // 3. Corrupting Ed25519 signature alone must ALSO cause mempool rejection
+        let mut bad_ed_tx = v3_tx.clone();
+        if let crate::tx::UnlockProof::HybridP2PKH {
+            ref mut ed25519_signature,
+            ref mldsa44_pubkey,
+            ..
+        } = bad_ed_tx.inputs[0].proof
+        {
+            assert_eq!(mldsa44_pubkey.len(), ML_DSA_44_PK_BYTES);
+            ed25519_signature[0] ^= 0xFF;
+        }
+        assert!(node
+            .lock()
+            .unwrap()
+            .submit_transaction(bad_ed_tx)
+            .is_err());
+
+        // 4. Valid v3 tx is accepted into mempool and mined in Block #2 while preserving 21M supply cap
+        let (txid_v3, _) = node.lock().unwrap().submit_transaction(v3_tx).unwrap();
+        let blk2 = miner::mine_one_block(&node, &shutdown).unwrap().unwrap();
+        assert_eq!(blk2.0.height, 2);
+        assert_eq!(blk2.0.tx_count, 2);
+        assert!(node.lock().unwrap().circulating_supply_atomic() <= MAX_SUPPLY_ATOMIC);
+
+        // 5. Bob spends his HybridP2PKH UTXO using his own v3 Hybrid keypair & submits via mempool
+        let bob_utxos = node.lock().unwrap().utxos_for_hash160(&bob_hybrid_h160);
+        assert_eq!(bob_utxos.len(), 1);
+        assert_eq!(bob_utxos[0].0.txid, txid_v3);
+        let spend_bob = SignedTransaction::sign_hybrid_v3_transfer(
+            &bob_hybrid,
+            chain_id,
+            vec![bob_utxos[0].0],
+            vec![TxOutput::p2pkh(bob_utxos[0].1 - fee, alice_ed_h160)],
+        )
+        .unwrap();
+        assert!(node.lock().unwrap().submit_transaction(spend_bob).is_ok());
+
+        shutdown.store(true, Ordering::Relaxed);
+        cleanup_wal(&wal);
+    }
+
+    #[test]
+    fn test_session_key_daily_cap_expiry_and_x402_rpc_enforcement() {
+        use equinox_crypto::pq::MlDsa44KeyPair;
+        use equinox_crypto::session::{
+            sign_x402_agent_payment, SessionKeyGrant, BLOCKS_PER_DAY,
+        };
+
+        let wal = temp_wal("x402_session_rpc");
+        let owner_seed = SecretSeed::generate();
+        let owner_pk = owner_seed.public_key_bytes();
+        let owner_h160 = hash160(&owner_pk);
+        let owner_addr = encode_from_hash160_for_network(&owner_h160, AddressNetwork::Testnet);
+
+        let agent_seed = SecretSeed::generate();
+        let agent_pk = agent_seed.public_key_bytes();
+        let agent_pq = MlDsa44KeyPair::generate().unwrap();
+
+        let merchant_seed = SecretSeed::generate();
+        let merchant_h160 = hash160(&merchant_seed.public_key_bytes());
+        let merchant_addr =
+            encode_from_hash160_for_network(&merchant_h160, AddressNetwork::Testnet);
+
+        let state = NodeState::bootstrap(NetworkMode::Testnet, &wal, Some(owner_addr.clone())).unwrap();
+        let chain_id = state.mode.chain_id();
+        let node = Arc::new(Mutex::new(state));
+        let bc = PeerBroadcaster::new();
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // Mine 2 blocks to fund owner UTXOs for on-chain SessionSpend test + advance height to 2
+        miner::mine_one_block(&node, &shutdown).unwrap().unwrap();
+        miner::mine_one_block(&node, &shutdown).unwrap().unwrap();
+        let rpc_addr = spawn_rpc_server(
+            "127.0.0.1:0",
+            Arc::clone(&node),
+            Arc::clone(&bc),
+            Arc::clone(&shutdown),
+        )
+        .unwrap();
+
+        // 1. Register SessionKeyGrant via eqx_createSessionGrant JSON-RPC
+        let max_per_day: u128 = 10_000_000;
+        let total_cap: u128 = 25_000_000;
+        let expires_at_height: u64 = 5 + BLOCKS_PER_DAY;
+        let grant = SessionKeyGrant::sign_grant(
+            &owner_seed,
+            agent_pk,
+            max_per_day,
+            total_cap,
+            expires_at_height,
+            chain_id,
+        )
+        .unwrap();
+
+        let create_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "eqx_createSessionGrant",
+            "params": {
+                "owner_pubkey": to_hex(&grant.owner_pubkey),
+                "agent_pubkey": to_hex(&grant.agent_pubkey),
+                "max_spend_per_day": grant.max_spend_per_day.to_string(),
+                "total_spend_cap": grant.total_spend_cap.to_string(),
+                "expires_at_height": grant.expires_at_height,
+                "chain_id": grant.chain_id,
+                "owner_signature": to_hex(&grant.owner_signature)
+            },
+            "id": 100
+        })
+        .to_string();
+        let create_resp = http_post_rpc(rpc_addr, &create_req);
+        assert!(create_resp.contains(r#""status":"active""#), "resp={}", create_resp);
+        let sid_hex = to_hex(&grant.session_id());
+        assert!(create_resp.contains(&sid_hex));
+
+        // 2. Verify & settle x402 micro-payment #1 (6M atomic <= 10M/day) via eqx_verifyX402Payment
+        let sid = grant.session_id();
+        let sig1 = sign_x402_agent_payment(
+            &agent_seed,
+            chain_id,
+            &sid,
+            &merchant_h160,
+            6_000_000,
+            "inv-001",
+            "/v1/inference",
+        );
+        let verify_req_1 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "eqx_verifyX402Payment",
+            "params": {
+                "session_id": sid_hex,
+                "recipient": merchant_addr,
+                "amount_atomic": "6000000",
+                "nonce": "inv-001",
+                "resource": "/v1/inference",
+                "agent_signature": to_hex(&sig1)
+            },
+            "id": 101
+        })
+        .to_string();
+        let verify_resp_1 = http_post_rpc(rpc_addr, &verify_req_1);
+        assert!(verify_resp_1.contains(r#""verified":true"#), "resp={}", verify_resp_1);
+        assert!(verify_resp_1.contains(r#""remaining_today":"4000000""#));
+
+        // 3. Second x402 micro-payment exceeding remaining daily limit (5M > 4M remaining) must be REJECTED
+        let sig2 = sign_x402_agent_payment(
+            &agent_seed,
+            chain_id,
+            &sid,
+            &merchant_h160,
+            5_000_000,
+            "inv-002",
+            "/v1/inference",
+        );
+        let verify_req_2 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "eqx_verifyX402Payment",
+            "params": {
+                "session_id": sid_hex,
+                "recipient": merchant_addr,
+                "amount_atomic": "5000000",
+                "nonce": "inv-002",
+                "resource": "/v1/inference",
+                "agent_signature": to_hex(&sig2)
+            },
+            "id": 102
+        })
+        .to_string();
+        let verify_resp_2 = http_post_rpc(rpc_addr, &verify_req_2);
+        assert!(
+            verify_resp_2.contains("daily spend limit exceeded"),
+            "Expected daily cap error, got: {}",
+            verify_resp_2
+        );
+
+        // 4. Expired session (expires_at_height <= current block height 2) must be automatically REJECTED
+        let expired_grant = SessionKeyGrant::sign_grant(
+            &owner_seed,
+            agent_pk,
+            5_000_000,
+            10_000_000,
+            2, // already expired at height 2!
+            chain_id,
+        )
+        .unwrap();
+        let owner_utxos = node.lock().unwrap().utxos_for_hash160(&owner_h160);
+        let (u_op, u_val) = owner_utxos[0];
+        let expired_tx = SignedTransaction::sign_session_v3_transfer(
+            expired_grant,
+            &agent_seed,
+            &agent_pq,
+            chain_id,
+            vec![u_op],
+            vec![
+                TxOutput::p2pkh(1_000_000, merchant_h160),
+                TxOutput::p2pkh(u_val - 1_000_000 - 10_000, owner_h160),
+            ],
+        )
+        .unwrap();
+        let exp_err = node.lock().unwrap().submit_transaction(expired_tx).unwrap_err();
+        assert!(exp_err.contains("expired"), "Expected expired error, got: {}", exp_err);
+
+        // 5. Valid on-chain v3 SessionSpend tx settled via eqx_verifyX402Payment (raw_tx + recipient check)
+        let active_tx = SignedTransaction::sign_session_v3_transfer(
+            grant.clone(),
+            &agent_seed,
+            &agent_pq,
+            chain_id,
+            vec![u_op],
+            vec![
+                TxOutput::p2pkh(2_000_000, merchant_h160),
+                TxOutput::p2pkh(u_val - 2_000_000 - 10_000, owner_h160),
+            ],
+        )
+        .unwrap();
+        let settle_raw_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "eqx_verifyX402Payment",
+            "params": {
+                "raw_tx": to_hex(&active_tx.encode_bytes()),
+                "recipient": merchant_addr,
+                "min_amount_atomic": "2000000",
+                "settle": true
+            },
+            "id": 103
+        })
+        .to_string();
+        let settle_raw_resp = http_post_rpc(rpc_addr, &settle_raw_req);
+        assert!(
+            settle_raw_resp.contains(r#""pq_hybrid_verified":true"#)
+                && settle_raw_resp.contains(r#""status":"settled_in_mempool""#),
+            "resp={}",
+            settle_raw_resp
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        cleanup_wal(&wal);
     }
 }

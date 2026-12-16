@@ -79,6 +79,7 @@ class _EqxMerchantPayQrSheetState extends State<EqxMerchantPayQrSheet> {
       TextEditingController(text: '10.00');
   final TextEditingController _memoCtrl = TextEditingController();
   MultiChainAddresses? _addrs;
+  String? _addrError;
   bool _checking = false;
 
   @override
@@ -95,14 +96,29 @@ class _EqxMerchantPayQrSheetState extends State<EqxMerchantPayQrSheet> {
   }
 
   Future<void> _initAddr() async {
-    final seed = await EqxMultiChainVault.requireUnlockedSeed();
-    final addrs = await EqxMultiChainVault.deriveAddresses(seed);
-    if (mounted) setState(() => _addrs = addrs);
+    try {
+      final seed = await EqxMultiChainVault.requireUnlockedSeed();
+      final addrs = await EqxMultiChainVault.deriveAddresses(seed);
+      if (mounted) {
+        setState(() {
+          _addrs = addrs;
+          _addrError = null;
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _addrs = null;
+          _addrError = 'Address blocked: $error';
+        });
+      }
+    }
   }
 
-  String get _merchantAddr => _addrs?.evmAddress ?? '';
+  String get _merchantAddr => _addrError == null ? (_addrs?.evmAddress ?? '') : '';
 
   String get _paymentUri {
+    if (_merchantAddr.isEmpty) return '';
     final amt = _amountCtrl.text.trim();
     final memo = Uri.encodeComponent(_memoCtrl.text.trim());
     return 'equinox-pay:USDT:$_merchantAddr?amount=$amt&receiveToken=USDT${memo.isNotEmpty ? '&memo=$memo' : ''}';
@@ -229,48 +245,70 @@ class _EqxMerchantPayQrSheetState extends State<EqxMerchantPayQrSheet> {
             ),
             const SizedBox(height: 18),
             // QR Code
-            Center(
-              child: Container(
+            if (_addrError != null)
+              Container(
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(20),
+                  color: Colors.redAccent.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: Colors.redAccent),
                 ),
-                child: Stack(
-                  alignment: Alignment.center,
-                  children: [
-                    QrImageView(
-                      data: _paymentUri,
-                      version: QrVersions.auto,
-                      size: 200,
-                      errorCorrectionLevel: QrErrorCorrectLevel.H,
-                      eyeStyle: const QrEyeStyle(
-                          eyeShape: QrEyeShape.circle,
-                          color: Color(0xFF08090C)),
-                      dataModuleStyle: const QrDataModuleStyle(
-                          dataModuleShape: QrDataModuleShape.circle,
-                          color: Color(0xFF08090C)),
-                    ),
-                    Container(
-                      width: 44,
-                      height: 44,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        gradient: const LinearGradient(
-                            colors: [Color(0xFF26A17B), Color(0xFF00E5A0)]),
-                        border: Border.all(color: Colors.white, width: 3.5),
+                child: Text(
+                  _addrError!,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+                ),
+              )
+            else if (_paymentUri.isEmpty)
+              const Center(
+                child: Padding(
+                  padding: EdgeInsets.all(24),
+                  child: CircularProgressIndicator(),
+                ),
+              )
+            else
+              Center(
+                child: Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      QrImageView(
+                        data: _paymentUri,
+                        version: QrVersions.auto,
+                        size: 200,
+                        errorCorrectionLevel: QrErrorCorrectLevel.H,
+                        eyeStyle: const QrEyeStyle(
+                            eyeShape: QrEyeShape.circle,
+                            color: Color(0xFF08090C)),
+                        dataModuleStyle: const QrDataModuleStyle(
+                            dataModuleShape: QrDataModuleShape.circle,
+                            color: Color(0xFF08090C)),
                       ),
-                      alignment: Alignment.center,
-                      child: const Text('USDT',
-                          style: TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w900,
-                              fontSize: 8)),
-                    ),
-                  ],
+                      Container(
+                        width: 44,
+                        height: 44,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          gradient: const LinearGradient(
+                              colors: [Color(0xFF26A17B), Color(0xFF00E5A0)]),
+                          border: Border.all(color: Colors.white, width: 3.5),
+                        ),
+                        alignment: Alignment.center,
+                        child: const Text('USDT',
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w900,
+                                fontSize: 8)),
+                      ),
+                    ],
+                  ),
                 ),
               ),
-            ),
             const SizedBox(height: 14),
             Center(
               child: Text(
@@ -293,13 +331,16 @@ class _EqxMerchantPayQrSheetState extends State<EqxMerchantPayQrSheet> {
               children: [
                 Expanded(
                   child: OutlinedButton.icon(
-                    onPressed: () {
-                      Clipboard.setData(ClipboardData(text: _paymentUri));
-                      HapticFeedback.lightImpact();
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Payment link copied!')),
-                      );
-                    },
+                    onPressed: _paymentUri.isEmpty
+                        ? null
+                        : () {
+                            Clipboard.setData(ClipboardData(text: _paymentUri));
+                            HapticFeedback.lightImpact();
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                  content: Text('Payment link copied!')),
+                            );
+                          },
                     icon: const Icon(Icons.copy, size: 16),
                     label: const Text('Copy Link',
                         style: TextStyle(fontWeight: FontWeight.w700)),

@@ -66,6 +66,10 @@ class SwapQuote {
 class SwapAggregatorService {
   // ---- Configurable Constants ----
   static const double platformFeePct = 0.0035; // 0.35%
+  static const double crossChainBuilderFeePct = 0.0010; // 0.10%
+  static const double crossChainProtocolFeePct = 0.0005; // 0.05%
+  static const double crossChainTotalFeePct =
+      crossChainBuilderFeePct + crossChainProtocolFeePct; // 0.15%
   static const String lifiBaseUrl = 'https://li.quest/v1/quote';
   static const String changeNowBaseUrl =
       'https://api.changenow.io/v2/exchange/estimated-amount';
@@ -78,31 +82,73 @@ class SwapAggregatorService {
 
   // ---- Popular Coin Registry ----
   static const List<SwapCoin> popularCoins = [
-    SwapCoin(symbol: 'EQX', name: 'Equinox', chainHint: 'EQX'),
+    SwapCoin(symbol: 'EQX', name: 'Equinox (L1)', chainHint: 'EQX'),
     SwapCoin(symbol: 'BTC', name: 'Bitcoin', chainHint: 'BTC'),
     SwapCoin(symbol: 'ETH', name: 'Ethereum', chainHint: 'ETH'),
     SwapCoin(symbol: 'SOL', name: 'Solana', chainHint: 'SOL'),
+    SwapCoin(symbol: 'TON', name: 'TON (The Open Network)', chainHint: 'TON'),
+    SwapCoin(symbol: 'ARB-USDT', name: 'Arbitrum USDT', chainHint: 'ARB'),
     SwapCoin(symbol: 'BNB', name: 'BNB Chain', chainHint: 'BSC'),
-    SwapCoin(symbol: 'USDT', name: 'Tether', chainHint: 'ETH'),
-    SwapCoin(symbol: 'USDC', name: 'USD Coin', chainHint: 'ETH'),
-    SwapCoin(symbol: 'TRX', name: 'TRON', chainHint: 'TRX'),
+    SwapCoin(symbol: 'USDT', name: 'Tether (Ethereum)', chainHint: 'ETH'),
+    SwapCoin(symbol: 'USDC', name: 'USD Coin (Ethereum)', chainHint: 'ETH'),
   ];
 
   // ---- Chain IDs for LI.FI ----
   static const Map<String, int> _lifiChainIds = {
     'ETH': 1,
     'BSC': 56,
+    'ARB': 42161,
     'SOL': 1151111081099710, // Solana on LI.FI
   };
 
-  // LI.FI-compatible token addresses (native assets)
+  // LI.FI-compatible token addresses (native assets & Arbitrum USDT)
   static const Map<String, String> _lifiTokenAddresses = {
     'ETH': '0x0000000000000000000000000000000000000000',
     'BNB': '0x0000000000000000000000000000000000000000',
     'SOL': '11111111111111111111111111111111',
     'USDT': '0xdAC17F958D2ee523a2206206994597C13D831ec7',
     'USDC': '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
+    'ARB-USDT': '0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9',
   };
+
+  static String chainForSymbol(String symbol) {
+    final upper = symbol.trim().toUpperCase();
+    switch (upper) {
+      case 'EQX':
+      case 'TEQX':
+        return 'EQX';
+      case 'BTC':
+        return 'BTC';
+      case 'SOL':
+        return 'SOL';
+      case 'TON':
+        return 'TON';
+      case 'ARB-USDT':
+      case 'ARBUSDT':
+      case 'ARB':
+        return 'ARB';
+      case 'BNB':
+        return 'BSC';
+      case 'TRX':
+        return 'TRX';
+      case 'ETH':
+      case 'USDT':
+      case 'TUSDT':
+      case 'USDC':
+      case 'TUSDC':
+      default:
+        return 'ETH';
+    }
+  }
+
+  static bool isCrossChainSymbolPair(String fromSymbol, String toSymbol) =>
+      chainForSymbol(fromSymbol) != chainForSymbol(toSymbol);
+
+  static bool isCrossChainPair(SwapCoin from, SwapCoin to) {
+    final fromChain = (from.chainHint ?? chainForSymbol(from.symbol)).toUpperCase();
+    final toChain = (to.chainHint ?? chainForSymbol(to.symbol)).toUpperCase();
+    return fromChain != toChain;
+  }
 
   // ChangeNOW ticker symbols
   static const Set<String> _changeNowCoins = {
@@ -246,6 +292,7 @@ class SwapAggregatorService {
   static int _chainIdFor(String symbol) {
     if (symbol == 'BNB') return _lifiChainIds['BSC']!;
     if (symbol == 'SOL') return _lifiChainIds['SOL']!;
+    if (symbol == 'ARB-USDT') return _lifiChainIds['ARB']!;
     return _lifiChainIds['ETH']!;
   }
 
@@ -260,7 +307,8 @@ class SwapAggregatorService {
     final toToken = _lifiTokenAddresses[to]!;
 
     // Convert amount to smallest unit (18 decimals for native, 6 for stables)
-    final decimals = (from == 'USDT' || from == 'USDC') ? 6 : 18;
+    final decimals =
+        (from == 'USDT' || from == 'USDC' || from == 'ARB-USDT') ? 6 : 18;
     final rawAmount = BigInt.from(amount * _pow10(decimals));
 
     final uri = Uri.parse(lifiBaseUrl).replace(queryParameters: {
@@ -281,7 +329,8 @@ class SwapAggregatorService {
     if (estimate == null) return null;
 
     final toAmountRaw = estimate['toAmount']?.toString() ?? '0';
-    final toDecimals = (to == 'USDT' || to == 'USDC') ? 6 : 18;
+    final toDecimals =
+        (to == 'USDT' || to == 'USDC' || to == 'ARB-USDT') ? 6 : 18;
     final toAmount =
         BigInt.parse(toAmountRaw) / BigInt.from(_pow10(toDecimals));
     final execTime =
@@ -373,8 +422,11 @@ class SwapAggregatorService {
       output = (amount * pairedPrice) / eqxUsd;
     }
 
-    final fee = amount * platformFeePct;
-    final netOutput = output * (1 - platformFeePct);
+    final crossChain = isCrossChainSymbolPair(from, to);
+    final effectiveFeePct =
+        crossChain ? crossChainTotalFeePct : platformFeePct;
+    final fee = amount * effectiveFeePct;
+    final netOutput = output * (1 - effectiveFeePct);
 
     return SwapQuote(
       provider: SwapProvider.preview,
@@ -382,10 +434,12 @@ class SwapAggregatorService {
       toSymbol: to,
       inputAmount: amount,
       estimatedOutput: netOutput,
-      platformFeePct: platformFeePct * 100,
+      platformFeePct: effectiveFeePct * 100,
       platformFeeAmount: fee,
-      estimatedTime: 'Unavailable',
-      routeDescription: 'Reference-price estimate (not a live DEX quote)',
+      estimatedTime: crossChain ? '~15s' : 'Unavailable',
+      routeDescription: crossChain
+          ? 'Cross-Chain Intent Route (${chainForSymbol(from)} → ${chainForSymbol(to)}) • not a live DEX quote'
+          : 'Reference-price estimate (not a live DEX quote)',
       isLive: false,
     );
   }
@@ -409,9 +463,12 @@ class SwapAggregatorService {
         isLive: false,
       );
     }
+    final crossChain = isCrossChainSymbolPair(from, to);
+    final effectiveFeePct =
+        crossChain ? crossChainTotalFeePct : platformFeePct;
     final rawOutput = (amount * fromPrice) / toPrice;
-    final fee = amount * platformFeePct;
-    final netOutput = rawOutput * (1 - platformFeePct);
+    final fee = amount * effectiveFeePct;
+    final netOutput = rawOutput * (1 - effectiveFeePct);
 
     return SwapQuote(
       provider: SwapProvider.preview,
@@ -419,10 +476,12 @@ class SwapAggregatorService {
       toSymbol: to,
       inputAmount: amount,
       estimatedOutput: netOutput,
-      platformFeePct: platformFeePct * 100,
+      platformFeePct: effectiveFeePct * 100,
       platformFeeAmount: fee,
-      estimatedTime: 'Unavailable',
-      routeDescription: 'Reference-price preview — not a live quote',
+      estimatedTime: crossChain ? '~15s' : 'Unavailable',
+      routeDescription: crossChain
+          ? 'Cross-Chain Intent Route (${chainForSymbol(from)} → ${chainForSymbol(to)}) • preview only'
+          : 'Reference-price preview — not a live quote',
       isLive: false,
     );
   }
@@ -437,6 +496,7 @@ class SwapAggregatorService {
     'BNB': 650.0,
     'USDT': 1.0,
     'USDC': 1.0,
+    'ARB-USDT': 1.0,
     'TRX': 0.26,
     'XRP': 2.40,
     'TON': 6.50,

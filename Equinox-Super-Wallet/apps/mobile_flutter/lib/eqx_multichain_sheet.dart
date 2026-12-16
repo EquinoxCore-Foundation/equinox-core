@@ -150,7 +150,11 @@ class _EqxMultiChainSheetState extends State<EqxMultiChainSheet> {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            '${item.address.substring(0, 10)}...${item.address.substring(item.address.length - 8)}',
+                            item.address.length > 18
+                                ? '${item.address.substring(0, 10)}...${item.address.substring(item.address.length - 8)}'
+                                : (item.address.isEmpty
+                                    ? 'Verification required'
+                                    : item.address),
                             style: const TextStyle(
                                 color: Colors.white54, fontSize: 11),
                           ),
@@ -167,24 +171,25 @@ class _EqxMultiChainSheetState extends State<EqxMultiChainSheet> {
                               fontWeight: FontWeight.bold,
                               fontSize: 12),
                         ),
-                        InkWell(
-                          onTap: () {
-                            Clipboard.setData(
-                                ClipboardData(text: item.address));
-                            HapticFeedback.lightImpact();
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                  content: Text(
-                                      '${item.symbol} Receive Address Copied!')),
-                            );
-                          },
-                          child: const Padding(
-                            padding: EdgeInsets.only(top: 4),
-                            child: Text('Copy Address',
-                                style: TextStyle(
-                                    color: Color(0xFF38BDF8), fontSize: 11)),
+                        if (item.address.isNotEmpty)
+                          InkWell(
+                            onTap: () {
+                              Clipboard.setData(
+                                  ClipboardData(text: item.address));
+                              HapticFeedback.lightImpact();
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                    content: Text(
+                                        '${item.symbol} Receive Address Copied!')),
+                              );
+                            },
+                            child: const Padding(
+                              padding: EdgeInsets.only(top: 4),
+                              child: Text('Copy Address',
+                                  style: TextStyle(
+                                      color: Color(0xFF38BDF8), fontSize: 11)),
+                            ),
                           ),
-                        ),
                       ],
                     ),
                   ],

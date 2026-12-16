@@ -307,4 +307,32 @@ void main() {
       '20.00000000',
     );
   });
+
+  test(
+      'exact live node eqx_getBalance JSON payload parses to 20.0 EQX (20.00000000)',
+      () async {
+    const rawJsonResponse = '{"jsonrpc":"2.0","id":1,"result":'
+        '{"balance_atomic": "2000000000", "balance_eqx": "20.00000000", '
+        '"spendable_atomic": 2000000000, "spendable_eqx": "20.00000000", '
+        '"total_atomic": 2000000000, "utxo_count": 2}}';
+
+    final decoded = jsonDecode(rawJsonResponse) as Map<String, dynamic>;
+    final result = decoded['result'] as Map<String, dynamic>;
+    final parsed = EquinoxRpcService.parseBalanceEqx(result);
+    expect(parsed, '20.00000000');
+    expect(double.parse(parsed!), 20.0);
+
+    final testnetAddrs = await EqxMultiChainVault.deriveAddresses(
+      testMnemonic,
+      networkConfig: EquinoxNetworkConfig.testnet,
+    );
+    final mockClient = MockClient((_) async => http.Response(rawJsonResponse, 200));
+    final chainBalance = await EqxMultiChainVault.fetchEqxBalance(
+      testnetAddrs,
+      networkConfig: EquinoxNetworkConfig.testnet,
+      httpClient: mockClient,
+    );
+    expect(chainBalance.balance, '20.00000000');
+    expect(double.parse(chainBalance.balance), 20.0);
+  });
 }

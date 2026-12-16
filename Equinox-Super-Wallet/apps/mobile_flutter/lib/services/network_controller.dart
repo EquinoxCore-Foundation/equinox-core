@@ -172,21 +172,21 @@ class EquinoxNetworkConfig {
     if (trimmed.isEmpty) {
       return 'Recipient address is required.';
     }
-    final lower = trimmed.toLowerCase();
+    final isStandardBase58 = trimmed.startsWith('E');
     if (isMainnet) {
-      if (lower.startsWith('teqx')) {
+      if (trimmed.startsWith('teqx')) {
         return 'Rejected Testnet address (teqx...) on Equinox Mainnet. '
             'Switch to Testnet or enter an eqx... or E... Mainnet address.';
       }
-      if (!lower.startsWith('eqx') && !trimmed.startsWith('E')) {
+      if (!trimmed.startsWith('eqx') && !isStandardBase58) {
         return 'Invalid Equinox Mainnet recipient address: expected prefix "eqx" or "E".';
       }
     } else {
-      if (lower.startsWith('eqx')) {
+      if (trimmed.startsWith('eqx')) {
         return 'Rejected Mainnet address (eqx...) on Equinox Testnet. '
             'Switch to Mainnet or enter a teqx... or E... Testnet address.';
       }
-      if (!lower.startsWith('teqx') && !trimmed.startsWith('E')) {
+      if (!trimmed.startsWith('teqx') && !isStandardBase58) {
         return 'Invalid Equinox Testnet recipient address: expected prefix "teqx" or "E".';
       }
     }

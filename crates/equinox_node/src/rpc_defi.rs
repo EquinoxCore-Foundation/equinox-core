@@ -882,7 +882,11 @@ pub fn dispatch_testnet_defi_rpc(
             let end_timestamp = get_u64_param(params, &["end_timestamp"], None)
                 .unwrap_or(start_timestamp.saturating_add(duration_secs));
 
-            let decimals = get_u64_param(params, &["decimals"], None).unwrap_or(8) as u8;
+            let decimals_u64 = get_u64_param(params, &["decimals"], None).unwrap_or(8);
+            if decimals_u64 > 18 {
+                return err_resp(id, -32602, "decimals must be between 0 and 18");
+            }
+            let decimals = decimals_u64 as u8;
             let lp_lock_blocks =
                 get_u64_param(params, &["lp_lock_blocks"], None).unwrap_or(MIN_LP_LOCK_BLOCKS);
             let vesting_lock_secs = get_u64_param(params, &["vesting_lock_secs"], None)
@@ -1058,7 +1062,9 @@ pub fn dispatch_testnet_defi_rpc(
             if st.decode_network_address(contributor.trim()).is_err() {
                 return err_resp(id, -32602, "Invalid Testnet contributor address");
             }
-            let eval_ts = get_u64_param(params, &["current_timestamp"], None).unwrap_or(now_ts);
+            // Security: always evaluate vesting unlock against trusted node timestamp,
+            // never an attacker-supplied `current_timestamp` RPC parameter.
+            let eval_ts = now_ts;
             match st
                 .launchpad
                 .claim_tokens(&launch_id, &contributor, eval_ts)
@@ -1707,7 +1713,8 @@ mod tests {
             .unwrap()
             .contains("30-day vesting lock"));
 
-        let unlocked_claim = call_rpc(
+        // Spoofing `current_timestamp` over RPC must NOT bypass the 30-day vesting lock.
+        let spoofed_claim = call_rpc(
             &node,
             &bc,
             json!({
@@ -1717,7 +1724,20 @@ mod tests {
                 "id":7
             }),
         );
-        assert_eq!(unlocked_claim["result"]["ok"], true);
+        assert!(spoofed_claim["error"].is_object());
+        assert!(spoofed_claim["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("30-day vesting lock"));
+
+        // Direct engine claim at `unlock_ts` succeeds once chain time reaches unlock.
+        let (claimed_tokens, _) = node
+            .lock()
+            .unwrap()
+            .launchpad
+            .claim_tokens(&lid_auction, &bob, unlock_ts)
+            .expect("claim at unlock_ts");
+        assert!(claimed_tokens > 0);
 
         // 2. Mode B: instant_community with creator_fee_bps & builder_fee_bps + auto LP lock
         let instant = call_rpc(
@@ -1860,6 +1880,187 @@ mod tests {
                 "method {} should be disabled outside Testnet",
                 method
             );
+        }
+
+        cleanup(&wal);
+    }
+
+    #[test]
+    fn test_security_audit_defi_math_hooks_and_fee_guards() {
+        use crate::dex_hooks::{DexPool, FeeTierConfig, HookPhase, HookRule, BPS_DENOMINATOR};
+        use equinox_crypto::address::{encode_address_for_network, AddressNetwork};
+        use equinox_crypto::signer::SecretSeed;
+
+        let (node, bc, wal) = test_node("audit_defi_sec");
+        let creator = encode_address_for_network(&SecretSeed::generate().public_key_bytes(), AddressNetwork::Testnet);
+        let trader = encode_address_for_network(&SecretSeed::generate().public_key_bytes(), AddressNetwork::Testnet);
+
+        // 1. eqx_createLaunch rejects decimals > 18 (prevents u8 truncation wrap).
+        let bad_dec = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_createLaunch",
+                "params":{
+                    "mode":"instant_community",
+                    "name":"BadDec",
+                    "symbol":"BDEC",
+                    "decimals": 256,
+                    "creator": creator,
+                    "total_supply_atomic": "1000000000000",
+                    "lp_allocation_atomic": "1000000000000",
+                    "initial_eqx_liquidity_atomic": (100 * ATOMIC_UNITS_PER_EQX).to_string()
+                },
+                "id":1
+            }),
+        );
+        assert!(bad_dec["error"].is_object());
+
+        // 2. Register a pool at 30 bps and ensure eqx_executeSwap cannot undercut base_fee_bps via fee_tier_bps=3.
+        let low_fee_exec = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_executeSwap",
+                "params":{
+                    "input_token":"EQX",
+                    "amount_in_atomic": (10 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "min_output_atomic": "1",
+                    "pool_id":"EQX_USDT",
+                    "fee_tier_bps": 3,
+                    "trader": trader
+                },
+                "id":2
+            }),
+        );
+        assert!(low_fee_exec["error"].is_object());
+        assert!(low_fee_exec["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("undercut pool base_fee_bps"));
+
+        // 3. eqx_registerSwapHook rejects duplicate custom_hook_id overwrite + empty trader bypass + cashback > 100%.
+        let reg1 = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_registerSwapHook",
+                "params":{
+                    "hook_id":"@guard_hook.eqx",
+                    "pool_id":"EQX_USDT",
+                    "name":"DenylistGuard",
+                    "owner": creator,
+                    "phase":"before_swap",
+                    "rules":[{"type":"address_denylist","addresses":[creator]}]
+                },
+                "id":3
+            }),
+        );
+        assert_eq!(reg1["result"]["ok"], true);
+        let reg_dup = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_registerSwapHook",
+                "params":{
+                    "hook_id":"@guard_hook.eqx",
+                    "pool_id":"EQX_USDT",
+                    "name":"Hijack",
+                    "owner": creator,
+                    "phase":"before_swap",
+                    "rules":[]
+                },
+                "id":4
+            }),
+        );
+        assert!(reg_dup["error"].is_object());
+
+        let anon_bypass = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_executeSwap",
+                "params":{
+                    "input_token":"EQX",
+                    "amount_in_atomic": (10 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "min_output_atomic": "1",
+                    "pool_id":"EQX_USDT",
+                    "hook_id":"@guard_hook.eqx",
+                    "trader": ""
+                },
+                "id":5
+            }),
+        );
+        assert!(anon_bypass["error"].is_object());
+
+        {
+            let mut st = node.lock().unwrap();
+            let fee_cfg = FeeTierConfig::from_tier_bps("BIG18".to_string(), 30, false).unwrap();
+            let mut pool = DexPool::new(
+                "BIG18_EQX".to_string(),
+                "BIG18".to_string(),
+                "EQX".to_string(),
+                fee_cfg,
+                String::new(),
+                String::new(),
+            )
+            .unwrap();
+            // 18-decimal token (1e27 atomic) vs tiny EQX reserve -> old u128 mul & fp8 spot truncated to 0.
+            let huge_tok: u128 = 1_000_000_000u128 * 1_000_000_000_000_000_000u128;
+            let small_eqx: u128 = 100 * ATOMIC_UNITS_PER_EQX;
+            pool.add_liquidity(&creator, huge_tok, small_eqx, None).unwrap();
+            let quote = pool.compute_quote_with_fee("BIG18", huge_tok / 100, 30).unwrap();
+            assert!(quote.amount_out > 0);
+            assert!(quote.price_impact_bps >= 90, "extreme reserve ratio must still measure price impact");
+
+            // ProtocolCashbackBps stacking across two hooks must cap at total_fee_atomic.
+            let _ = st.dex.register_swap_hook(
+                "CB1",
+                "EQX_USDT",
+                &creator,
+                HookPhase::AfterSwap,
+                1,
+                true,
+                vec![HookRule::ProtocolCashbackBps { rebate_bps: 2_500 }],
+                1,
+                Some("hook_cashback_1"),
+            )
+            .unwrap();
+            let _ = st.dex.register_swap_hook(
+                "CB2",
+                "EQX_USDT",
+                &creator,
+                HookPhase::AfterSwap,
+                2,
+                true,
+                vec![HookRule::ProtocolCashbackBps { rebate_bps: 2_500 }],
+                1,
+                Some("hook_cashback_2"),
+            )
+            .unwrap();
+            // Even max per-hook cashback = 2500 bps * 2; verify cap <= total_fee_atomic (10_000 bps).
+            let sim = st
+                .dex
+                .simulate_swap_with_fee_tier(
+                    "EQX_USDT",
+                    "EQX",
+                    10 * ATOMIC_UNITS_PER_EQX,
+                    1,
+                    &trader,
+                    "standard",
+                    None,
+                    10,
+                    100,
+                    0,
+                )
+                .unwrap();
+            let _ = BPS_DENOMINATOR;
+            assert!(sim.rebate_atomic <= sim.total_fee_atomic);
         }
 
         cleanup(&wal);

@@ -43,6 +43,16 @@ pub mod ipc {
             .unwrap_or(0)
     }
 
+    #[cfg(not(test))]
+    fn resolve_trusted_unix(_req_unix: Option<u64>) -> u64 {
+        current_unix_secs()
+    }
+
+    #[cfg(test)]
+    fn resolve_trusted_unix(req_unix: Option<u64>) -> u64 {
+        req_unix.unwrap_or_else(current_unix_secs)
+    }
+
     fn decode_digest_32(hex_str: &str) -> Result<[u8; 32], String> {
         let trimmed = hex_str.trim();
         let clean = trimmed.strip_prefix("0x").unwrap_or(trimmed);
@@ -325,7 +335,7 @@ pub mod ipc {
         state: &TauriWalletState,
         req: UnlockVaultWithTotpRequest,
     ) -> Result<SessionTicket, String> {
-        let now = req.current_unix.unwrap_or_else(current_unix_secs);
+        let now = resolve_trusted_unix(req.current_unix);
         let mut guard = state
             .inner
             .lock()
@@ -349,11 +359,16 @@ pub mod ipc {
             .lock()
             .map_err(|_| "IPC state mutex poisoned".to_string())?;
         let session_id = req.session_id.trim().to_string();
+        if session_id.is_empty() {
+            return Err("Missing session_id: cannot lock vault without active session ID".to_string());
+        }
         if let Some(vault) = guard.vault.as_mut() {
             if let Some(active) = vault.active_session() {
-                if !session_id.is_empty() && active.session_id_hex != session_id {
+                if active.session_id_hex != session_id {
                     return Err("Session mismatch: cannot lock foreign session".to_string());
                 }
+            } else {
+                return Err("Vault is already locked".to_string());
             }
             vault.lock_now();
         }
@@ -368,7 +383,7 @@ pub mod ipc {
         state: &TauriWalletState,
         req: GetVerifiedBalancesRequest,
     ) -> Result<VerifiedBalancesResponse, String> {
-        let now = req.current_unix.unwrap_or_else(current_unix_secs);
+        let now = resolve_trusted_unix(req.current_unix);
         let endpoint_str = req
             .rpc_endpoint
             .as_deref()
@@ -429,7 +444,7 @@ pub mod ipc {
         state: &TauriWalletState,
         req: SimulateTransactionPreviewRequest,
     ) -> Result<PreSignSimulationPreview, String> {
-        let now = req.current_unix.unwrap_or_else(current_unix_secs);
+        let now = resolve_trusted_unix(req.current_unix);
         let mut guard = state
             .inner
             .lock()
@@ -478,7 +493,7 @@ pub mod ipc {
         if !req.explicit_user_consent {
             return Err("Explicit user approval is mandatory before signing.".to_string());
         }
-        let now = req.current_unix.unwrap_or_else(current_unix_secs);
+        let now = resolve_trusted_unix(req.current_unix);
         let approved_digest = decode_digest_32(&req.approved_digest_hex)?;
 
         let mut guard = state
@@ -548,7 +563,7 @@ pub mod ipc {
         state: &TauriWalletState,
         req: VerifyDepositReceiptRequest,
     ) -> Result<VerifiedDepositReceiptResponse, String> {
-        let now = req.current_unix.unwrap_or_else(current_unix_secs);
+        let now = resolve_trusted_unix(req.current_unix);
         let mut guard = state
             .inner
             .lock()
@@ -573,52 +588,79 @@ pub mod ipc {
                 receipt,
                 parent_block_hash,
                 latest_chain_height,
-            } => guard
-                .receipt_verifier
-                .verify_evm_erc20_receipt(
-                    *chain,
-                    &user_id,
-                    asset_symbol,
-                    expected_recipient,
-                    *reported_token_decimals,
-                    receipt,
-                    parent_block_hash,
-                    *latest_chain_height,
-                    now,
-                )
-                .map_err(|e| e.to_string())?,
+            } => {
+                if !expected_recipient
+                    .trim()
+                    .eq_ignore_ascii_case(ticket.addresses.eth_erc20.trim())
+                {
+                    return Err(
+                        "EVM deposit recipient address does not match authenticated vault session"
+                            .to_string(),
+                    );
+                }
+                guard
+                    .receipt_verifier
+                    .verify_evm_erc20_receipt(
+                        *chain,
+                        &user_id,
+                        asset_symbol,
+                        expected_recipient,
+                        *reported_token_decimals,
+                        receipt,
+                        parent_block_hash,
+                        *latest_chain_height,
+                        now,
+                    )
+                    .map_err(|e| e.to_string())?
+            }
             OnChainDepositPayload::Bitcoin {
                 expected_deposit_address,
                 btc_tx,
                 parent_block_hash,
                 latest_btc_height,
-            } => guard
-                .receipt_verifier
-                .verify_bitcoin_deposit(
-                    &user_id,
-                    expected_deposit_address,
-                    btc_tx,
-                    parent_block_hash,
-                    *latest_btc_height,
-                    now,
-                )
-                .map_err(|e| e.to_string())?,
+            } => {
+                if expected_deposit_address.trim() != ticket.addresses.btc_native_segwit.trim() {
+                    return Err(
+                        "Bitcoin deposit address does not match authenticated vault session"
+                            .to_string(),
+                    );
+                }
+                guard
+                    .receipt_verifier
+                    .verify_bitcoin_deposit(
+                        &user_id,
+                        expected_deposit_address,
+                        btc_tx,
+                        parent_block_hash,
+                        *latest_btc_height,
+                        now,
+                    )
+                    .map_err(|e| e.to_string())?
+            }
             OnChainDepositPayload::SolanaSpl {
                 asset_symbol,
                 expected_recipient_owner,
                 provided_mint,
                 sol_meta,
-            } => guard
-                .receipt_verifier
-                .verify_solana_spl_deposit(
-                    &user_id,
-                    asset_symbol,
-                    expected_recipient_owner,
-                    provided_mint,
-                    sol_meta,
-                    now,
-                )
-                .map_err(|e| e.to_string())?,
+            } => {
+                if expected_recipient_owner.trim() != ticket.addresses.sol_mainnet.trim() {
+                    return Err(
+                        "Solana owner address does not match authenticated vault session"
+                            .to_string(),
+                    );
+                }
+                guard
+                    .receipt_verifier
+                    .verify_solana_spl_deposit(
+                        &user_id,
+                        asset_symbol,
+                        expected_recipient_owner,
+                        provided_mint,
+                        sol_meta,
+                        now,
+                    )
+                    .map_err(|e| e.to_string())?
+            }
         };
 
         let status = guard
@@ -633,7 +675,7 @@ pub mod ipc {
         state: &TauriWalletState,
         req: BuildDexSwapRequest,
     ) -> Result<OnChainSwapQuoteAndCalldata, String> {
-        let now = req.current_unix.unwrap_or_else(current_unix_secs);
+        let now = resolve_trusted_unix(req.current_unix);
         let mut guard = state
             .inner
             .lock()
@@ -1228,6 +1270,61 @@ pub mod tauri_commands {
                 .expect("deserialize LockVaultResponse");
             assert!(lock_res.locked);
             assert!(app.state::<TauriWalletState>().initialize_vault(TEST_PHRASE, "StrongVault#2026", CipherSuite::Aes256Gcm).is_ok());
+        }
+
+        #[test]
+        fn test_ipc_lock_requires_session_id_and_deposit_rejects_foreign_recipient() {
+            use crate::ipc::dispatch_ipc_command;
+            let state = TauriWalletState::new_empty().unwrap();
+            let (_recovery, totp_secret) = state
+                .initialize_vault(TEST_PHRASE, "StrongVault#2026", CipherSuite::Aes256Gcm)
+                .unwrap();
+            let now = 1_750_000_300u64;
+            let totp_code = format!(
+                "{:06}",
+                TotpAuthenticator::generate_totp_at(&totp_secret, now)
+            );
+            let ticket: SessionTicket = serde_json::from_value(
+                dispatch_ipc_command(
+                    &state,
+                    "unlock_vault_with_totp",
+                    &serde_json::json!({
+                        "password": "StrongVault#2026",
+                        "totpCode": totp_code,
+                        "currentUnix": now
+                    })
+                    .to_string(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+            // Empty sessionId must NOT bypass session ownership lock check
+            assert!(dispatch_ipc_command(&state, "lock_vault_session", r#"{"sessionId":""}"#).is_err());
+
+            // Deposit claiming a foreign recipient address (not ticket.addresses) must be rejected
+            let foreign_btc = serde_json::json!({
+                "sessionId": ticket.session_id_hex,
+                "currentUnix": now + 1,
+                "deposit": {
+                    "chainKind": "bitcoin",
+                    "expectedDepositAddress": "bc1qforeignvictimaddress000000000000000",
+                    "parentBlockHash": "00000000000000000001parent",
+                    "latestBtcHeight": 850005u64,
+                    "btcTx": {
+                        "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "vin": [{ "sequence": 4294967295u32 }],
+                        "vout": [{
+                            "value": 50000000u64,
+                            "scriptpubkey_address": "bc1qforeignvictimaddress000000000000000"
+                        }],
+                        "block_height": 850000u64,
+                        "block_hash": "00000000000000000002block"
+                    }
+                }
+            })
+            .to_string();
+            assert!(dispatch_ipc_command(&state, "verify_onchain_deposit_receipt", &foreign_btc).is_err());
         }
     }
 }

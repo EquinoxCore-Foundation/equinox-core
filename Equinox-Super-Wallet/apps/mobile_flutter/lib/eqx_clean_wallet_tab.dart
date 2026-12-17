@@ -628,31 +628,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   }
 
   void _openReceiveSheet([String? initialChain]) {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: const Color(0xFF09090B),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
-      ),
-      builder: (ctx) => SizedBox(
-        height: MediaQuery.of(ctx).size.height * 0.85,
-        child: Column(
-          children: [
-            const SizedBox(height: 10),
-            Container(
-              width: 42,
-              height: 4,
-              decoration: BoxDecoration(
-                color: Colors.white24,
-                borderRadius: BorderRadius.circular(4),
-              ),
-            ),
-            Expanded(child: EqxCleanMerchantTab(initialChain: initialChain)),
-          ],
-        ),
-      ),
-    );
+    showSingleCoinLockedReceiveSheet(context, initialChain: initialChain);
   }
 
   Color _coinColor(String sym) {
@@ -2178,18 +2154,10 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   }
 
   String _receiveChainCodeForAsset(ChainBalance item) {
-    if (item.symbol == 'BTC' || item.chainName == 'Bitcoin') return 'BTC';
-    if (item.symbol == 'SOL' || item.chainName == 'Solana') return 'SOL';
-    if (item.symbol == 'TON' || item.chainName == 'TON') return 'TON';
-    if (item.chainName.startsWith('Arbitrum')) return 'ARB';
-    if (item.symbol == 'USDT') return 'USDT';
-    if (item.symbol == 'USDC') return 'USDC';
-    if (item.symbol == 'EQX' ||
-        item.symbol == 'tEQX' ||
-        item.chainName.toLowerCase().contains('equinox')) {
-      return 'EQX';
-    }
-    return 'ETH';
+    return ReceiveAssetCatalog.resolveCode(
+      chainName: item.chainName,
+      symbol: item.symbol,
+    );
   }
 
   String? _formatLiveUsdLabel(ChainBalance item) {

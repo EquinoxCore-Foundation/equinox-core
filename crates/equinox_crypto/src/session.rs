@@ -209,7 +209,7 @@ pub struct SessionKeyRecord {
 impl SessionKeyRecord {
     pub fn effective_spent_today(&self, eval_height: u64) -> u128 {
         let day_idx = eval_height / BLOCKS_PER_DAY;
-        if day_idx == self.current_day_index {
+        if day_idx <= self.current_day_index {
             self.spent_today
         } else {
             0
@@ -313,7 +313,7 @@ impl SessionSpendTracker {
         });
         let (remaining_today, remaining_total) =
             Self::check_record_caps(rec, spend_amount, eval_height)?;
-        if rec.current_day_index != day_idx {
+        if day_idx > rec.current_day_index {
             rec.current_day_index = day_idx;
             rec.spent_today = 0;
         }
@@ -341,7 +341,7 @@ impl SessionSpendTracker {
         let (remaining_today, remaining_total) =
             Self::check_record_caps(rec, spend_amount, eval_height)?;
         let day_idx = eval_height / BLOCKS_PER_DAY;
-        if rec.current_day_index != day_idx {
+        if day_idx > rec.current_day_index {
             rec.current_day_index = day_idx;
             rec.spent_today = 0;
         }
@@ -365,6 +365,13 @@ impl SessionSpendTracker {
             return Err(format!(
                 "Session key expired at height {} (expires_at_height: {})",
                 eval_height, rec.grant.expires_at_height
+            ));
+        }
+        let day_idx = eval_height / BLOCKS_PER_DAY;
+        if day_idx < rec.current_day_index {
+            return Err(format!(
+                "Non-monotonic session eval_height {} (day {} < recorded day {})",
+                eval_height, day_idx, rec.current_day_index
             ));
         }
         let prior_today = rec.effective_spent_today(eval_height);
@@ -391,6 +398,57 @@ impl SessionSpendTracker {
             rec.grant.max_spend_per_day.saturating_sub(next_today),
             rec.grant.total_spend_cap.saturating_sub(next_total),
         ))
+    }
+
+    pub fn encode_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(8 + self.grants.len() * (SESSION_GRANT_ENCODED_LEN + 48));
+        buf.extend_from_slice(b"EQXSESS1");
+        buf.extend_from_slice(&(self.grants.len() as u32).to_le_bytes());
+        for rec in self.grants.values() {
+            buf.extend_from_slice(&rec.grant.encode_bytes());
+            buf.extend_from_slice(&rec.spent_today.to_le_bytes());
+            buf.extend_from_slice(&rec.current_day_index.to_le_bytes());
+            buf.extend_from_slice(&rec.total_spent.to_le_bytes());
+            buf.extend_from_slice(&rec.created_at_height.to_le_bytes());
+        }
+        buf
+    }
+
+    pub fn decode_bytes(raw: &[u8]) -> Result<Self, String> {
+        if raw.len() < 12 || &raw[0..8] != b"EQXSESS1" {
+            return Err("Invalid SessionSpendTracker snapshot header".to_string());
+        }
+        let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let rec_len = SESSION_GRANT_ENCODED_LEN + 48;
+        let expected_len = 12usize
+            .checked_add(count.checked_mul(rec_len).ok_or("Session snapshot size overflow")?)
+            .ok_or("Session snapshot size overflow")?;
+        if raw.len() != expected_len {
+            return Err("Corrupt SessionSpendTracker snapshot length".to_string());
+        }
+        let mut grants = BTreeMap::new();
+        let mut off = 12usize;
+        for _ in 0..count {
+            let (grant, used) = SessionKeyGrant::decode_bytes(&raw[off..])?;
+            off += used;
+            let spent_today = u128::from_le_bytes(raw[off..off + 16].try_into().unwrap());
+            let current_day_index = u64::from_le_bytes(raw[off + 16..off + 24].try_into().unwrap());
+            let total_spent = u128::from_le_bytes(raw[off + 24..off + 40].try_into().unwrap());
+            let created_at_height = u64::from_le_bytes(raw[off + 40..off + 48].try_into().unwrap());
+            off += 48;
+            let sid = grant.session_id();
+            grants.insert(
+                sid,
+                SessionKeyRecord {
+                    grant,
+                    spent_today,
+                    current_day_index,
+                    total_spent,
+                    created_at_height,
+                },
+            );
+        }
+        Ok(Self { grants })
     }
 }
 
@@ -455,4 +513,37 @@ pub fn verify_x402_agent_payment(
         resource,
     );
     verify_canonical(agent_pubkey, DOMAIN_X402_PAYMENT_V1, &msg, signature)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_session_tracker_rejects_non_monotonic_day_regression_and_roundtrips() {
+        let owner = SecretSeed::generate();
+        let agent = SecretSeed::generate();
+        let grant = SessionKeyGrant::sign_grant(
+            &owner,
+            agent.public_key_bytes(),
+            1_000,
+            5_000,
+            100_000,
+            9333,
+        )
+        .unwrap();
+        let mut tracker = SessionSpendTracker::default();
+        tracker.record_spend(&grant, 600, 10_000, 9333).unwrap();
+
+        // Evaluating at an earlier day index must fail rather than resetting daily spend.
+        let reg = tracker.record_spend(&grant, 500, 100, 9333);
+        assert!(reg.is_err());
+
+        let encoded = tracker.encode_bytes();
+        let mut decoded = SessionSpendTracker::decode_bytes(&encoded).expect("decode snapshot");
+        let rem = decoded
+            .record_spend(&grant, 500, 10_001, 9333)
+            .expect_err("daily cap still enforced across snapshot restore");
+        assert!(rem.contains("daily spend limit"));
+    }
 }

@@ -414,6 +414,7 @@ impl SignedTransaction {
         Self::sighash_from_parts(self.version, self.chain_id, &ops, &self.outputs)
     }
 
+    /// Computes deterministic witness-free transaction ID (immune to MultiSig/PQ witness malleability).
     pub fn txid(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         if self.version == TX_VERSION_V3 {
@@ -421,7 +422,36 @@ impl SignedTransaction {
         } else {
             h.update(b"EQX_TXID_V2");
         }
-        h.update(&self.encode_bytes());
+        h.update([self.version]);
+        h.update(&self.chain_id.to_le_bytes());
+        h.update(&(self.inputs.len() as u16).to_le_bytes());
+        for inp in &self.inputs {
+            h.update(&inp.prev_txid);
+            h.update(&inp.prev_vout.to_le_bytes());
+        }
+        h.update(&(self.outputs.len() as u16).to_le_bytes());
+        for out in &self.outputs {
+            h.update(&out.value_atomic.to_le_bytes());
+            match &out.payload {
+                OutputPayload::Lock(cond) => {
+                    h.update([0x01]);
+                    h.update(&cond.encode_bytes());
+                }
+                OutputPayload::Anchor(anchor) => {
+                    h.update([0x02]);
+                    h.update(&anchor.encode_bytes());
+                }
+            }
+        }
+        h.finalize().into()
+    }
+
+    pub fn session_spend_signing_digest(sighash: &[u8; 32], mldsa44_pubkey: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"EQX_SESSION_SPEND_PQ_BIND_V1");
+        h.update(sighash);
+        h.update(&(mldsa44_pubkey.len() as u32).to_le_bytes());
+        h.update(mldsa44_pubkey);
         h.finalize().into()
     }
 
@@ -652,10 +682,11 @@ impl SignedTransaction {
         grant.verify_owner_authorization(chain_id)?;
 
         let sighash = Self::sighash_from_parts(TX_VERSION_V3, chain_id, &inputs, &outputs);
-        let agent_signature = agent_ed_seed.sign_domain(DOMAIN_PQ_HYBRID_TX_V3, &sighash);
         let mldsa44_pubkey = agent_pq_kp.public_key_bytes().to_vec();
+        let bound_digest = Self::session_spend_signing_digest(&sighash, &mldsa44_pubkey);
+        let agent_signature = agent_ed_seed.sign_domain(DOMAIN_PQ_HYBRID_TX_V3, &bound_digest);
         let mldsa44_signature = agent_pq_kp
-            .sign_domain(DOMAIN_PQ_HYBRID_TX_V3, &sighash)
+            .sign_domain(DOMAIN_PQ_HYBRID_TX_V3, &bound_digest)
             .map_err(|_| "Failed to generate session ML-DSA-44 signature".to_string())?;
 
         let signed_inputs = inputs
@@ -916,17 +947,18 @@ impl SignedTransaction {
                             .to_string(),
                     );
                 }
+                let bound_digest = Self::session_spend_signing_digest(sighash, mldsa44_pubkey);
                 verify_canonical(
                     &grant.agent_pubkey,
                     DOMAIN_PQ_HYBRID_TX_V3,
-                    sighash,
+                    &bound_digest,
                     agent_signature,
                 )
                 .map_err(|_| "Invalid SessionSpend agent Ed25519 signature".to_string())?;
                 verify_mldsa44(
                     mldsa44_pubkey,
                     DOMAIN_PQ_HYBRID_TX_V3,
-                    sighash,
+                    &bound_digest,
                     mldsa44_signature,
                 )
                 .map_err(|_| "Invalid SessionSpend ML-DSA-44 signature".to_string())

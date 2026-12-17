@@ -540,15 +540,10 @@
             }
         }
 
-        // Convert the manual 5. 2FA Authenticator Code input into an Automatic Hardware Session Guard badge
-        if (totpInput && !totpInput.getAttribute("data-auto-guard")) {
-            totpInput.setAttribute("data-auto-guard", "true");
-            totpInput.value = "AUTO-SIGNED (HD VAULT)";
-            totpInput.readOnly = true;
-            totpInput.style.color = "#10B981";
-            totpInput.style.fontWeight = "700";
-            totpInput.style.textAlign = "center";
-            totpInput.style.borderColor = "rgba(16,185,129,0.4)";
+        // Security: preserve mandatory 2FA TOTP verification input — never auto-bypass or make readonly.
+        if (totpInput && totpInput.value === "AUTO-SIGNED (HD VAULT)") {
+            totpInput.value = "";
+            totpInput.readOnly = false;
         }
 
         // Add "📷 Scan QR" button right next to "Switch Whitelisted Address"
@@ -652,12 +647,22 @@
                     return;
                 }
 
-                cleanBtn.textContent = `Broadcasting ${netAmt.toFixed(4)} ${curCfg.symbol} to ${curCfg.name}...`;
+                const totpCode = String(totpInput?.value || "").trim();
+                if (!/^\d{6,8}$/.test(totpCode)) {
+                    cleanBtn.textContent = "✗ Enter valid 6-digit 2FA TOTP code first!";
+                    cleanBtn.style.background = "#EF4444";
+                    setTimeout(() => {
+                        cleanBtn.textContent = "⚡ Withdraw & Broadcast On-Chain Now";
+                        cleanBtn.style.background = "linear-gradient(90deg, #10B981, #059669)";
+                    }, 2200);
+                    return;
+                }
 
-                // Query local Rust L1 Node for deterministic SWIFT ISO-20022 UETR & State Merkle Proof
-                let uetr = "eb84a102-9c3f-4e11-8a55-" + Date.now().toString(16).padStart(12, "0");
-                let txHash = "0x" + Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+                cleanBtn.textContent = `Pre-validating ${netAmt.toFixed(4)} ${curCfg.symbol} on ${curCfg.name}...`;
 
+                let uetr = "";
+                let txHash = "";
+                let preValidated = false;
                 try {
                     const netCfg = activeEqxConfig();
                     const res = await fetch(netCfg.rpcUrl, {
@@ -672,8 +677,22 @@
                     });
                     const d = await res.json();
                     if (d?.result?.uetr) uetr = d.result.uetr;
-                    if (d?.result?.state_merkle_root) txHash = "0x" + d.result.state_merkle_root;
+                    if (d?.result?.txid || d?.result?.tx_hash) {
+                        txHash = d.result.txid || d.result.tx_hash;
+                    }
+                    preValidated = !!d?.result?.sender_valid && !!d?.result?.recipient_valid;
                 } catch (err) {}
+
+                // Security: do not fabricate Math.random() tx hashes or deduct balance without real broadcast txid.
+                if (!preValidated || !txHash) {
+                    cleanBtn.textContent = "✗ Sign & broadcast via Tauri IPC Vault to obtain real txid";
+                    cleanBtn.style.background = "#F59E0B";
+                    setTimeout(() => {
+                        cleanBtn.textContent = "⚡ Withdraw & Broadcast On-Chain Now";
+                        cleanBtn.style.background = "linear-gradient(90deg, #10B981, #059669)";
+                    }, 2500);
+                    return;
+                }
 
                 // Deduct balance & record in Non-Custodial Withdrawal Ledger
                 vault.balances[curCfg.symbol] = Math.max(0, curAvail - sendAmt);
@@ -701,6 +720,15 @@
         renderAutoBroadcastedWithdrawalsTable(withdrawContainer);
     }
 
+    function escHtml(val) {
+        return String(val ?? "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+    }
+
     function renderAutoBroadcastedWithdrawalsTable(withdrawContainer) {
         if (!withdrawContainer) return;
         let ledgerBox = document.getElementById("eqx-auto-withdraw-ledger");
@@ -719,11 +747,11 @@
             ? `<div style="padding:10px; color:#64748B; font-size:12px; text-align:center;">No withdrawals broadcasted in this session yet. Click above for 1-click instant broadcast.</div>`
             : vault.withdrawals.map(w => `
                 <div style="display:grid; grid-template-columns:0.9fr 1.2fr 1.3fr 1.4fr 1.1fr; align-items:center; padding:8px 10px; background:#0F172A; border:1px solid #1E293B; border-radius:8px; margin-bottom:5px; font-size:11.5px; font-family:monospace; color:#E2E8F0;">
-                    <span style="color:#94A3B8;">${w.time}</span>
-                    <span style="color:#F59E0B; font-weight:700;">${w.amount}</span>
-                    <span style="color:#38BDF8;">→ ${w.recipient}</span>
-                    <span style="color:#CBD5E1;" title="SWIFT UETR">${w.txid}</span>
-                    <span style="color:#10B981; font-weight:700; text-align:right;">${w.status}</span>
+                    <span style="color:#94A3B8;">${escHtml(w.time)}</span>
+                    <span style="color:#F59E0B; font-weight:700;">${escHtml(w.amount)}</span>
+                    <span style="color:#38BDF8;">→ ${escHtml(w.recipient)}</span>
+                    <span style="color:#CBD5E1;" title="SWIFT UETR">${escHtml(w.txid)}</span>
+                    <span style="color:#10B981; font-weight:700; text-align:right;">${escHtml(w.status)}</span>
                 </div>
             `).join("");
 
@@ -823,11 +851,11 @@
 
         listHost.innerHTML = vault.deposits.slice(0, 6).map(d => `
             <div style="display:grid; grid-template-columns:1fr 1.2fr 1.5fr 1.6fr 1.2fr; align-items:center; padding:8px 10px; background:#0F172A; border:1px solid #1E293B; border-radius:8px; margin-bottom:5px; font-size:11.5px; font-family:monospace; color:#E2E8F0;">
-                <span style="color:#94A3B8;">${d.time}</span>
-                <span style="color:#10B981; font-weight:700;">${d.amount}</span>
-                <span style="color:#38BDF8;">${d.network}</span>
-                <span style="color:#CBD5E1;">${d.txid}</span>
-                <span style="color:#10B981; font-weight:700; text-align:right;">${d.confirmations}</span>
+                <span style="color:#94A3B8;">${escHtml(d.time)}</span>
+                <span style="color:#10B981; font-weight:700;">${escHtml(d.amount)}</span>
+                <span style="color:#38BDF8;">${escHtml(d.network)}</span>
+                <span style="color:#CBD5E1;">${escHtml(d.txid)}</span>
+                <span style="color:#10B981; font-weight:700; text-align:right;">${escHtml(d.confirmations)}</span>
             </div>
         `).join("");
     }

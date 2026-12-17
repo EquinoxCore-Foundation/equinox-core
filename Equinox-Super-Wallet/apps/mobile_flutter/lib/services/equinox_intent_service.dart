@@ -616,7 +616,8 @@ class EquinoxDeepLinkController extends ChangeNotifier {
   }
 
   Future<void> _activateIntent(EquinoxParsedIntent parsed) async {
-    await applyNetworkHintIfNeeded(parsed.networkHint);
+    // Security: never silently switch the wallet between Testnet and Mainnet from an
+    // external equinox:// deep link without explicit user confirmation.
     _pendingIntent = parsed;
     notifyListeners();
   }

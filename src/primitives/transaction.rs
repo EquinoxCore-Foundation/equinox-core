@@ -531,8 +531,17 @@ impl HybridTransactionV3 {
     }
 
     pub fn txid(&self) -> Hash256 {
-        let bytes = bincode::serialize(self).unwrap_or_else(|_| self.signing_message());
-        sha256d_tagged(TX_V3_SIGNING_DOMAIN, &bytes)
+        sha256d_tagged(TX_V3_SIGNING_DOMAIN, &self.signing_message())
+    }
+
+    pub fn session_spend_binding_payload(msg: &[u8], mldsa44_pubkey: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(32 + msg.len() + mldsa44_pubkey.len());
+        buf.extend_from_slice(b"EQX_V3_SESSION_PQ_BIND_V1");
+        buf.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+        buf.extend_from_slice(msg);
+        buf.extend_from_slice(&(mldsa44_pubkey.len() as u32).to_le_bytes());
+        buf.extend_from_slice(mldsa44_pubkey);
+        buf
     }
 
     pub fn sign_hybrid(
@@ -592,10 +601,11 @@ impl HybridTransactionV3 {
         grant.verify_owner_authorization(chain_id)?;
         let msg =
             Self::signing_message_from_parts(chain_id, &outpoints, &outputs, timestamp, fee);
-        let digest = sha256d_tagged(TX_V3_SIGNING_DOMAIN, &msg);
-        let agent_signature = agent_kp.sign(&digest);
         let pq_pk = agent_pq_kp.public_key_bytes().to_vec();
-        let pq_sig = agent_pq_kp.sign_domain(TX_V3_SIGNING_DOMAIN, &msg)?;
+        let bound_msg = Self::session_spend_binding_payload(&msg, &pq_pk);
+        let digest = sha256d_tagged(TX_V3_SIGNING_DOMAIN, &bound_msg);
+        let agent_signature = agent_kp.sign(&digest);
+        let pq_sig = agent_pq_kp.sign_domain(TX_V3_SIGNING_DOMAIN, &bound_msg)?;
         let inputs = outpoints
             .into_iter()
             .map(|prev_out| HybridInputV3 {
@@ -632,7 +642,6 @@ impl HybridTransactionV3 {
         let mut seen_outpoints = HashSet::with_capacity(self.inputs.len());
         let mut seen_key_images = HashSet::with_capacity(self.inputs.len());
         let msg = self.signing_message();
-        let session_digest = sha256d_tagged(TX_V3_SIGNING_DOMAIN, &msg);
 
         for inp in &self.inputs {
             if inp.prev_out.is_null()
@@ -674,13 +683,15 @@ impl HybridTransactionV3 {
                     mldsa44_signature,
                 } => {
                     grant.verify_owner_authorization(expected_chain_id)?;
-                    if !verify_signature(&grant.agent_pubkey, &session_digest, agent_signature) {
+                    let bound_msg = Self::session_spend_binding_payload(&msg, mldsa44_pubkey);
+                    let bound_digest = sha256d_tagged(TX_V3_SIGNING_DOMAIN, &bound_msg);
+                    if !verify_signature(&grant.agent_pubkey, &bound_digest, agent_signature) {
                         return Err("Invalid SessionSpend agent Ed25519 signature".to_string());
                     }
                     if !verify_mldsa44(
                         mldsa44_pubkey,
                         TX_V3_SIGNING_DOMAIN,
-                        &msg,
+                        &bound_msg,
                         mldsa44_signature,
                     ) {
                         return Err("Invalid SessionSpend ML-DSA-44 signature".to_string());

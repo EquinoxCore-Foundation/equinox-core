@@ -235,19 +235,29 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
       _lastSendResult = null;
     });
     try {
-      if (!await BiometricService.authenticateIfEnabled(
-        reason: 'Authenticate to sign and broadcast this Testnet tEQX send.',
-      )) {
-        throw StateError('Transaction signing was not authorized.');
-      }
       final rpc = EquinoxRpcService(
         networkConfig: config,
         httpClient: widget.httpClient,
       );
+      // Security: resolve @name.eqx handle and live fee BEFORE prompting biometric approval
+      // so the user authorizes the verified destination address and actual fee.
+      final trimmedRec = recipient.trim();
+      final resolvedRecipient =
+          (trimmedRec.startsWith('@') || trimmedRec.endsWith('.eqx'))
+              ? await rpc.resolveNameAddress(trimmedRec)
+              : trimmedRec;
+      final feeToUse = _feeEstimate?.standardFeeAtomic ??
+          (await rpc.getFeeEstimate()).standardFeeAtomic;
+      if (!await BiometricService.authenticateIfEnabled(
+        reason:
+            'Authenticate to send ${EquinoxRpcService.formatAtomicToEqx(amountAtomic)} ${config.symbol} to $resolvedRecipient (fee ${EquinoxRpcService.formatAtomicToEqx(feeToUse)} ${config.symbol}).',
+      )) {
+        throw StateError('Transaction signing was not authorized.');
+      }
       final result = await rpc.sendEquinoxTransfer(
-        recipientAddressOrHandle: recipient,
+        recipientAddressOrHandle: resolvedRecipient,
         amountAtomic: amountAtomic,
-        feeAtomicOverride: _feeEstimate?.standardFeeAtomic,
+        feeAtomicOverride: feeToUse,
       );
       if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
         return;

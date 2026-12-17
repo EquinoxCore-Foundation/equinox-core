@@ -417,6 +417,9 @@ impl SessionSpendTracker {
         if eval_height >= rec.grant.expires_at_height {
             return Err("Session key expired".to_string());
         }
+        if day_idx < rec.current_day_index {
+            return Err("Non-monotonic session eval_height regression rejected".to_string());
+        }
         let day_spent = if rec.current_day_index == day_idx {
             rec.spent_today
         } else {

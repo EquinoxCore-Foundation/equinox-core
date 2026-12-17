@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,9 @@ pub struct NativeTokenRegistry {
         deserialize_with = "deserialize_auth_nonces"
     )]
     pub used_auth_nonces: HashSet<(String, u64)>,
+    /// FIFO eviction queue so capping `used_auth_nonces` never clears all replay nonces globally.
+    #[serde(skip)]
+    pub auth_nonce_order: VecDeque<(String, u64)>,
 }
 
 fn serialize_auth_nonces<S>(
@@ -209,10 +212,24 @@ impl NativeTokenRegistry {
     }
 
     pub fn record_auth_nonce(&mut self, actor: &str, nonce: u64) -> bool {
-        if self.used_auth_nonces.len() >= 100_000 {
-            self.used_auth_nonces.clear();
+        let key = (actor.to_string(), nonce);
+        if self.used_auth_nonces.contains(&key) {
+            return false;
         }
-        self.used_auth_nonces.insert((actor.to_string(), nonce))
+        const MAX_AUTH_NONCES: usize = 1_000_000;
+        while self.used_auth_nonces.len() >= MAX_AUTH_NONCES {
+            if let Some(oldest) = self.auth_nonce_order.pop_front() {
+                self.used_auth_nonces.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        if self.used_auth_nonces.insert(key.clone()) {
+            self.auth_nonce_order.push_back(key);
+            true
+        } else {
+            false
+        }
     }
 
     fn temp_path_for(base_path: &Path) -> std::path::PathBuf {

@@ -339,7 +339,7 @@
       "%) • " +
       q.total_fee.toFixed(6) +
       " " +
-      q.input_token +
+      escapeHtml(q.input_token) +
       "</span></div>" +
       '<div class="kv-row"><span>3-Way Split (LP / Builder / Founder)</span><span>' +
       q.lp_fee.toFixed(4) +
@@ -411,12 +411,27 @@
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
               '<div><strong style="font-size:12.5px;">' + escapeHtml(h.name) + '</strong><div style="font-size:11px;color:var(--muted);">' + escapeHtml(h.hook_id + " • " + h.phase + " • Runs: " + (h.execution_count || 0)) + "</div></div>" +
               '<div style="display:flex;gap:6px;">' +
-              '<button class="pct-btn" onclick="EQX_DEX_SWAP.toggleHook(\'' + escapeHtml(h.hook_id) + "', " + (!h.enabled) + ')">' + (h.enabled ? "Disable" : "Enable") + "</button>" +
-              '<button class="del-btn" onclick="EQX_DEX_SWAP.removeHook(\'' + escapeHtml(h.hook_id) + "')\">Remove</button>" +
+              '<button class="pct-btn" data-hook-action="toggle" data-hook-id="' + escapeHtml(h.hook_id) + '" data-hook-next="' + (!h.enabled ? "1" : "0") + '">' + (h.enabled ? "Disable" : "Enable") + "</button>" +
+              '<button class="del-btn" data-hook-action="remove" data-hook-id="' + escapeHtml(h.hook_id) + '">Remove</button>' +
               "</div></div></div>"
             );
           })
           .join("");
+      }
+      if (!hooksList.dataset.eqxHookBound) {
+        hooksList.dataset.eqxHookBound = "1";
+        hooksList.addEventListener("click", function (ev) {
+          var btn = ev.target && ev.target.closest ? ev.target.closest("button[data-hook-action]") : null;
+          if (!btn) return;
+          var action = btn.getAttribute("data-hook-action");
+          var hid = btn.getAttribute("data-hook-id");
+          if (!hid) return;
+          if (action === "toggle") {
+            EQX_DEX_SWAP.toggleHook(hid, btn.getAttribute("data-hook-next") === "1");
+          } else if (action === "remove") {
+            EQX_DEX_SWAP.removeHook(hid);
+          }
+        });
       }
     }
 

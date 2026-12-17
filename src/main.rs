@@ -838,9 +838,12 @@ impl EquinoxNodeEngine {
 
         let mut staged_fr = fr.clone();
         let Some(plan) = staged_fr.stage_candidate_header(block.header.clone())? else {
-            // Side-fork block with <= cumulative work: keep staged in ForkResolver & block cache without altering canonical UTXO tip
+            // Side-fork block with <= cumulative work: keep staged in ForkResolver; cap memory cache.
             *fr = staged_fr;
-            st.known_blocks_by_hash.insert(block_hash, block);
+            const MAX_KNOWN_BLOCKS_CACHE: usize = 4096;
+            if st.known_blocks_by_hash.len() < MAX_KNOWN_BLOCKS_CACHE {
+                st.known_blocks_by_hash.insert(block_hash, block);
+            }
             return Ok(());
         };
 
@@ -1164,6 +1167,29 @@ impl EquinoxNodeEngine {
                 .map_err(|e| e.to_string())?;
         }
 
+        struct InboundSlotGuard {
+            peer_addr: String,
+            pm: Arc<Mutex<PeerManager>>,
+            ss: Arc<Mutex<RpcSharedState>>,
+        }
+        impl Drop for InboundSlotGuard {
+            fn drop(&mut self) {
+                if let Ok(mut pm) = self.pm.lock() {
+                    pm.remove_peer(&self.peer_addr);
+                    let active = pm.active_peer_count();
+                    if let Ok(mut ss) = self.ss.lock() {
+                        ss.peer_count = active;
+                    }
+                }
+            }
+        }
+        let _slot_guard = InboundSlotGuard {
+            peer_addr: peer_addr.clone(),
+            pm: Arc::clone(&peer_manager),
+            ss: Arc::clone(&shared_state),
+        };
+        let mut handshake_done = false;
+
         for _frame_idx in 0..64 {
             let now = Self::current_unix_timestamp();
             let Some(incoming_msg) = Self::read_wire_frame_from_stream(
@@ -1176,6 +1202,18 @@ impl EquinoxNodeEngine {
             else {
                 return Ok(());
             };
+
+            if !handshake_done
+                && !matches!(
+                    incoming_msg,
+                    P2PMessage::Version { .. }
+                        | P2PMessage::VerAck
+                        | P2PMessage::Ping(_)
+                        | P2PMessage::Pong(_)
+                )
+            {
+                return Err("Pre-handshake P2P message rejected: Version required first".to_string());
+            }
 
             let response_opt: Option<P2PMessage> = match incoming_msg {
                 P2PMessage::Version {
@@ -1195,6 +1233,7 @@ impl EquinoxNodeEngine {
                             now,
                         )
                         .map_err(|e| e.to_string())?;
+                        handshake_done = true;
                         if listen_port > 0 {
                             let listen_sock = format!("{}:{}", peer_ip, listen_port);
                             if listen_sock != peer_addr {

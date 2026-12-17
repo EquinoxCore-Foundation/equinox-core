@@ -1456,24 +1456,14 @@ async function processSingleClickDeposit() {
     }
   } catch (e) {}
 
-  setTimeout(function() {
-    var txHash = "0x" + Math.random().toString(16).substring(2, 14) + Math.random().toString(16).substring(2, 14) + Math.random().toString(16).substring(2, 14);
-    addAssetBalance(asset, amt); if(typeof persistActiveWalletBalances==='function') persistActiveWalletBalances();
-
-    title.style.color = "var(--success)";
-    title.innerText = "Deposit Confirmed (+" + amt.toLocaleString() + " " + asset + ")";
-    pct.innerText = "100%";
-    bar.style.width = "100%";
-    details.innerText = "Network: " + cfg.name + " (Block #" + liveBlockNum + ")\nTxHash: " + txHash + "\nCredited: +" + amt.toLocaleString() + " " + asset;
-    btn.disabled = false;
-
-    var tbody = document.getElementById("walletLedgerBody");
-    tbody.innerHTML = '<tr><td>' + txHash.substring(0, 14) + '...</td><td>DEPOSIT</td><td>' + asset + ' (' + cfg.id + ')</td><td>' + cfg.depAddr.substring(0,14) + '...</td><td>+' + amt.toLocaleString() + ' ' + asset + '</td><td style="color:var(--success)">CONFIRMED</td><td><button class="del-btn" onclick="this.closest(\'tr\').remove()">Delete</button></td></tr>' + tbody.innerHTML;
-
-    updateAllUI();
-    showToast("Deposited +" + amt.toLocaleString() + " " + asset + "!");
-    logAction("[DEPOSIT CONFIRMED] +" + amt + " " + asset + " on " + cfg.name + " (Block #" + liveBlockNum + ")");
-  }, 600);
+  // Live watcher: await real on-chain transfer instead of fabricating a local deposit balance credit.
+  title.style.color = "var(--gold)";
+  title.innerText = "Awaiting On-Chain Deposit (" + cfg.name + " Block #" + liveBlockNum + ")";
+  pct.innerText = "100%";
+  bar.style.width = "100%";
+  details.innerText = "Send " + amt.toLocaleString() + " " + asset + " to " + cfg.depAddr + ".\nBalance updates automatically once verified on-chain (RPC live block #" + liveBlockNum + ").";
+  btn.disabled = false;
+  showToast("Monitoring " + cfg.name + " deposit address via live RPC");
 }
 
 // ==================== SINGLE-CLICK WORKING WITHDRAWAL GATEWAY ====================
@@ -1817,9 +1807,15 @@ function sendCustomAiMsg() {
   var q = inp.value.trim();
   if (!q) return;
   var box = document.getElementById("aiChatMessages");
-  box.innerHTML += '<div class="ai-msg-user">' + q + '</div>';
+  var userEl = document.createElement("div");
+  userEl.className = "ai-msg-user";
+  userEl.textContent = q;
+  box.appendChild(userEl);
   inp.value = "";
-  box.innerHTML += '<div class="ai-msg-bot">Use the single 3D <b>Deposit / Withdraw</b> button in the top bar for instant 1-click transactions.</div>';
+  var botEl = document.createElement("div");
+  botEl.className = "ai-msg-bot";
+  botEl.innerHTML = "Use the single 3D <b>Deposit / Withdraw</b> button in the top bar for verified transactions.";
+  box.appendChild(botEl);
   box.scrollTop = box.scrollHeight;
 }
 
@@ -1974,8 +1970,20 @@ function harvestDeFiYield() { S.eqx += 14.20; updateAllUI(); showToast("Claimed 
 function stakeMoreEqx() { var amt = parseFloat(document.getElementById("stkAmt").value) || 0; S.eqx -= amt; S.staked += amt; updateAllUI(); showToast("Staked " + amt + " EQX"); }
 function claimO1Dividend() { var d = S.div; S.eqx += d; S.div = 0; updateAllUI(); showToast("Claimed " + d.toFixed(4) + " EQX"); }
 function mintNewNft() {
-  var name = document.getElementById("nftName").value; S.nftCount += 1;
-  document.getElementById("nftGalleryList").innerHTML += '<div class="kv-row"><span>#00' + S.nftCount + ' - ' + name + '</span><button class="del-btn" onclick="this.closest(\'.kv-row\').remove()">Delete</button></div>';
+  var name = String(document.getElementById("nftName").value || "");
+  S.nftCount += 1;
+  var list = document.getElementById("nftGalleryList");
+  var row = document.createElement("div");
+  row.className = "kv-row";
+  var label = document.createElement("span");
+  label.textContent = "#00" + S.nftCount + " - " + name;
+  var del = document.createElement("button");
+  del.className = "del-btn";
+  del.textContent = "Delete";
+  del.addEventListener("click", function () { row.remove(); });
+  row.appendChild(label);
+  row.appendChild(del);
+  list.appendChild(row);
   showToast("Minted NFT: " + name);
 }
 function exportTaxReport() {

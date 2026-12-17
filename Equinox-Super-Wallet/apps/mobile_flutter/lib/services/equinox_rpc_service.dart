@@ -161,44 +161,25 @@ class EquinoxRpcService {
   /// values across `balance_atomic`, `spendable_atomic`, `total_atomic`,
   /// `balance_eqx`, and `spendable_eqx` (`1 EQX = 100,000,000 atomic`).
   static String? parseBalanceEqx(Map<String, dynamic> result) {
-    BigInt? bestAtomic;
-    for (final raw in [
-      result['balance_atomic'],
-      result['spendable_atomic'],
-      result['total_atomic'],
+    // Prefer spendable/confirmed atomic balance over total_atomic (which can include locked coins).
+    for (final key in const <String>[
+      'spendable_atomic',
+      'balance_atomic',
+      'total_atomic',
     ]) {
-      final parsed = _tryParseBigInt(raw);
-      if (parsed != null && (bestAtomic == null || parsed > bestAtomic)) {
-        bestAtomic = parsed;
+      final parsed = _tryParseBigInt(result[key]);
+      if (parsed != null) {
+        return formatAtomicToEqx(parsed);
       }
     }
 
-    String? bestFormatted;
-    double bestFormattedVal = -1;
-    for (final raw in [
-      result['balance_eqx'],
-      result['spendable_eqx'],
-    ]) {
-      final normalized = _tryNormalizeDecimalEqx(raw);
+    for (final key in const <String>['spendable_eqx', 'balance_eqx']) {
+      final normalized = _tryNormalizeDecimalEqx(result[key]);
       if (normalized != null) {
-        final val = double.tryParse(normalized) ?? 0;
-        if (bestFormatted == null || val > bestFormattedVal) {
-          bestFormatted = normalized;
-          bestFormattedVal = val;
-        }
+        return normalized;
       }
     }
-
-    if (bestAtomic != null && bestAtomic > BigInt.zero) {
-      return formatAtomicToEqx(bestAtomic);
-    }
-    if (bestFormatted != null && bestFormattedVal > 0) {
-      return bestFormatted;
-    }
-    if (bestAtomic != null) {
-      return formatAtomicToEqx(bestAtomic);
-    }
-    return bestFormatted;
+    return null;
   }
 
   static String _toHex(List<int> bytes) =>
@@ -811,6 +792,7 @@ class EquinoxRpcService {
       return const <EquinoxUtxo>[];
     }
     final utxos = <EquinoxUtxo>[];
+    final seenOutpoints = <String>{};
     for (final item in list) {
       if (item is! Map) continue;
       final txid = item['txid']?.toString().trim() ?? '';
@@ -825,7 +807,8 @@ class EquinoxRpcService {
           vout != null &&
           vout >= 0 &&
           value != null &&
-          value > BigInt.zero) {
+          value > BigInt.zero &&
+          seenOutpoints.add('${txid.toLowerCase()}:$vout')) {
         utxos.add(EquinoxUtxo(txidHex: txid, vout: vout, valueAtomic: value));
       }
     }
@@ -892,107 +875,111 @@ class EquinoxRpcService {
       mnemonic,
       networkConfig: cfg,
     );
-    final senderChangeH160 = EqxMultiChainVault.hash160(kp.publicKey);
-    final standardAddr =
-        EqxMultiChainVault.deriveStandardEqxAddress(kp.publicKey);
+    try {
+      final senderChangeH160 = EqxMultiChainVault.hash160(kp.publicKey);
+      final standardAddr =
+          EqxMultiChainVault.deriveStandardEqxAddress(kp.publicKey);
 
-    final trimmedRecipient = recipientAddressOrHandle.trim();
-    final resolvedRecipient =
-        (trimmedRecipient.startsWith('@') || trimmedRecipient.endsWith('.eqx'))
-            ? await resolveNameAddress(trimmedRecipient)
-            : trimmedRecipient;
-    final recipientH160 = EqxMultiChainVault.decodeEquinoxAddressHash160(
-      resolvedRecipient,
-      networkConfig: cfg,
-    );
-
-    var utxos = await getUtxos(kp.address);
-    if (utxos.isEmpty && standardAddr != kp.address) {
-      utxos = await getUtxos(standardAddr);
-    }
-    if (utxos.isEmpty) {
-      throw StateError(
-        'No spendable ${cfg.symbol} UTXOs available for ${kp.address}.',
+      final trimmedRecipient = recipientAddressOrHandle.trim();
+      final resolvedRecipient =
+          (trimmedRecipient.startsWith('@') || trimmedRecipient.endsWith('.eqx'))
+              ? await resolveNameAddress(trimmedRecipient)
+              : trimmedRecipient;
+      final recipientH160 = EqxMultiChainVault.decodeEquinoxAddressHash160(
+        resolvedRecipient,
+        networkConfig: cfg,
       );
-    }
 
-    final feeEstimate = feeAtomicOverride != null
-        ? EquinoxFeeEstimate(
-            standardFeeAtomic: feeAtomicOverride,
-            fastFeeAtomic: feeAtomicOverride,
-            minRelayFeeAtomic: defaultMinFeeAtomic,
-          )
-        : await getFeeEstimate().catchError(
-            (_) => EquinoxFeeEstimate(
-              standardFeeAtomic: defaultMinFeeAtomic,
-              fastFeeAtomic: defaultMinFeeAtomic * BigInt.from(2),
+      var utxos = await getUtxos(kp.address);
+      if (utxos.isEmpty && standardAddr != kp.address) {
+        utxos = await getUtxos(standardAddr);
+      }
+      if (utxos.isEmpty) {
+        throw StateError(
+          'No spendable ${cfg.symbol} UTXOs available for ${kp.address}.',
+        );
+      }
+
+      final feeEstimate = feeAtomicOverride != null
+          ? EquinoxFeeEstimate(
+              standardFeeAtomic: feeAtomicOverride,
+              fastFeeAtomic: feeAtomicOverride,
               minRelayFeeAtomic: defaultMinFeeAtomic,
-            ),
-          );
+            )
+          : await getFeeEstimate().catchError(
+              (_) => EquinoxFeeEstimate(
+                standardFeeAtomic: defaultMinFeeAtomic,
+                fastFeeAtomic: defaultMinFeeAtomic * BigInt.from(2),
+                minRelayFeeAtomic: defaultMinFeeAtomic,
+              ),
+            );
 
-    // Sort deterministically (smallest-first) and select enough inputs for amount + fee.
-    final orderedUtxos = List<EquinoxUtxo>.from(utxos)
-      ..sort((a, b) => a.valueAtomic.compareTo(b.valueAtomic));
+      // Sort deterministically (smallest-first) and select enough inputs for amount + fee.
+      final orderedUtxos = List<EquinoxUtxo>.from(utxos)
+        ..sort((a, b) => a.valueAtomic.compareTo(b.valueAtomic));
 
-    final selected = <EquinoxUtxo>[];
-    var totalIn = BigInt.zero;
-    var effectiveFee = feeEstimate.standardFeeAtomic;
+      final selected = <EquinoxUtxo>[];
+      var totalIn = BigInt.zero;
+      var effectiveFee = feeEstimate.standardFeeAtomic;
 
-    for (final utxo in orderedUtxos) {
-      selected.add(utxo);
-      totalIn += utxo.valueAtomic;
-      final estimatedWithChange = BigInt.from(
-        estimateP2pkhTxBytes(inputCount: selected.length, outputCount: 2),
-      );
-      effectiveFee = feeEstimate.standardFeeAtomic > estimatedWithChange
-          ? feeEstimate.standardFeeAtomic
-          : estimatedWithChange;
-      if (effectiveFee < feeEstimate.minRelayFeeAtomic) {
-        effectiveFee = feeEstimate.minRelayFeeAtomic;
+      for (final utxo in orderedUtxos) {
+        selected.add(utxo);
+        totalIn += utxo.valueAtomic;
+        final estimatedWithChange = BigInt.from(
+          estimateP2pkhTxBytes(inputCount: selected.length, outputCount: 2),
+        );
+        effectiveFee = feeEstimate.standardFeeAtomic > estimatedWithChange
+            ? feeEstimate.standardFeeAtomic
+            : estimatedWithChange;
+        if (effectiveFee < feeEstimate.minRelayFeeAtomic) {
+          effectiveFee = feeEstimate.minRelayFeeAtomic;
+        }
+        if (totalIn >= amountAtomic + effectiveFee) {
+          break;
+        }
       }
-      if (totalIn >= amountAtomic + effectiveFee) {
-        break;
+
+      if (totalIn < amountAtomic + effectiveFee) {
+        throw StateError(
+          'Insufficient ${cfg.symbol} balance: need '
+          '${formatAtomicToEqx(amountAtomic + effectiveFee)} ${cfg.symbol} '
+          '(including fee), available ${formatAtomicToEqx(totalIn)} ${cfg.symbol}.',
+        );
       }
-    }
 
-    if (totalIn < amountAtomic + effectiveFee) {
-      throw StateError(
-        'Insufficient ${cfg.symbol} balance: need '
-        '${formatAtomicToEqx(amountAtomic + effectiveFee)} ${cfg.symbol} '
-        '(including fee), available ${formatAtomicToEqx(totalIn)} ${cfg.symbol}.',
+      var changeAtomic = totalIn - amountAtomic - effectiveFee;
+      // Check exact 1-output fee if there is no change output.
+      final outputs = <({Uint8List scriptHash160, BigInt valueAtomic})>[
+        (scriptHash160: recipientH160, valueAtomic: amountAtomic),
+        if (changeAtomic > BigInt.zero)
+          (scriptHash160: senderChangeH160, valueAtomic: changeAtomic),
+      ];
+
+      final signed = buildAndSignP2pkhTransferV2(
+        signingSeed32: kp.seed32,
+        publicKey: kp.publicKey,
+        chainId: cfg.chainId,
+        inputs: selected,
+        outputs: outputs,
       );
+      final broadcast = await sendRawTransaction(signed.rawHex);
+      final returnedTxid = broadcast['txid']?.toString().trim();
+      final returnedFee = _tryParseBigInt(broadcast['fee_atomic']);
+
+      return EquinoxSendResult(
+        txid: (returnedTxid != null && returnedTxid.isNotEmpty)
+            ? returnedTxid
+            : signed.txid,
+        feeAtomic: returnedFee ?? effectiveFee,
+        sentAtomic: amountAtomic,
+        changeAtomic: changeAtomic,
+        recipientAddress: resolvedRecipient,
+        changeAddress: kp.address,
+        status: broadcast['status']?.toString() ?? 'accepted_in_mempool',
+      );
+    } finally {
+      kp.seed32.fillRange(0, kp.seed32.length, 0);
     }
-
-    var changeAtomic = totalIn - amountAtomic - effectiveFee;
-    // Check exact 1-output fee if there is no change output.
-    final outputs = <({Uint8List scriptHash160, BigInt valueAtomic})>[
-      (scriptHash160: recipientH160, valueAtomic: amountAtomic),
-      if (changeAtomic > BigInt.zero)
-        (scriptHash160: senderChangeH160, valueAtomic: changeAtomic),
-    ];
-
-    final signed = buildAndSignP2pkhTransferV2(
-      signingSeed32: kp.seed32,
-      publicKey: kp.publicKey,
-      chainId: cfg.chainId,
-      inputs: selected,
-      outputs: outputs,
-    );
-    final broadcast = await sendRawTransaction(signed.rawHex);
-    final returnedTxid = broadcast['txid']?.toString().trim();
-    final returnedFee = _tryParseBigInt(broadcast['fee_atomic']);
-
-    return EquinoxSendResult(
-      txid: (returnedTxid != null && returnedTxid.isNotEmpty)
-          ? returnedTxid
-          : signed.txid,
-      feeAtomic: returnedFee ?? effectiveFee,
-      sentAtomic: amountAtomic,
-      changeAtomic: changeAtomic,
-      recipientAddress: resolvedRecipient,
-      changeAddress: kp.address,
-      status: broadcast['status']?.toString() ?? 'accepted_in_mempool',
-    );
   }
 
   static const List<int> supportedSwapFeeTiersBps = <int>[3, 30, 90];

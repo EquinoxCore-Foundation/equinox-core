@@ -261,6 +261,10 @@ impl PeerManager {
         Ok(())
     }
 
+    pub fn remove_peer(&mut self, socket_addr: &str) {
+        self.peers.remove(socket_addr.trim());
+    }
+
     /// পিয়ারের হ্যান্ডশেক (`Version`) সম্পন্ন করে (হাইট ও ফাইনালিটি স্যানিটি চেকসহ)
     pub fn complete_handshake(
         &mut self,

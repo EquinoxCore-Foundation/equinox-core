@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -73,6 +73,7 @@ pub(crate) fn route_http_request(
                     "dynamic_fee_tiers_enabled": st.is_testnet_9333(),
                     "swap_hooks_enabled": st.is_testnet_9333(),
                     "fair_launchpad_enabled": st.is_testnet_9333(),
+                    "auto_sealer_enabled": st.auto_sealer_enabled,
                     "height": st.storage.tip_height(),
                     "tip_height": st.storage.tip_height(),
                     "finalized_height": st.bft.finalized_height,
@@ -258,11 +259,11 @@ fn handle_create_session_grant(params: &Value, id: &Value, st: &mut NodeState) -
     let current_height = st.storage.tip_height();
     let owner_addr = st.format_address(&grant.owner_hash160());
     match st
-        .session_tracker
+        .x402_session_tracker
         .register_grant(grant.clone(), current_height, active_chain_id)
     {
         Ok(session_id) => {
-            let rec = st.session_tracker.get(&session_id).unwrap();
+            let rec = st.x402_session_tracker.get(&session_id).unwrap();
             let spent_today = rec.effective_spent_today(current_height);
             json!({
                 "jsonrpc": "2.0",
@@ -424,7 +425,15 @@ fn handle_verify_x402_payment(
             let eval_height = st.storage.tip_height().saturating_add(1);
             let mut input_values = Vec::with_capacity(tx.inputs.len());
             for (idx, inp) in tx.inputs.iter().enumerate() {
-                let Some(utxo) = st.storage.get_utxo(&inp.outpoint()) else {
+                let op = inp.outpoint();
+                if st.mempool.has_spent_outpoint(&op) {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32010, "message": "Double-spend detected in mempool" },
+                        "id": id
+                    });
+                }
+                let Some(utxo) = st.storage.get_utxo(&op) else {
                     return json!({
                         "jsonrpc": "2.0",
                         "error": { "code": -32010, "message": "Referenced UTXO does not exist or already spent" },
@@ -515,7 +524,7 @@ fn handle_verify_x402_payment(
         }
     };
 
-    let Some(rec) = st.session_tracker.get(&session_id).cloned() else {
+    let Some(rec) = st.x402_session_tracker.get(&session_id).cloned() else {
         return json!({
             "jsonrpc": "2.0",
             "error": { "code": -32004, "message": "Unknown session_id" },
@@ -587,7 +596,14 @@ fn handle_verify_x402_payment(
         }
     };
 
-    let nonce_key = if !nonce.is_empty() {
+    if nonce.trim().is_empty() {
+        return json!({
+            "jsonrpc": "2.0",
+            "error": { "code": -32602, "message": "Missing required non-empty 'nonce' for x402 replay protection" },
+            "id": id
+        });
+    }
+    let nonce_key = {
         let mut h = Sha256::new();
         h.update(b"EQX_X402_NONCE_V1");
         h.update(&session_id);
@@ -600,28 +616,24 @@ fn handle_verify_x402_payment(
                 "id": id
             });
         }
-        Some(key)
-    } else {
-        None
+        key
     };
 
     let eval_height = st.storage.tip_height();
     let outcome = if settle {
-        st.session_tracker
+        st.x402_session_tracker
             .record_spend_by_id(&session_id, amount_atomic, eval_height)
     } else {
-        st.session_tracker
+        st.x402_session_tracker
             .preview_spend_by_id(&session_id, amount_atomic, eval_height)
     };
 
     match outcome {
         Ok((remaining_today, remaining_total)) => {
             if settle {
-                if let Some(nk) = nonce_key {
-                    st.x402_spent_nonces.insert(nk);
-                }
+                st.x402_spent_nonces.insert(nonce_key);
             }
-            let updated = st.session_tracker.get(&session_id).unwrap();
+            let updated = st.x402_session_tracker.get(&session_id).unwrap();
             let receipt_hash: [u8; 32] = {
                 let mut h = Sha256::new();
                 h.update(&x402_payment_payload(
@@ -782,11 +794,11 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                 json!({
                     "jsonrpc": "2.0",
                     "result": {
-                        "fast_fee_atomic": fast as u64,
-                        "standard_fee_atomic": standard as u64,
-                        "economy_fee_atomic": economy as u64,
+                        "fast_fee_atomic": fast.min(u64::MAX as u128) as u64,
+                        "standard_fee_atomic": standard.min(u64::MAX as u128) as u64,
+                        "economy_fee_atomic": economy.min(u64::MAX as u128) as u64,
                         "mempool_load_percent": load_pct,
-                        "min_relay_fee_atomic": base_fee as u64
+                        "min_relay_fee_atomic": base_fee.min(u64::MAX as u128) as u64
                     },
                     "id": id
                 })
@@ -828,6 +840,7 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                         "dynamic_fee_tiers_enabled": is_testnet_9333,
                         "swap_hooks_enabled": is_testnet_9333,
                         "fair_launchpad_enabled": is_testnet_9333,
+                        "auto_sealer_enabled": st.auto_sealer_enabled,
                         "token_name": "Equinox",
                         "symbol": "EQX",
                         "decimals": 8,
@@ -853,7 +866,7 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                         "target_block_secs": 15,
                         "miner_address": st.miner_address,
                         "dao_address": st.dao_address,
-                        "balance": bal as u64,
+                        "balance": bal.min(u64::MAX as u128) as u64,
                         "balance_eqx": NodeState::format_eqx(bal)
                     },
                     "id": id
@@ -950,6 +963,8 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                     Ok((addr, h160)) => {
                         let bal = st.balance_for_hash160(&h160);
                         let utxo_count = st.utxos_for_hash160(&h160).len();
+                        let (unconfirmed_incoming, unconfirmed_outgoing) =
+                            st.pending_balance_for_hash160(&h160);
                         if raw_method == "eth_getBalance" {
                             json!({
                                 "jsonrpc": "2.0",
@@ -964,11 +979,15 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                                     "address": addr,
                                     "balance_atomic": bal.to_string(),
                                     "balance_eqx": formatted,
-                                    "spendable_atomic": bal as u64,
+                                    "spendable_atomic": bal.min(u64::MAX as u128) as u64,
                                     "locked_atomic": 0u64,
-                                    "total_atomic": bal as u64,
+                                    "total_atomic": bal.min(u64::MAX as u128) as u64,
                                     "spendable_eqx": formatted,
                                     "locked_eqx": "0.00000000",
+                                    "unconfirmed_incoming": unconfirmed_incoming.to_string(),
+                                    "unconfirmed_outgoing": unconfirmed_outgoing.to_string(),
+                                    "unconfirmed_incoming_eqx": NodeState::format_eqx(unconfirmed_incoming),
+                                    "unconfirmed_outgoing_eqx": NodeState::format_eqx(unconfirmed_outgoing),
                                     "utxo_count": utxo_count,
                                     "block_height": st.storage.tip_height()
                                 },
@@ -1546,13 +1565,25 @@ pub fn spawn_rpc_server(
         .map_err(|e| format!("RPC nonblocking error: {}", e))?;
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
 
+    let active_http_clients = Arc::new(AtomicUsize::new(0));
+    const MAX_HTTP_CLIENTS: usize = 128;
+
     thread::spawn(move || {
         while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    if active_http_clients.load(Ordering::Relaxed) >= MAX_HTTP_CLIENTS {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        continue;
+                    }
                     let n = Arc::clone(&node);
                     let b = Arc::clone(&broadcaster);
-                    thread::spawn(move || handle_http_client(stream, n, b));
+                    let counter = Arc::clone(&active_http_clients);
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    thread::spawn(move || {
+                        handle_http_client(stream, n, b);
+                        counter.fetch_sub(1, Ordering::Relaxed);
+                    });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(30));
@@ -1768,10 +1799,11 @@ mod tests {
         assert_eq!(swift["result"]["chain_id"], 9333);
         assert_eq!(swift["result"]["pre_validation_status"], "READY_FOR_CLIENT_SIGNATURE");
 
-        // 7. Send signed tx with Testnet chain_id 9333 via eth_sendRawTransaction & query via gettransaction
+        // 7. Send signed tx with Testnet chain_id 9333 via eth_sendRawTransaction & query via gettransaction & eqx_getBalance
         let txid_bytes: [u8; 32] = from_hex(&utxo_txid).unwrap().try_into().unwrap();
         let recipient_seed = SecretSeed::generate();
         let recipient_h160 = hash160(&recipient_seed.public_key_bytes());
+        let recipient_addr = encode_address_for_network(&recipient_seed.public_key_bytes(), AddressNetwork::Testnet);
         let signed = SignedTransaction::sign_transfer(
             &seed,
             9333,
@@ -1787,6 +1819,31 @@ mod tests {
         let tx_res = rpc(json!({"jsonrpc":"2.0","method":"gettransaction","params":[sent_txid],"id":25}));
         assert_eq!(tx_res["result"]["status"], "PENDING_MEMPOOL");
 
+        let sender_pending_bal = rpc(json!({"jsonrpc":"2.0","method":"eqx_getBalance","params":[wallet_e_addr],"id":26}));
+        assert_eq!(sender_pending_bal["result"]["balance_atomic"], "650000000");
+        assert_eq!(sender_pending_bal["result"]["unconfirmed_incoming"], "0");
+        assert_eq!(sender_pending_bal["result"]["unconfirmed_outgoing"], "500000000");
+
+        let recip_pending_bal = rpc(json!({"jsonrpc":"2.0","method":"eqx_getBalance","params":[recipient_addr],"id":27}));
+        assert_eq!(recip_pending_bal["result"]["balance_atomic"], "0");
+        assert_eq!(recip_pending_bal["result"]["unconfirmed_incoming"], "400000000");
+        assert_eq!(recip_pending_bal["result"]["unconfirmed_outgoing"], "0");
+
+        // Auto-sealer confirms mempool tx -> unconfirmed fields reset to 0 and recipient confirmed balance updates
+        let shutdown_flag = std::sync::atomic::AtomicBool::new(false);
+        let sealed = crate::miner::seal_one_testnet_block(&node, &shutdown_flag).unwrap().unwrap();
+        assert_eq!(sealed.0.height, 1);
+
+        let recip_confirmed_bal = rpc(json!({"jsonrpc":"2.0","method":"eqx_getBalance","params":[recipient_addr],"id":28}));
+        assert_eq!(recip_confirmed_bal["result"]["balance_atomic"], "400000000");
+        assert_eq!(recip_confirmed_bal["result"]["unconfirmed_incoming"], "0");
+        assert_eq!(recip_confirmed_bal["result"]["unconfirmed_outgoing"], "0");
+
+        let sender_confirmed_bal = rpc(json!({"jsonrpc":"2.0","method":"eqx_getBalance","params":[wallet_e_addr],"id":29}));
+        assert_eq!(sender_confirmed_bal["result"]["balance_atomic"], "150000000");
+        assert_eq!(sender_confirmed_bal["result"]["unconfirmed_incoming"], "0");
+        assert_eq!(sender_confirmed_bal["result"]["unconfirmed_outgoing"], "0");
+
         // 8. REST supply endpoints
         let (sup_status, sup_body, _) = route_http_request(
             "GET /api/v1/total_supply HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -1796,6 +1853,152 @@ mod tests {
         );
         assert_eq!(sup_status, "200 OK");
         assert_eq!(sup_body, "21000000.00000000");
+
+        cleanup(&wal);
+    }
+
+    #[test]
+    fn test_security_audit_l1_session_txid_x402_and_wal_recovery() {
+        use equinox_crypto::address::{encode_address_for_network, hash160, AddressNetwork};
+        use equinox_crypto::pq::{MlDsa44KeyPair, DOMAIN_PQ_HYBRID_TX_V3};
+        use equinox_crypto::session::{sign_x402_agent_payment, SessionKeyGrant};
+        use equinox_crypto::signer::SecretSeed;
+        use equinox_storage::types::OutPoint;
+        use crate::tx::{SignedTransaction, TxOutput, UnlockProof};
+
+        let (node, bc, wal) = test_node("audit_l1_sec");
+        let rpc = |payload: Value| -> Value {
+            let body = payload.to_string();
+            let (_, resp_str, _) = route_http_request(
+                "POST / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                body.as_bytes(),
+                &node,
+                &bc,
+            );
+            serde_json::from_str(&resp_str).unwrap()
+        };
+
+        let owner_seed = SecretSeed::generate();
+        let agent_seed = SecretSeed::generate();
+        let owner_h160 = hash160(&owner_seed.public_key_bytes());
+        let owner_addr = encode_address_for_network(&owner_seed.public_key_bytes(), AddressNetwork::Testnet);
+
+        let recip_seed = SecretSeed::generate();
+        let recip_h160 = hash160(&recip_seed.public_key_bytes());
+        let recip_addr = encode_address_for_network(&recip_seed.public_key_bytes(), AddressNetwork::Testnet);
+
+        // 1. Fund owner via Testnet faucet and confirm a block.
+        let faucet = rpc(json!({"jsonrpc":"2.0","method":"eqx_faucet","params":[owner_addr, 500_000_000],"id":1}));
+        assert_eq!(faucet["result"]["ok"], true);
+        let utxos_val = rpc(json!({"jsonrpc":"2.0","method":"eqx_getAddressUtxos","params":[owner_addr],"id":2}));
+        let faucet_txid: [u8; 32] = from_hex(utxos_val["result"]["utxos"][0]["txid"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        // 2. Witness-free txid immutability + SessionSpend ML-DSA-44 key-substitution rejection.
+        let grant = SessionKeyGrant::sign_grant(
+            &owner_seed,
+            agent_seed.public_key_bytes(),
+            300_000_000,
+            600_000_000,
+            10_000,
+            9333,
+        )
+        .unwrap();
+        let pq_a = MlDsa44KeyPair::generate().unwrap();
+        let pq_b = MlDsa44KeyPair::generate().unwrap();
+        let mut session_tx = SignedTransaction::sign_session_v3_transfer(
+            grant.clone(),
+            &agent_seed,
+            &pq_a,
+            9333,
+            vec![OutPoint { txid: faucet_txid, vout: 0 }],
+            vec![TxOutput::p2pkh(400_000_000, recip_h160)],
+        )
+        .unwrap();
+        let orig_txid = session_tx.txid();
+        let sighash = session_tx.sighash();
+
+        let digest_b = SignedTransaction::session_spend_signing_digest(&sighash, pq_b.public_key_bytes());
+        let swapped_pq_sig = pq_b
+            .sign_domain(DOMAIN_PQ_HYBRID_TX_V3, &digest_b)
+            .unwrap();
+        if let UnlockProof::SessionSpend {
+            ref mut mldsa44_pubkey,
+            ref mut mldsa44_signature,
+            ..
+        } = session_tx.inputs[0].proof
+        {
+            *mldsa44_pubkey = pq_b.public_key_bytes().to_vec();
+            *mldsa44_signature = swapped_pq_sig;
+        }
+        // Mutating witness must NOT change txid, and attacker ML-DSA-44 key swap must fail verify.
+        assert_eq!(session_tx.txid(), orig_txid);
+        assert!(session_tx.verify_input_proof(0, &sighash, owner_h160, 1).is_err());
+
+        // 3. eqx_verifyX402Payment must reject empty nonce (anti-replay) and isolate off-chain x402 state.
+        let grant_rpc = rpc(json!({
+            "jsonrpc":"2.0",
+            "method":"eqx_createSessionGrant",
+            "params":{
+                "owner_pubkey": to_hex(&grant.owner_pubkey),
+                "agent_pubkey": to_hex(&grant.agent_pubkey),
+                "max_spend_per_day": grant.max_spend_per_day.to_string(),
+                "total_spend_cap": grant.total_spend_cap.to_string(),
+                "expires_at_height": grant.expires_at_height,
+                "owner_signature": to_hex(&grant.owner_signature),
+            },
+            "id":3
+        }));
+        assert_eq!(grant_rpc["result"]["status"], "active");
+        let sid_hex = grant_rpc["result"]["session_id"].as_str().unwrap();
+        let empty_nonce_sig = sign_x402_agent_payment(
+            &agent_seed,
+            9333,
+            &grant.session_id(),
+            &recip_h160,
+            1_000,
+            "",
+            "/api/test",
+        );
+        let empty_nonce_res = rpc(json!({
+            "jsonrpc":"2.0",
+            "method":"eqx_verifyX402Payment",
+            "params":{
+                "session_id": sid_hex,
+                "recipient_address": recip_addr,
+                "amount_atomic": "1000",
+                "nonce": "",
+                "resource": "/api/test",
+                "agent_signature": to_hex(&empty_nonce_sig),
+            },
+            "id":4
+        }));
+        assert!(empty_nonce_res["error"].is_object());
+
+        // 4. Mine block #1 and verify NodeState::bootstrap cleanly recovers UTXOs and balances.
+        let shutdown = std::sync::atomic::AtomicBool::new(false);
+        let _ = crate::miner::seal_one_testnet_block(&node, &shutdown).unwrap();
+        let height_before;
+        let bal_before;
+        {
+            let st = node.lock().unwrap();
+            height_before = st.storage.tip_height();
+            bal_before = *st.balances.get(&owner_addr).unwrap_or(&0);
+        }
+        drop(node);
+
+        let reopened = NodeState::bootstrap(
+            crate::runtime::NetworkMode::Testnet,
+            &wal,
+            None,
+        )
+        .expect("reopen WAL state after block commit");
+        assert_eq!(reopened.storage.tip_height(), height_before);
+        assert_eq!(*reopened.balances.get(&owner_addr).unwrap_or(&0), bal_before);
+        assert!(reopened.utxo_index.contains_key(&owner_h160));
+        drop(reopened);
 
         cleanup(&wal);
     }

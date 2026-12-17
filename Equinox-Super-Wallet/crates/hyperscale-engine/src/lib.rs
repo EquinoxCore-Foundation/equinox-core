@@ -50,16 +50,23 @@ impl HyperscaleShardEngine {
             let shard_idx = Self::route_to_shard(op.user_id);
             shard_touched[shard_idx] = true;
 
+            let amt_signed = i128::try_from(op.amount_atomic)
+                .map_err(|_| "Operation amount exceeds signed i128 tracking range".to_string())?;
             if op.is_deposit {
-                self.shard_vault_reserves[shard_idx] =
-                    self.shard_vault_reserves[shard_idx].saturating_add(op.amount_atomic);
-                net_delta = net_delta.saturating_add(op.amount_atomic as i128);
+                self.shard_vault_reserves[shard_idx] = self.shard_vault_reserves[shard_idx]
+                    .checked_add(op.amount_atomic)
+                    .ok_or_else(|| format!("Shard #{} vault reserve overflow", shard_idx))?;
+                net_delta = net_delta
+                    .checked_add(amt_signed)
+                    .ok_or_else(|| "Batch net delta overflow".to_string())?;
             } else {
                 if self.shard_vault_reserves[shard_idx] < op.amount_atomic {
                     return Err(format!("Shard #{} liquidity protection triggered", shard_idx));
                 }
                 self.shard_vault_reserves[shard_idx] -= op.amount_atomic;
-                net_delta = net_delta.saturating_sub(op.amount_atomic as i128);
+                net_delta = net_delta
+                    .checked_sub(amt_signed)
+                    .ok_or_else(|| "Batch net delta underflow".to_string())?;
             }
 
             rolling_hash ^= op.user_id.wrapping_add(op.amount_atomic as u64);

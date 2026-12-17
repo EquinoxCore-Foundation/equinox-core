@@ -61,6 +61,10 @@ impl Mempool {
         self.pending.get(txid)
     }
 
+    pub fn has_spent_outpoint(&self, op: &OutPoint) -> bool {
+        self.spent_outpoints.contains(op)
+    }
+
     pub fn validate_and_insert(
         &mut self,
         tx: SignedTransaction,
@@ -88,9 +92,6 @@ impl Mempool {
         active_names: &HashMap<String, NameRecord>,
         session_tracker: &SessionSpendTracker,
     ) -> Result<([u8; 32], u128), String> {
-        if self.pending.len() >= self.max_txs {
-            return Err("Mempool is full".to_string());
-        }
         if tx.chain_id != expected_chain_id {
             return Err(format!(
                 "Chain ID mismatch: expected {}, got {}",
@@ -113,13 +114,13 @@ impl Mempool {
             return Err("Transaction already in mempool".to_string());
         }
 
-        let sighash = tx.sighash();
         let mut seen_in_tx = HashSet::with_capacity(tx.inputs.len());
         let mut total_in: u128 = 0;
         let mut spends = Vec::with_capacity(tx.inputs.len());
         let mut input_values = Vec::with_capacity(tx.inputs.len());
+        let mut input_script_hashes = Vec::with_capacity(tx.inputs.len());
 
-        for (idx, inp) in tx.inputs.iter().enumerate() {
+        for inp in &tx.inputs {
             let op = inp.outpoint();
             if !seen_in_tx.insert(op) {
                 return Err("Duplicate input inside transaction".to_string());
@@ -132,13 +133,12 @@ impl Mempool {
                 .get_utxo(&op)
                 .ok_or_else(|| "Referenced UTXO does not exist or already spent".to_string())?;
 
-            tx.verify_input_proof(idx, &sighash, utxo.script_hash160, next_height)?;
-
             total_in = total_in
                 .checked_add(utxo.value_atomic)
                 .ok_or_else(|| "Input value overflow".to_string())?;
             spends.push(op);
             input_values.push(utxo.value_atomic);
+            input_script_hashes.push(utxo.script_hash160);
         }
 
         let mut total_out: u128 = 0;
@@ -196,6 +196,12 @@ impl Mempool {
             ));
         }
 
+        // Verify cryptographic proofs only after cheap structural, UTXO, and fee checks pass.
+        let sighash = tx.sighash();
+        for (idx, &script_h160) in input_script_hashes.iter().enumerate() {
+            tx.verify_input_proof(idx, &sighash, script_h160, next_height)?;
+        }
+
         let session_spend = tx.session_spend_request(&input_values);
         if let Some((ref grant, net_spend)) = session_spend {
             let sid = grant.session_id();
@@ -213,6 +219,30 @@ impl Mempool {
                 }
             }
             staged_sessions.record_spend(grant, net_spend, next_height, expected_chain_id)?;
+        }
+
+        if self.pending.len() >= self.max_txs {
+            let lowest = self
+                .pending
+                .values()
+                .min_by(|a, b| {
+                    let cmp = a
+                        .fee_atomic
+                        .saturating_mul(b.encoded_bytes.max(1) as u128)
+                        .cmp(&b.fee_atomic.saturating_mul(a.encoded_bytes.max(1) as u128));
+                    cmp.then_with(|| a.fee_atomic.cmp(&b.fee_atomic))
+                        .then_with(|| b.txid.cmp(&a.txid))
+                })
+                .map(|e| (e.txid, e.fee_atomic, e.encoded_bytes.max(1)));
+            let Some((evict_txid, evict_fee, evict_bytes)) = lowest else {
+                return Err("Mempool is full".to_string());
+            };
+            let new_beats_lowest = fee_atomic.saturating_mul(evict_bytes as u128)
+                > evict_fee.saturating_mul(encoded_bytes.max(1) as u128);
+            if !new_beats_lowest {
+                return Err("Mempool is full (fee rate too low to evict lowest entry)".to_string());
+            }
+            self.remove_confirmed(&[evict_txid]);
         }
 
         for &op in &spends {
@@ -328,6 +358,60 @@ impl Mempool {
             .map(|(txid, _)| *txid)
             .collect();
         self.remove_confirmed(&to_remove);
+    }
+
+    /// Drains all pending entries in fee-rate priority order for revalidation.
+    pub fn drain_entries(&mut self) -> Vec<MempoolEntry> {
+        let mut list: Vec<MempoolEntry> = self.pending.drain().map(|(_, entry)| entry).collect();
+        self.spent_outpoints.clear();
+        self.pending_names.clear();
+        list.sort_by(|a, b| {
+            let a_rate = b.fee_atomic.saturating_mul(a.encoded_bytes.max(1) as u128);
+            let b_rate = a.fee_atomic.saturating_mul(b.encoded_bytes.max(1) as u128);
+            a_rate
+                .cmp(&b_rate)
+                .then_with(|| b.fee_atomic.cmp(&a.fee_atomic))
+                .then_with(|| a.txid.cmp(&b.txid))
+        });
+        list
+    }
+
+    /// Computes `(unconfirmed_incoming, unconfirmed_outgoing)` atomic amounts in the mempool for `h160`.
+    pub fn pending_balance_delta(
+        &self,
+        h160: &[u8; 20],
+        storage: &mut UtxoStorageEngine,
+    ) -> (u128, u128) {
+        let mut incoming: u128 = 0;
+        let mut outgoing: u128 = 0;
+
+        for entry in self.pending.values() {
+            let mut spent_by_addr: u128 = 0;
+            for op in &entry.spends {
+                if let Some(utxo) = storage.get_utxo(op) {
+                    if &utxo.script_hash160 == h160 {
+                        spent_by_addr = spent_by_addr.saturating_add(utxo.value_atomic);
+                    }
+                }
+            }
+
+            let mut received_by_addr: u128 = 0;
+            for out in &entry.tx.outputs {
+                if let OutputPayload::Lock(cond) = &out.payload {
+                    if &cond.script_hash160() == h160 {
+                        received_by_addr = received_by_addr.saturating_add(out.value_atomic);
+                    }
+                }
+            }
+
+            if spent_by_addr >= received_by_addr {
+                outgoing = outgoing.saturating_add(spent_by_addr - received_by_addr);
+            } else {
+                incoming = incoming.saturating_add(received_by_addr - spent_by_addr);
+            }
+        }
+
+        (incoming, outgoing)
     }
 }
 

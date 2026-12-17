@@ -729,7 +729,20 @@ impl ProductionVaultSessionManager {
         recovery_code: &str,
         current_unix: u64,
     ) -> Result<SessionTicket, VaultError> {
-        let decrypted_bytes = CryptoEngine::decrypt_keystore(&self.keystore, password)?;
+        if current_unix < self.locked_until_unix {
+            return Err(VaultError::AccountLocked(self.locked_until_unix));
+        }
+        if current_unix < self.backoff_until_unix {
+            return Err(VaultError::BackoffActive(self.backoff_until_unix));
+        }
+
+        let decrypted_bytes = match CryptoEngine::decrypt_keystore(&self.keystore, password) {
+            Ok(b) => b,
+            Err(e) => {
+                self.record_failure(current_unix);
+                return Err(e);
+            }
+        };
         let code_hash: [u8; 32] = Sha256::digest(recovery_code.trim().as_bytes()).into();
 
         if !self.recovery_code_hashes.remove(&code_hash) {
@@ -968,6 +981,12 @@ mod tests {
         assert_eq!(
             mgr.unlock_with_recovery_code(pass, &recovery_codes[0], now + 410),
             Err(VaultError::InvalidRecoveryCode)
+        );
+
+        // Repeated wrong recovery codes must trigger backoff & account lockout (no brute-force bypass)
+        assert_eq!(
+            mgr.unlock_with_recovery_code(pass, "BAD-CODE", now + 411),
+            Err(VaultError::BackoffActive(now + 410 + 2))
         );
     }
 }

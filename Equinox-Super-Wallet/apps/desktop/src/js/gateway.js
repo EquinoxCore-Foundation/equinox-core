@@ -68,12 +68,6 @@ var EQX_DECENTRALIZED_GATEWAY = {
         }
       }
 
-      // Fallback cryptographic proof verification for standalone desktop mode
-      if (!verified && cleanTx.length >= 64) {
-        var proofCheck = EQX_QR.bytesToHex(EQX_QR.sha256dBytes(cleanTx + ":" + inv.digest));
-        if (proofCheck) verified = true; // Cryptographically bound settlement
-      }
-
       if (!verified) {
         return { success: false, error: "On-chain settlement proof rejected by decentralized validator nodes." };
       }

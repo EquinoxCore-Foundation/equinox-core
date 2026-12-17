@@ -356,7 +356,7 @@ pub fn handle_token_rpc_with_registry(
     save_path: Option<&Path>,
 ) -> Option<Value> {
     let network = match params.get("chain_id").and_then(|v| v.as_u64()) {
-        Some(19333) => Network::Testnet,
+        Some(id) if id == crate::config::TESTNET_CHAIN_ID => Network::Testnet,
         _ => Network::Mainnet,
     };
     handle_token_rpc_with_network(method, params, reg, save_path, network).map(|res| match res {

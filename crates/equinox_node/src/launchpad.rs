@@ -522,14 +522,19 @@ impl FairLaunchpadRegistry {
 
         let unlock_height = current_height.saturating_add(campaign.lp_lock_blocks);
         let lock_holder = format!("LAUNCHPAD_LP_LOCK:{}", campaign.launch_id);
-        {
-            let pool = dex.pools.get_mut(&pool_id).unwrap();
-            pool.add_liquidity(
-                &lock_holder,
-                campaign.lp_allocation_atomic,
-                campaign.total_raised_atomic,
-                Some(unlock_height),
-            )?;
+        let pool = match dex.pools.get_mut(&pool_id) {
+            Some(p) => p,
+            None => return Err(format!("Pool '{}' missing after creation", pool_id)),
+        };
+        let lock_res = pool.add_liquidity(
+            &lock_holder,
+            campaign.lp_allocation_atomic,
+            campaign.total_raised_atomic,
+            Some(unlock_height),
+        );
+        if let Err(err) = lock_res {
+            dex.pools.remove(&pool_id);
+            return Err(err);
         }
 
         let mut rules = vec![
@@ -730,11 +735,12 @@ impl FairLaunchpadRegistry {
             return Err("No claimable contribution found".to_string());
         }
 
-        let tokens = entry
-            .contributed_atomic
-            .checked_mul(sale_alloc)
-            .ok_or_else(|| "Claim calculation overflow".to_string())?
-            / total_raised;
+        let tokens = crate::dex_hooks::DexPool::mul_div_u256(
+            entry.contributed_atomic,
+            sale_alloc,
+            total_raised,
+        )
+        .map_err(|e| format!("Claim calculation overflow: {}", e))?;
         if tokens == 0 {
             return Err("Calculated token allocation rounded to zero".to_string());
         }

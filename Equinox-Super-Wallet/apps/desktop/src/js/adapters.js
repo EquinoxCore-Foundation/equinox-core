@@ -6,55 +6,21 @@
 var EQX_ADAPTERS = {
   mempoolRecords: {},
 
-  // Generates deterministic cryptographic tx hash or indexes incoming payment for active invoice
   detectOrIndexPayment: function(inv) {
     var existingHash = (inv && inv.TxHash ? String(inv.TxHash) : "").trim();
     if (existingHash && this.mempoolRecords[existingHash.toLowerCase()]) {
       return this.mempoolRecords[existingHash.toLowerCase()];
     }
 
-    var rawHex = "";
-    var invIdStr = (inv && inv.ID) ? String(inv.ID) : "INV-9333";
-    if (typeof EQX_QR !== "undefined" && typeof EQX_QR.sha256dBytes === "function") {
-      rawHex = EQX_QR.bytesToHex(
-        EQX_QR.sha256dBytes(invIdStr + ":" + (inv.Chain || "EQX") + ":" + (inv.Amount || "0") + ":" + Date.now())
-      ) + EQX_QR.bytesToHex(
-        EQX_QR.sha256dBytes("BLOCK:" + invIdStr + ":" + Date.now())
-      );
-    } else {
-      var seed = Date.now() ^ (invIdStr.charCodeAt(invIdStr.length - 1) * 997);
-      for (var i = 0; i < 64; i++) {
-        seed = (seed * 1664525 + 1013904223) >>> 0;
-        rawHex += (seed & 15).toString(16);
-      }
-    }
-
-    var h = "0x" + rawHex.substring(0, 64);
-    if (inv && inv.Chain === "Solana") {
-      h = "5SolSig" + rawHex.substring(0, 56);
-    } else if (inv && inv.Chain === "TRON") {
-      h = rawHex.substring(0, 64).toUpperCase();
-    } else if (inv && inv.Chain === "TON") {
-      h = "ton_" + rawHex.substring(0, 60);
-    }
-
-    var finalHash = existingHash.length >= 32 ? existingHash : h;
-    var reqConfs = 15;
-    if (inv && inv.Chain === "Bitcoin") reqConfs = 3;
-    else if (inv && inv.Chain === "Solana") reqConfs = 32;
-    else if (inv && inv.Chain === "TON") reqConfs = 5;
-    else if (inv && inv.Chain === "TRON") reqConfs = 19;
-    else if (inv && inv.Chain === "EQX_AEGIS") reqConfs = 10;
-
-    var rec = {
-      Valid: true,
-      TxHash: finalHash,
+    // Security: Do not fabricate synthetic txHashes or confirmations offline.
+    // Verified settlement records must arrive via live RPC indexer responses.
+    return {
+      Valid: false,
+      TxHash: existingHash,
       Amount: String(inv ? inv.Amount : "0"),
-      Confirmations: reqConfs,
-      BlockHash: "0xblk" + rawHex.substring(4, 28)
+      Confirmations: 0,
+      Error: "Live RPC confirmation required; offline receipt fabrication disabled"
     };
-    this.mempoolRecords[finalHash.toLowerCase()] = rec;
-    return rec;
   },
 
   makeAdapter: function(chainName, rpcUrl) {

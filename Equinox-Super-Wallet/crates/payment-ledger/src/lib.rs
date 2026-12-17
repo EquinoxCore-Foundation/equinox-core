@@ -306,7 +306,9 @@ impl MultiChainReceiptVerifier {
 
         let block_height = Self::parse_hex_u64(&receipt.block_number_hex)?;
         let confirmations = if latest_chain_height >= block_height {
-            latest_chain_height - block_height + 1
+            latest_chain_height
+                .saturating_sub(block_height)
+                .saturating_add(1)
         } else {
             0
         };
@@ -362,7 +364,10 @@ impl MultiChainReceiptVerifier {
             if amount_atomic == 0 {
                 continue;
             }
-            let log_index = Self::parse_hex_u64(&log.log_index_hex)? as u32;
+            let log_index_u64 = Self::parse_hex_u64(&log.log_index_hex)?;
+            let log_index = u32::try_from(log_index_u64).map_err(|_| {
+                GatewayLedgerError::ValidationError("EVM log_index exceeds 32-bit bound".into())
+            })?;
 
             return Ok(VerifiedDepositEvent {
                 chain,
@@ -699,21 +704,28 @@ impl SqliteAcidPaymentLedger {
             }
         };
 
-        // 4. Only credit user ledger when status reaches FINALIZED
+        // 4. Only credit user ledger when status reaches FINALIZED (idempotent guard on event_id)
         if target_status == DepositStatus::Finalized {
-            tx.execute(
-                "INSERT INTO ledger_entries (
-                    event_id, user_id, chain, asset_symbol, direction, amount_atomic, created_at_unix
-                ) VALUES (?1, ?2, ?3, ?4, 'CREDIT', ?5, ?6)",
-                params![
-                    event_db_id,
-                    ev.user_id,
-                    chain_str,
-                    ev.asset_symbol,
-                    ev.amount_atomic.to_string(),
-                    ev.observed_at_unix
-                ],
+            let already_credited: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM ledger_entries WHERE event_id = ?1 AND direction = 'CREDIT'",
+                params![event_db_id],
+                |r| r.get(0),
             )?;
+            if already_credited == 0 {
+                tx.execute(
+                    "INSERT INTO ledger_entries (
+                        event_id, user_id, chain, asset_symbol, direction, amount_atomic, created_at_unix
+                    ) VALUES (?1, ?2, ?3, ?4, 'CREDIT', ?5, ?6)",
+                    params![
+                        event_db_id,
+                        ev.user_id,
+                        chain_str,
+                        ev.asset_symbol,
+                        ev.amount_atomic.to_string(),
+                        ev.observed_at_unix
+                    ],
+                )?;
+            }
         }
 
         tx.commit()?;

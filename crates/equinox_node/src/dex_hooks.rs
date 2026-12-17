@@ -629,6 +629,94 @@ impl DexPool {
         (hi, lo)
     }
 
+    /// Exact unsigned 256-bit / 128-bit division without precision loss or premature u128 overflow.
+    pub fn div_u256_by_u128(hi: u128, lo: u128, denom: u128) -> Result<u128, String> {
+        if denom == 0 {
+            return Err("Division by zero".to_string());
+        }
+        if hi == 0 {
+            return Ok(lo / denom);
+        }
+        if hi >= denom {
+            return Err("256-bit division quotient overflows u128".to_string());
+        }
+        let mut rem = hi;
+        let mut quot = 0u128;
+        for bit in (0..128).rev() {
+            let next_bit = (lo >> bit) & 1;
+            let carry = rem >> 127;
+            rem = (rem << 1) | next_bit;
+            quot <<= 1;
+            if carry != 0 || rem >= denom {
+                rem = rem.wrapping_sub(denom);
+                quot |= 1;
+            }
+        }
+        Ok(quot)
+    }
+
+    /// Computes `floor(a * b / denom)` using full 256-bit intermediate product.
+    pub fn mul_div_u256(a: u128, b: u128, denom: u128) -> Result<u128, String> {
+        let (hi, lo) = Self::mul_u128_wide(a, b);
+        Self::div_u256_by_u128(hi, lo, denom)
+    }
+
+    fn sub_u256(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
+        let (lo, borrow) = a.1.overflowing_sub(b.1);
+        let hi = a.0.wrapping_sub(b.0).wrapping_sub(u128::from(borrow));
+        (hi, lo)
+    }
+
+    fn shr_u256(v: (u128, u128), shift: u32) -> (u128, u128) {
+        if shift == 0 {
+            return v;
+        }
+        if shift >= 256 {
+            return (0, 0);
+        }
+        if shift >= 128 {
+            return (0, v.0 >> (shift - 128));
+        }
+        (v.0 >> shift, (v.1 >> shift) | (v.0 << (128 - shift)))
+    }
+
+    /// Computes `|p1 - p2| * 10_000 / p2` in 256-bit arithmetic so extreme reserve ratios
+    /// never truncate spot prices to zero and bypass price-impact circuit breakers.
+    pub fn ratio_bps_u256(p1: (u128, u128), p2: (u128, u128)) -> u64 {
+        if p2 == (0, 0) {
+            return 0;
+        }
+        let diff = if p1 >= p2 {
+            Self::sub_u256(p1, p2)
+        } else {
+            Self::sub_u256(p2, p1)
+        };
+        if diff == (0, 0) {
+            return 0;
+        }
+        let mut shift = if p2.0 > 0 {
+            128 - p2.0.leading_zeros()
+        } else {
+            0
+        };
+        let mut d_scaled = Self::shr_u256(diff, shift);
+        let mut p2_scaled = Self::shr_u256(p2, shift);
+        while p2_scaled.1 == 0 && shift > 0 {
+            shift -= 1;
+            d_scaled = Self::shr_u256(diff, shift);
+            p2_scaled = Self::shr_u256(p2, shift);
+        }
+        let p2_denom = p2_scaled.1.max(1);
+        if d_scaled.0 > 0 {
+            // Trade shifted price by > 2^128x — saturate to u64::MAX bps.
+            return u64::MAX;
+        }
+        match Self::mul_div_u256(d_scaled.1, BPS_DENOMINATOR, p2_denom) {
+            Ok(bps) => bps.min(u64::MAX as u128) as u64,
+            Err(_) => u64::MAX,
+        }
+    }
+
     pub fn spot_price_fp8(&self) -> u128 {
         if self.reserve_a == 0 {
             return 0;
@@ -672,14 +760,10 @@ impl DexPool {
             self.fee_config.last_spot_fp8 = self.spot_price_fp8();
             user_shares
         } else {
-            let shares_a = amount_a
-                .checked_mul(self.total_lp_shares)
-                .ok_or_else(|| "LP share calculation overflow on token_a".to_string())?
-                / self.reserve_a;
-            let shares_b = amount_b
-                .checked_mul(self.total_lp_shares)
-                .ok_or_else(|| "LP share calculation overflow on token_b".to_string())?
-                / self.reserve_b;
+            let shares_a = Self::mul_div_u256(amount_a, self.total_lp_shares, self.reserve_a)
+                .map_err(|e| format!("LP share calculation error on token_a: {}", e))?;
+            let shares_b = Self::mul_div_u256(amount_b, self.total_lp_shares, self.reserve_b)
+                .map_err(|e| format!("LP share calculation error on token_b: {}", e))?;
             let minted = shares_a.min(shares_b);
             if minted == 0 {
                 return Err("Deposit amounts too small to mint 1 LP share".to_string());
@@ -794,16 +878,14 @@ impl DexPool {
         let input_after_fee = amount_in
             .checked_mul(fee_multiplier)
             .ok_or_else(|| "Swap fee multiplication overflow".to_string())?;
-        let numerator = input_after_fee
-            .checked_mul(reserve_out)
-            .ok_or_else(|| "Swap numerator overflow".to_string())?;
         let denominator = reserve_in
             .checked_mul(BPS_DENOMINATOR)
             .ok_or_else(|| "Swap denominator overflow".to_string())?
             .checked_add(input_after_fee)
             .ok_or_else(|| "Swap denominator addition overflow".to_string())?;
 
-        let amount_out = numerator / denominator;
+        let amount_out = Self::mul_div_u256(input_after_fee, reserve_out, denominator)
+            .map_err(|e| format!("Swap constant-product calculation overflow: {}", e))?;
         if amount_out == 0 || amount_out >= reserve_out {
             return Err("Swap output is zero or drains entire reserve".to_string());
         }
@@ -818,10 +900,10 @@ impl DexPool {
         let drain_bps = (drain_lhs / reserve_out) as u64;
 
         // Exact 3-way split: 50% LP Reserve, 33.33% Builder, 16.67% Founder Treasury
-        let total_fee_atomic = amount_in.saturating_mul(fee_bps) / BPS_DENOMINATOR;
-        let lp_fee_atomic = total_fee_atomic.saturating_mul(SPLIT_LP_BPS) / BPS_DENOMINATOR;
+        let total_fee_atomic = Self::mul_div_u256(amount_in, fee_bps, BPS_DENOMINATOR)?;
+        let lp_fee_atomic = Self::mul_div_u256(total_fee_atomic, SPLIT_LP_BPS, BPS_DENOMINATOR)?;
         let builder_fee_atomic =
-            total_fee_atomic.saturating_mul(SPLIT_BUILDER_BPS) / BPS_DENOMINATOR;
+            Self::mul_div_u256(total_fee_atomic, SPLIT_BUILDER_BPS, BPS_DENOMINATOR)?;
         let founder_fee_atomic = total_fee_atomic
             .saturating_sub(lp_fee_atomic)
             .saturating_sub(builder_fee_atomic);
@@ -851,17 +933,15 @@ impl DexPool {
             )
         };
 
-        let spot_before = self.spot_price_fp8();
         let spot_after = if new_a > 0 {
-            new_b.saturating_mul(ATOMIC_UNITS_PER_EQX) / new_a
+            Self::mul_div_u256(new_b, ATOMIC_UNITS_PER_EQX, new_a).unwrap_or(u128::MAX)
         } else {
             0
         };
-        let price_impact_bps = if spot_before > 0 {
-            (spot_after.abs_diff(spot_before).saturating_mul(BPS_DENOMINATOR) / spot_before) as u64
-        } else {
-            0
-        };
+        let price_impact_bps = Self::ratio_bps_u256(
+            Self::mul_u128_wide(new_b, self.reserve_a),
+            Self::mul_u128_wide(self.reserve_b, new_a),
+        );
 
         Ok(SwapQuoteBreakdown {
             is_a_to_b,
@@ -1136,6 +1216,9 @@ impl TestnetDexEngine {
             )
         };
 
+        if self.hooks.contains_key(&hook_id) {
+            return Err(format!("Swap hook '{}' already exists", hook_id));
+        }
         let hook = SwapHook {
             hook_id: hook_id.clone(),
             name: clean_name.to_string(),
@@ -1295,7 +1378,14 @@ impl TestnetDexEngine {
                         }
                     }
                     HookRule::AddressDenylist { addresses } => {
-                        if !clean_trader.is_empty() && addresses.iter().any(|a| a == clean_trader) {
+                        if clean_trader.is_empty() {
+                            hook_err = Some(format!(
+                                "Hook '{}' requires trader address for denylist enforcement",
+                                hook.hook_id
+                            ));
+                            break;
+                        }
+                        if addresses.iter().any(|a| a == clean_trader) {
                             hook_err = Some(format!(
                                 "Hook '{}' denied address '{}'",
                                 hook.hook_id, clean_trader
@@ -1323,20 +1413,25 @@ impl TestnetDexEngine {
                         }
                     }
                     HookRule::CooldownBlocks { min_blocks } => {
-                        if !clean_trader.is_empty() {
-                            if let Some(&last_h) = self
-                                .trader_last_swap_height
-                                .get(&(pid.to_string(), clean_trader.to_string()))
-                            {
-                                if current_height < last_h.saturating_add(*min_blocks) {
-                                    hook_err = Some(format!(
-                                        "Hook '{}' cooldown active until block #{} (current #{})",
-                                        hook.hook_id,
-                                        last_h.saturating_add(*min_blocks),
-                                        current_height
-                                    ));
-                                    break;
-                                }
+                        if clean_trader.is_empty() {
+                            hook_err = Some(format!(
+                                "Hook '{}' requires trader address for cooldown enforcement",
+                                hook.hook_id
+                            ));
+                            break;
+                        }
+                        if let Some(&last_h) = self
+                            .trader_last_swap_height
+                            .get(&(pid.to_string(), clean_trader.to_string()))
+                        {
+                            if current_height < last_h.saturating_add(*min_blocks) {
+                                hook_err = Some(format!(
+                                    "Hook '{}' cooldown active until block #{} (current #{})",
+                                    hook.hook_id,
+                                    last_h.saturating_add(*min_blocks),
+                                    current_height
+                                ));
+                                break;
                             }
                         }
                     }
@@ -1469,6 +1564,8 @@ impl TestnetDexEngine {
                 }
 
                 if hook_err.is_none() {
+                    let remaining_fee_cap = quote.total_fee_atomic.saturating_sub(total_rebate_atomic);
+                    hook_rebate = hook_rebate.min(remaining_fee_cap);
                     total_rebate_atomic = total_rebate_atomic.saturating_add(hook_rebate);
                 }
                 if !triggered_hooks.contains(&hook.hook_id) {
@@ -1563,6 +1660,16 @@ impl TestnetDexEngine {
         current_timestamp: u64,
         mempool_pending_count: usize,
     ) -> Result<SwapSimulationResult, String> {
+        let pid_check = pool_id.trim();
+        if let (Some(override_bps), Some(pool)) = (fee_tier_override_bps, self.pools.get(pid_check))
+        {
+            if override_bps < pool.fee_config.base_fee_bps {
+                return Err(format!(
+                    "Caller fee_tier_bps ({}) cannot undercut pool base_fee_bps ({})",
+                    override_bps, pool.fee_config.base_fee_bps
+                ));
+            }
+        }
         let sim = self.simulate_swap_with_fee_tier(
             pool_id,
             input_token,

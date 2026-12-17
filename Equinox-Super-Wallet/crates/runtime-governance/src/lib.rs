@@ -460,9 +460,15 @@ impl ProtocolGovernanceEngine {
         }
 
         if approve {
-            prop.yes_stake_atomic += stake;
+            prop.yes_stake_atomic = prop
+                .yes_stake_atomic
+                .checked_add(stake)
+                .ok_or_else(|| RuntimeError::GovernanceError("Yes vote stake overflow".into()))?;
         } else {
-            prop.no_stake_atomic += stake;
+            prop.no_stake_atomic = prop
+                .no_stake_atomic
+                .checked_add(stake)
+                .ok_or_else(|| RuntimeError::GovernanceError("No vote stake overflow".into()))?;
         }
         Ok(())
     }
@@ -483,9 +489,12 @@ impl ProtocolGovernanceEngine {
             .ok_or_else(|| RuntimeError::GovernanceError("Proposal not found".into()))?;
 
         if prop.state == ProposalState::VotingActive {
-            let yes_bps = ((prop.yes_stake_atomic * 10_000) / total_network_stake) as u64;
+            let yes_num = prop.yes_stake_atomic.checked_mul(10_000).ok_or_else(|| {
+                RuntimeError::GovernanceError("Governance tally multiplication overflow".into())
+            })?;
+            let yes_bps = u64::try_from(yes_num / total_network_stake).unwrap_or(u64::MAX);
             if yes_bps >= GOVERNANCE_SUPERMAJORITY_BPS {
-                let act_h = current_height + prop.activation_delay_blocks;
+                let act_h = current_height.saturating_add(prop.activation_delay_blocks);
                 prop.state = ProposalState::ApprovedTimelocked {
                     activation_height: act_h,
                 };

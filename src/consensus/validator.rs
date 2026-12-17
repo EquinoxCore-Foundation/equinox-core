@@ -493,7 +493,7 @@ impl ConsensusValidator {
 
         let mut tx_in_sum: u64 = 0;
         let mut session_in_sum: u64 = 0;
-        let mut active_grant = None;
+        let mut active_grant: Option<crate::crypto::pq_shield::SessionKeyGrant> = None;
 
         for inp in &tx.inputs {
             let ki = inp.key_image();
@@ -510,7 +510,15 @@ impl ConsensusValidator {
                 .checked_add(prev_utxo.amount)
                 .ok_or_else(|| "Transaction input sum overflow".to_string())?;
             if let HybridProofV3::SessionSpend { grant, .. } = &inp.proof {
-                if active_grant.is_none() {
+                let sid = grant.session_id();
+                if let Some(ref existing) = active_grant {
+                    if existing.session_id() != sid {
+                        return Err(
+                            "Multiple distinct SessionKeyGrants in one tx are not permitted"
+                                .to_string(),
+                        );
+                    }
+                } else {
                     active_grant = Some(grant.clone());
                 }
                 session_in_sum = session_in_sum.saturating_add(prev_utxo.amount);
@@ -1108,7 +1116,7 @@ mod tests {
 
         // Expired height (>= expires_at_height) -> rejected
         let ok_tx = HybridTransactionV3::sign_session(
-            grant,
+            grant.clone(),
             &agent,
             &agent_pq,
             CHAIN_ID,
@@ -1133,7 +1141,7 @@ mod tests {
         .is_err());
 
         // Valid height (< expires_at_height) and within daily cap succeeds
-        assert!(ConsensusValidator::apply_v3_hybrid_transaction(
+        let ok_res = ConsensusValidator::apply_v3_hybrid_transaction(
             &ok_tx,
             2,
             &mut utxo_set,
@@ -1141,7 +1149,38 @@ mod tests {
             &mut sessions,
             gen_out.new_total_supply_atomic,
             None,
-        )
-        .is_ok());
+        );
+        assert!(ok_res.is_ok());
+
+        // Regression 1: Spend on Day 1 followed by non-monotonic eval_height on Day 0 must fail
+        sessions
+            .record_spend(&grant, 100, BLOCKS_PER_DAY, CHAIN_ID)
+            .expect("Day 1 spend");
+        assert!(sessions
+            .record_spend(&grant, 0, 0, CHAIN_ID)
+            .is_err());
+
+        // Regression 2: Swapping ML-DSA-44 key in SessionSpend without agent re-signing must fail
+        let mut tampered_tx = ok_tx.clone();
+        let rogue_pq = MlDsa44KeyPair::generate().unwrap();
+        let rogue_sig = rogue_pq
+            .sign_domain(
+                b"EQX_MAINNET_TX_SIGNING_V3",
+                &HybridTransactionV3::session_spend_binding_payload(
+                    &tampered_tx.signing_message(),
+                    rogue_pq.public_key_bytes(),
+                ),
+            )
+            .unwrap();
+        if let crate::primitives::transaction::HybridProofV3::SessionSpend {
+            ref mut mldsa44_pubkey,
+            ref mut mldsa44_signature,
+            ..
+        } = tampered_tx.inputs[0].proof
+        {
+            *mldsa44_pubkey = rogue_pq.public_key_bytes().to_vec();
+            *mldsa44_signature = rogue_sig;
+        }
+        assert!(tampered_tx.verify_signatures_for_chain(CHAIN_ID).is_err());
     }
 }

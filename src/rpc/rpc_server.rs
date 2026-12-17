@@ -1450,7 +1450,10 @@ Connection: close\r\n\r\n{}",
                 if amount_atomic == 0 {
                     return JsonRpcResponse::error(req_id, -32602, "amount_atomic must be > 0");
                 }
-                let nonce = map.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+                let nonce = map.get("nonce").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if nonce.is_empty() {
+                    return JsonRpcResponse::error(req_id, -32602, "x402 payment requires a non-empty replay protection nonce");
+                }
                 let resource = map.get("resource").and_then(|v| v.as_str()).unwrap_or("");
                 let sig_hex = map.get("agent_signature").and_then(|v| v.as_str()).unwrap_or("");
                 let Ok(sig_vec) = hex::decode(sig_hex.trim().trim_start_matches("0x")) else {
@@ -1465,7 +1468,7 @@ Connection: close\r\n\r\n{}",
                 if !verify_x402_agent_payment(&rec.grant.agent_pubkey, active_chain_id, &sid, recipient, amount_atomic, nonce, resource, &sig_arr) {
                     return JsonRpcResponse::error(req_id, -32010, "Invalid x402 agent signature");
                 }
-                if !nonce.is_empty() {
+                {
                     let mut nbuf = sid.to_vec();
                     nbuf.extend_from_slice(nonce.as_bytes());
                     let nkey = sha256d_tagged(b"EQX_X402_NONCE_V1", &nbuf);

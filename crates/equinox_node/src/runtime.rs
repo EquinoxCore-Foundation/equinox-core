@@ -1,17 +1,18 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::OpenOptions;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use equinox_consensus::{
-    calculate_block_subsidy, validate_block_timestamp, AsertConfig, BftFinalityGuard, U256,
-    ATOMIC_UNITS_PER_EQX, CHAIN_ID_MAINNET, CHAIN_ID_TESTNET as CONSENSUS_CHAIN_ID_TESTNET,
-    GENESIS_PREMINE_ATOMIC, MAX_SUPPLY_ATOMIC, MEDIAN_TIME_PAST_WINDOW,
+    calculate_block_subsidy, compute_median_time_past, validate_block_timestamp, AsertConfig,
+    BftFinalityGuard, U256, ATOMIC_UNITS_PER_EQX, CHAIN_ID_MAINNET,
+    CHAIN_ID_TESTNET as CONSENSUS_CHAIN_ID_TESTNET, GENESIS_PREMINE_ATOMIC, MAX_SUPPLY_ATOMIC,
+    MEDIAN_TIME_PAST_WINDOW,
 };
 use equinox_crypto::address::{
     decode_and_verify_address_for_network, encode_address_for_network, encode_from_hash160,
@@ -95,9 +96,11 @@ pub struct BlockSummary {
     pub tx_count: u32,
 }
 
+const PEER_BROADCAST_QUEUE_CAP: usize = 256;
+
 pub struct PeerBroadcaster {
     next_id: Mutex<u64>,
-    peers: Mutex<Vec<(u64, Sender<WireMessage>)>>,
+    peers: Mutex<Vec<(u64, SyncSender<WireMessage>)>>,
 }
 
 impl PeerBroadcaster {
@@ -109,7 +112,7 @@ impl PeerBroadcaster {
     }
 
     pub fn register(&self) -> (u64, Receiver<WireMessage>) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(PEER_BROADCAST_QUEUE_CAP);
         let mut id_guard = self.next_id.lock().unwrap();
         let id = *id_guard;
         *id_guard = id_guard.saturating_add(1);
@@ -129,7 +132,10 @@ impl PeerBroadcaster {
             if Some(*pid) == exclude_peer {
                 return true;
             }
-            tx.send(msg.clone()).is_ok()
+            match tx.try_send(msg.clone()) {
+                Ok(()) | Err(TrySendError::Full(_)) => true,
+                Err(TrySendError::Disconnected(_)) => false,
+            }
         });
     }
 }
@@ -160,13 +166,18 @@ pub struct NodeState {
     pub document_proofs: HashMap<[u8; 32], DocumentProofRecord>,
     pub blocks_by_height: BTreeMap<u64, FullBlock>,
     pub blocks_path: PathBuf,
+    pub sessions_path: PathBuf,
+    pub faucet_path: PathBuf,
     pub recent_blocks: Vec<BlockSummary>,
     pub faucet_nonce: u64,
     pub faucet_minted_atomic: u128,
+    pub faucet_records: Vec<(OutPoint, UtxoEntry)>,
     pub dex: TestnetDexEngine,
     pub launchpad: FairLaunchpadRegistry,
     pub session_tracker: SessionSpendTracker,
+    pub x402_session_tracker: SessionSpendTracker,
     pub x402_spent_nonces: HashSet<[u8; 32]>,
+    pub auto_sealer_enabled: bool,
 }
 
 pub type SharedNode = Arc<Mutex<NodeState>>;
@@ -267,6 +278,66 @@ fn append_saved_block(path: &Path, blk: &FullBlock) -> Result<(), String> {
     Ok(())
 }
 
+/// Atomically writes `data` to `path` via write-temp + fsync + rename so crash/power loss never leaves partial state.
+fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = File::create(&tmp)
+            .map_err(|e| format!("Failed to create temp file {}: {}", tmp.display(), e))?;
+        f.write_all(data)
+            .map_err(|e| format!("Failed to write temp file {}: {}", tmp.display(), e))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed to fsync temp file {}: {}", tmp.display(), e))?;
+    }
+    fs::rename(&tmp, path)
+        .map_err(|e| format!("Failed to rename {} -> {}: {}", tmp.display(), path.display(), e))?;
+    Ok(())
+}
+
+fn encode_faucet_records(records: &[(OutPoint, UtxoEntry)]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(12 + records.len() * 81);
+    buf.extend_from_slice(b"EQXFAUC1");
+    buf.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    for (op, entry) in records {
+        op.encode(&mut buf);
+        entry.encode(&mut buf);
+    }
+    let crc = crc32fast::hash(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+fn load_faucet_records(path: &Path) -> Vec<(OutPoint, UtxoEntry)> {
+    let Ok(raw) = fs::read(path) else {
+        return Vec::new();
+    };
+    if raw.len() < 16 {
+        return Vec::new();
+    }
+    let body = &raw[..raw.len() - 4];
+    let stored_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
+    if crc32fast::hash(body) != stored_crc || &body[0..8] != b"EQXFAUC1" {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+    let mut rest = &body[12..];
+    if rest.len() != count.saturating_mul(81) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Ok((op, n1)) = OutPoint::decode(rest) else {
+            return Vec::new();
+        };
+        let Ok((entry, n2)) = UtxoEntry::decode(n1) else {
+            return Vec::new();
+        };
+        out.push((op, entry));
+        rest = n2;
+    }
+    out
+}
+
 impl NodeState {
     pub fn bootstrap(
         mode: NetworkMode,
@@ -286,22 +357,26 @@ impl NodeState {
 
         let wal_ref = wal_path.as_ref();
         let blocks_path = wal_ref.with_extension("blocks");
-        let mut storage = UtxoStorageEngine::open(wal_ref, 50_000, mode == NetworkMode::Mainnet)
-            .map_err(|e| format!("Failed to open WAL storage: {:?}", e))?;
+        let sessions_path = wal_ref.with_extension("sessions");
+        let faucet_path = wal_ref.with_extension("faucet");
+        let saved_faucet = if mode == NetworkMode::Testnet {
+            load_faucet_records(&faucet_path)
+        } else {
+            Vec::new()
+        };
+        let mut storage = UtxoStorageEngine::open_with_seed_utxos(
+            wal_ref,
+            50_000,
+            mode == NetworkMode::Mainnet,
+            &saved_faucet,
+        )
+        .map_err(|e| format!("Failed to open WAL storage: {:?}", e))?;
 
-        let mut utxo_index: HashMap<[u8; 20], Vec<(OutPoint, u128)>> = HashMap::new();
-        if storage.utxo_count() == 0 {
+        let is_uninitialized_chain = storage.tip_hash() == [0u8; 32] && storage.utxo_count() == 0;
+        if is_uninitialized_chain {
             storage
                 .apply_block_batch(&genesis.write_batch)
                 .map_err(|e| format!("Failed to commit Genesis Block #0: {:?}", e))?;
-        }
-        for (op, entry) in &genesis.write_batch.creates {
-            if storage.get_utxo(op).is_some() {
-                utxo_index
-                    .entry(entry.script_hash160)
-                    .or_default()
-                    .push((*op, entry.value_atomic));
-            }
         }
 
         let (miner_address, miner_h160) = match custom_miner_addr {
@@ -336,22 +411,63 @@ impl NodeState {
             .map_err(|_| "Invalid DAO treasury address".to_string())?;
 
         let mut balances = HashMap::new();
-        balances.insert(spec.founder_address.clone(), FOUNDER_VAULT_ATOMIC);
-        balances.insert(spec.liquidity_address.clone(), LIQUIDITY_VAULT_ATOMIC);
-        balances.insert(spec.developer_address.clone(), DEVELOPER_VAULT_ATOMIC);
-        balances.insert(spec.marketing_address.clone(), MARKETING_VAULT_ATOMIC);
+        let mut utxo_index: HashMap<[u8; 20], Vec<(OutPoint, u128)>> = HashMap::new();
+        let tip_h = storage.tip_height();
+        if tip_h == 0 {
+            for (op, entry) in &genesis.write_batch.creates {
+                if storage.get_utxo(op).is_some() {
+                    utxo_index
+                        .entry(entry.script_hash160)
+                        .or_default()
+                        .push((*op, entry.value_atomic));
+                }
+            }
+            balances.insert(spec.founder_address.clone(), FOUNDER_VAULT_ATOMIC);
+            balances.insert(spec.liquidity_address.clone(), LIQUIDITY_VAULT_ATOMIC);
+            balances.insert(spec.developer_address.clone(), DEVELOPER_VAULT_ATOMIC);
+            balances.insert(spec.marketing_address.clone(), MARKETING_VAULT_ATOMIC);
+        } else {
+            // Rebuild authoritative utxo_index and balances from WAL-recovered UTXO set on restart.
+            for (op, entry) in storage.utxos() {
+                utxo_index
+                    .entry(entry.script_hash160)
+                    .or_default()
+                    .push((*op, entry.value_atomic));
+                let addr = match mode {
+                    NetworkMode::Testnet => encode_from_hash160(&entry.script_hash160),
+                    NetworkMode::Mainnet => encode_from_hash160_for_network(
+                        &entry.script_hash160,
+                        AddressNetwork::Mainnet,
+                    ),
+                };
+                *balances.entry(addr).or_insert(0) += entry.value_atomic;
+            }
+        }
         balances.entry(miner_address.clone()).or_insert(0);
 
         let mut asert = AsertConfig::default();
-        #[cfg(test)]
-        let initial_target = U256([u64::MAX, u64::MAX, u64::MAX, 0x3FFF_FFFF_FFFF_FFFF]);
-        #[cfg(not(test))]
-        let initial_target = U256([u64::MAX, u64::MAX, u64::MAX, 0x01FF_FFFF_FFFF_FFFF]);
         asert.max_target = U256([u64::MAX, u64::MAX, u64::MAX, 0x3FFF_FFFF_FFFF_FFFF]);
+        let initial_target = if mode == NetworkMode::Testnet {
+            // Keep Testnet PoW lightweight and difficulty-bounded so Render free-tier Auto-Sealer stays responsive.
+            asert.min_target = U256([u64::MAX, u64::MAX, u64::MAX, 0x07FF_FFFF_FFFF_FFFF]);
+            U256([u64::MAX, u64::MAX, u64::MAX, 0x3FFF_FFFF_FFFF_FFFF])
+        } else {
+            #[cfg(test)]
+            {
+                U256([u64::MAX, u64::MAX, u64::MAX, 0x3FFF_FFFF_FFFF_FFFF])
+            }
+            #[cfg(not(test))]
+            {
+                U256([u64::MAX, u64::MAX, u64::MAX, 0x01FF_FFFF_FFFF_FFFF])
+            }
+        };
 
         let node_key = NodeStaticKey::generate().map_err(|_| "Noise keygen failed".to_string())?;
-        let tip_h = storage.tip_height();
         let tip_hash = storage.tip_hash();
+        let saved_sessions = fs::read(&sessions_path)
+            .ok()
+            .and_then(|raw| SessionSpendTracker::decode_bytes(&raw).ok())
+            .unwrap_or_default();
 
         let genesis_summary = BlockSummary {
             height: 0,
@@ -389,9 +505,12 @@ impl NodeState {
             document_proofs: HashMap::new(),
             blocks_by_height: BTreeMap::new(),
             blocks_path: blocks_path.clone(),
+            sessions_path,
+            faucet_path,
             recent_blocks: vec![genesis_summary],
-            faucet_nonce: 0,
+            faucet_nonce: saved_faucet.len() as u64,
             faucet_minted_atomic: 0,
+            faucet_records: saved_faucet,
             dex: if mode == NetworkMode::Testnet {
                 TestnetDexEngine::new_with_testnet_defaults(
                     spec.developer_address.clone(),
@@ -401,14 +520,52 @@ impl NodeState {
                 TestnetDexEngine::new_empty()
             },
             launchpad: FairLaunchpadRegistry::new(),
-            session_tracker: SessionSpendTracker::new(),
+            session_tracker: saved_sessions,
+            x402_session_tracker: SessionSpendTracker::new(),
             x402_spent_nonces: HashSet::new(),
+            auto_sealer_enabled: false,
         };
 
         if tip_h > 0 {
+            let mut replayed_h = 0u64;
             for blk in load_saved_blocks(&blocks_path) {
                 if blk.height > 0 && blk.height <= tip_h {
+                    if blk.height != replayed_h + 1 {
+                        return Err(format!(
+                            "Corrupt block store sequence: expected block #{}, found #{}",
+                            replayed_h + 1,
+                            blk.height
+                        ));
+                    }
+                    replayed_h = blk.height;
                     state.replay_loaded_block_metadata(blk);
+                }
+            }
+            if replayed_h != tip_h {
+                return Err(format!(
+                    "Block store height ({}) behind WAL tip ({}); refusing diverged startup",
+                    replayed_h, tip_h
+                ));
+            }
+            if mode == NetworkMode::Testnet && !state.faucet_records.is_empty() {
+                for (_, entry) in &state.faucet_records {
+                    state.faucet_minted_atomic =
+                        state.faucet_minted_atomic.saturating_add(entry.value_atomic);
+                }
+            }
+        } else if mode == NetworkMode::Testnet && !state.faucet_records.is_empty() {
+            let records = state.faucet_records.clone();
+            for (op, entry) in records {
+                state.faucet_minted_atomic =
+                    state.faucet_minted_atomic.saturating_add(entry.value_atomic);
+                if state.storage.get_utxo(&op).is_some() {
+                    state
+                        .utxo_index
+                        .entry(entry.script_hash160)
+                        .or_default()
+                        .push((op, entry.value_atomic));
+                    let addr = state.format_address(&entry.script_hash160);
+                    *state.balances.entry(addr).or_insert(0) += entry.value_atomic;
                 }
             }
         }
@@ -509,6 +666,39 @@ impl NodeState {
             &self.name_registry,
             &self.session_tracker,
         )
+    }
+
+    /// Computes a consensus-valid block timestamp strictly above MTP-11 without drifting into the future on bursts.
+    pub fn next_valid_block_timestamp(&self) -> u64 {
+        let mut recent_timestamps: Vec<u64> = self
+            .recent_blocks
+            .iter()
+            .rev()
+            .take(MEDIAN_TIME_PAST_WINDOW)
+            .map(|b| b.timestamp)
+            .collect();
+        recent_timestamps.reverse();
+        let mtp = compute_median_time_past(&recent_timestamps);
+        now_secs().max(mtp.saturating_add(1))
+    }
+
+    /// Revalidates pending mempool entries against current chain tip state, dropping stale/invalid txs.
+    pub fn prune_invalid_mempool_txs(&mut self) -> usize {
+        let entries = self.mempool.drain_entries();
+        let before = entries.len();
+        let chain_id = self.mode.chain_id();
+        let next_height = self.storage.tip_height().saturating_add(1);
+        for entry in entries {
+            let _ = self.mempool.validate_and_insert_with_sessions(
+                entry.tx,
+                &mut self.storage,
+                chain_id,
+                next_height,
+                &self.name_registry,
+                &self.session_tracker,
+            );
+        }
+        before.saturating_sub(self.mempool.len())
     }
 
     pub fn resolve_name(&self, query: &str) -> Result<Option<&NameRecord>, String> {
@@ -743,11 +933,11 @@ impl NodeState {
 
         let split = calculate_block_subsidy(self.already_mined_atomic)
             .map_err(|e| format!("Subsidy calculation error: {:?}", e))?;
-        let projected_supply = self
-            .circulating_supply_atomic()
-            .checked_add(split.total_subsidy)
+        let projected_onchain_supply = GENESIS_PREMINE_ATOMIC
+            .checked_add(self.already_mined_atomic)
+            .and_then(|v| v.checked_add(split.total_subsidy))
             .ok_or_else(|| "Supply calculation overflow".to_string())?;
-        if projected_supply > MAX_SUPPLY_ATOMIC {
+        if projected_onchain_supply > MAX_SUPPLY_ATOMIC {
             return Err("Block subsidy violates 21,000,000 EQX hard supply cap".to_string());
         }
 
@@ -851,8 +1041,12 @@ impl NodeState {
             }
         }
 
-        let _ = append_saved_block(&self.blocks_path, &block);
+        append_saved_block(&self.blocks_path, &block)?;
         self.blocks_by_height.insert(block.height, block.clone());
+        if !self.session_tracker.grants.is_empty() {
+            atomic_write_file(&self.sessions_path, &self.session_tracker.encode_bytes())?;
+        }
+        self.prune_invalid_mempool_txs();
 
         let summary = BlockSummary {
             height: block.height,
@@ -894,6 +1088,10 @@ impl NodeState {
         self.balances.get(&canonical).copied().unwrap_or(0)
     }
 
+    pub fn pending_balance_for_hash160(&mut self, h160: &[u8; 20]) -> (u128, u128) {
+        self.mempool.pending_balance_delta(h160, &mut self.storage)
+    }
+
     pub fn faucet_mint(
         &mut self,
         recipient_addr: &str,
@@ -917,6 +1115,7 @@ impl NodeState {
         h.update(b"EQX_TESTNET_FAUCET_UTXO_V1");
         h.update(&self.mode.chain_id().to_le_bytes());
         h.update(&self.faucet_nonce.to_le_bytes());
+        h.update(&now_millis().to_le_bytes());
         h.update(canonical.as_bytes());
         let txid: [u8; 32] = h.finalize().into();
 
@@ -927,9 +1126,13 @@ impl NodeState {
             height: self.storage.tip_height(),
             is_coinbase: false,
         };
+        let mut next_records = self.faucet_records.clone();
+        next_records.push((op, entry));
+        atomic_write_file(&self.faucet_path, &encode_faucet_records(&next_records))?;
         self.storage
             .insert_testnet_faucet_utxo(op, entry)
             .map_err(|e| format!("Failed to mint faucet UTXO: {:?}", e))?;
+        self.faucet_records = next_records;
         self.utxo_index
             .entry(h160)
             .or_default()

@@ -123,23 +123,47 @@ class EquinoxNetworkConfig {
     );
   }
 
+  static bool _isLoopbackHost(String host) {
+    final lower = host.trim().toLowerCase();
+    return lower == 'localhost' ||
+        lower == '127.0.0.1' ||
+        lower == '10.0.2.2' ||
+        lower == '::1' ||
+        lower == '[::1]';
+  }
+
   static String normalizeRpcUrl(String? raw, {required String fallback}) {
     final trimmed = (raw ?? '').trim().replaceAll(RegExp(r'/+$'), '');
-    if (trimmed.isEmpty || trimmed.contains(' ')) {
+    if (trimmed.isEmpty || trimmed.contains(' ') || trimmed.contains('@')) {
       return fallback;
     }
-    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    if (trimmed.startsWith('https://')) {
       return trimmed;
+    }
+    if (trimmed.startsWith('http://')) {
+      final parsed = Uri.tryParse(trimmed);
+      if (parsed == null || parsed.host.isEmpty) {
+        return fallback;
+      }
+      if (_isLoopbackHost(parsed.host)) {
+        return trimmed;
+      }
+      // Enforce HTTPS/TLS for all remote non-loopback RPC endpoints.
+      return parsed.replace(scheme: 'https').toString();
     }
     final fallbackUri = Uri.tryParse(fallback);
     final fallbackPort =
         (fallbackUri != null && fallbackUri.hasPort) ? fallbackUri.port : 19333;
     if (trimmed.contains(':')) {
-      return 'http://$trimmed';
+      final parsed = Uri.tryParse('http://$trimmed');
+      if (parsed != null && _isLoopbackHost(parsed.host)) {
+        return 'http://$trimmed';
+      }
+      return 'https://$trimmed';
     }
-    final isLocalHost = trimmed == 'localhost' ||
+    final isLocalHost = _isLoopbackHost(trimmed) ||
         RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(trimmed);
-    if (!isLocalHost && fallbackUri?.scheme == 'https') {
+    if (!isLocalHost || fallbackUri?.scheme == 'https') {
       return 'https://$trimmed';
     }
     return 'http://$trimmed:$fallbackPort';

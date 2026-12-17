@@ -622,13 +622,21 @@ impl OnChainDexRouter {
             ));
         }
 
-        // 0.30% LP Fee (997 / 1000)
-        let lp_fee = (amount_in * 3) / 1000;
-        let amount_in_with_fee = amount_in.saturating_mul(997);
-        let numerator = amount_in_with_fee.saturating_mul(reserve_out);
+        // 0.30% LP Fee (997 / 1000) computed with overflow-safe checked arithmetic
+        let lp_fee = amount_in
+            .checked_mul(3)
+            .ok_or_else(|| ExecutionError::InvalidTransactionParams("LP fee overflow".into()))?
+            / 1000;
+        let amount_in_with_fee = amount_in
+            .checked_mul(997)
+            .ok_or_else(|| ExecutionError::InvalidTransactionParams("Swap fee overflow".into()))?;
+        let numerator = amount_in_with_fee
+            .checked_mul(reserve_out)
+            .ok_or_else(|| ExecutionError::InvalidTransactionParams("Swap numerator overflow".into()))?;
         let denominator = reserve_in
-            .saturating_mul(1000)
-            .saturating_add(amount_in_with_fee);
+            .checked_mul(1000)
+            .and_then(|d| d.checked_add(amount_in_with_fee))
+            .ok_or_else(|| ExecutionError::InvalidTransactionParams("Swap denominator overflow".into()))?;
         let amount_out = numerator / denominator;
 
         if amount_out < min_amount_out {
@@ -639,7 +647,11 @@ impl OnChainDexRouter {
         }
 
         // Price Impact in Basis Points
-        let impact_bps = ((amount_in_with_fee * 10_000) / denominator) as u64;
+        let impact_raw = amount_in_with_fee
+            .checked_mul(10_000)
+            .ok_or_else(|| ExecutionError::InvalidTransactionParams("Impact overflow".into()))?
+            / denominator;
+        let impact_bps = u64::try_from(impact_raw).unwrap_or(u64::MAX);
         if impact_bps > max_price_impact_bps {
             return Err(ExecutionError::PriceImpactTooHigh {
                 impact_bps,
@@ -648,9 +660,16 @@ impl OnChainDexRouter {
         }
 
         // TWAP Oracle Price Protection
-        let exec_price_1e6 = (amount_out.saturating_mul(1_000_000)) / amount_in;
+        let exec_price_1e6 = amount_out
+            .checked_mul(1_000_000)
+            .ok_or_else(|| ExecutionError::InvalidTransactionParams("Oracle price overflow".into()))?
+            / amount_in;
         let diff = exec_price_1e6.abs_diff(twap_oracle_price_scaled_1e6);
-        let dev_bps = ((diff * 10_000) / twap_oracle_price_scaled_1e6.max(1)) as u64;
+        let dev_raw = diff
+            .checked_mul(10_000)
+            .ok_or_else(|| ExecutionError::InvalidTransactionParams("Oracle deviation overflow".into()))?
+            / twap_oracle_price_scaled_1e6.max(1);
+        let dev_bps = u64::try_from(dev_raw).unwrap_or(u64::MAX);
         if dev_bps > max_oracle_deviation_bps {
             return Err(ExecutionError::OracleDeviationExceeded {
                 dev_bps,
@@ -659,10 +678,18 @@ impl OnChainDexRouter {
         }
 
         // Verify AMM Constant-Product Invariant: k_after >= k_before
-        let k_before = reserve_in.saturating_mul(reserve_out);
-        let new_reserve_in = reserve_in.saturating_add(amount_in);
-        let new_reserve_out = reserve_out.saturating_sub(amount_out);
-        let k_after = new_reserve_in.saturating_mul(new_reserve_out);
+        let k_before = reserve_in
+            .checked_mul(reserve_out)
+            .ok_or_else(|| ExecutionError::InvalidTransactionParams("k_before overflow".into()))?;
+        let new_reserve_in = reserve_in
+            .checked_add(amount_in)
+            .ok_or_else(|| ExecutionError::InvalidTransactionParams("reserve_in overflow".into()))?;
+        let new_reserve_out = reserve_out
+            .checked_sub(amount_out)
+            .ok_or_else(|| ExecutionError::AmmInvariantViolated)?;
+        let k_after = new_reserve_in
+            .checked_mul(new_reserve_out)
+            .ok_or_else(|| ExecutionError::InvalidTransactionParams("k_after overflow".into()))?;
         if k_after < k_before {
             return Err(ExecutionError::AmmInvariantViolated);
         }
@@ -779,7 +806,9 @@ impl AtomicOrderBook {
             ));
         }
 
-        let max_quote_needed = base_qty_atomic.saturating_mul(price_quote_per_base as u128);
+        let max_quote_needed = base_qty_atomic
+            .checked_mul(price_quote_per_base as u128)
+            .ok_or_else(|| ExecutionError::OrderBookError("Order quote notional overflow".into()))?;
         {
             let acct = self
                 .accounts
@@ -836,13 +865,22 @@ impl AtomicOrderBook {
                             let fill_base = incoming
                                 .remaining_base_atomic
                                 .min(maker.remaining_base_atomic);
-                            let gross_quote = fill_base * (ask_p as u128);
-                            let reserved_at_limit =
-                                fill_base * (incoming.price_quote_per_base as u128);
-                            let price_improvement_refund = reserved_at_limit - gross_quote;
+                            let gross_quote = fill_base
+                                .checked_mul(ask_p as u128)
+                                .ok_or_else(|| ExecutionError::OrderBookError("Fill notional overflow".into()))?;
+                            let reserved_at_limit = fill_base
+                                .checked_mul(incoming.price_quote_per_base as u128)
+                                .ok_or_else(|| ExecutionError::OrderBookError("Reserved notional overflow".into()))?;
+                            let price_improvement_refund = reserved_at_limit.saturating_sub(gross_quote);
 
-                            let maker_fee = (gross_quote * (self.maker_fee_bps as u128)) / 10_000;
-                            let taker_fee = (gross_quote * (self.taker_fee_bps as u128)) / 10_000;
+                            let maker_fee = gross_quote
+                                .checked_mul(self.maker_fee_bps as u128)
+                                .ok_or_else(|| ExecutionError::OrderBookError("Maker fee overflow".into()))?
+                                / 10_000;
+                            let taker_fee = gross_quote
+                                .checked_mul(self.taker_fee_bps as u128)
+                                .ok_or_else(|| ExecutionError::OrderBookError("Taker fee overflow".into()))?
+                                / 10_000;
                             self.exchange_fee_treasury_quote += maker_fee + taker_fee;
 
                             {
@@ -905,9 +943,17 @@ impl AtomicOrderBook {
                             let fill_base = incoming
                                 .remaining_base_atomic
                                 .min(maker.remaining_base_atomic);
-                            let gross_quote = fill_base * (bid_p as u128);
-                            let maker_fee = (gross_quote * (self.maker_fee_bps as u128)) / 10_000;
-                            let taker_fee = (gross_quote * (self.taker_fee_bps as u128)) / 10_000;
+                            let gross_quote = fill_base
+                                .checked_mul(bid_p as u128)
+                                .ok_or_else(|| ExecutionError::OrderBookError("Fill notional overflow".into()))?;
+                            let maker_fee = gross_quote
+                                .checked_mul(self.maker_fee_bps as u128)
+                                .ok_or_else(|| ExecutionError::OrderBookError("Maker fee overflow".into()))?
+                                / 10_000;
+                            let taker_fee = gross_quote
+                                .checked_mul(self.taker_fee_bps as u128)
+                                .ok_or_else(|| ExecutionError::OrderBookError("Taker fee overflow".into()))?
+                                / 10_000;
                             self.exchange_fee_treasury_quote += maker_fee + taker_fee;
 
                             {
@@ -1104,9 +1150,28 @@ impl RpcSecurityGuard {
     /// রিমোট RPC এন্ডপয়েন্টের জন্য বাধ্যতামূলক HTTPS/TLS এবং লোকালহোস্টের জন্য Loopback যাচাই
     pub fn validate_endpoint_url(url: &str) -> Result<(), ExecutionError> {
         let clean = url.trim();
-        if clean.starts_with("https://")
-            || clean.starts_with("http://127.0.0.1:")
-            || clean.starts_with("http://localhost:")
+        let authority = if let Some(rest) = clean.strip_prefix("https://") {
+            rest.split(&['/', '?', '#'][..]).next().unwrap_or("")
+        } else if let Some(rest) = clean.strip_prefix("http://") {
+            rest.split(&['/', '?', '#'][..]).next().unwrap_or("")
+        } else {
+            return Err(ExecutionError::RpcSecurityViolation(
+                "RPC URL must start with https:// or loopback http://".into(),
+            ));
+        };
+        // Block userinfo (@) injection e.g. http://127.0.0.1:@attacker.com
+        if authority.is_empty() || authority.contains('@') {
+            return Err(ExecutionError::RpcSecurityViolation(
+                "Malformed RPC URL authority or userinfo not permitted".into(),
+            ));
+        }
+        if clean.starts_with("https://") {
+            return Ok(());
+        }
+        if authority.starts_with("127.0.0.1:")
+            || authority == "127.0.0.1"
+            || authority.starts_with("localhost:")
+            || authority == "localhost"
         {
             Ok(())
         } else {
@@ -1279,8 +1344,11 @@ mod tests {
         let ecdsa_sig = k256::ecdsa::Signature::from_slice(&sig_bytes).unwrap();
         assert!(verifying_key.verify_prehash(&digest, &ecdsa_sig).is_ok());
 
-        // RPC Guard must block non-TLS remote HTTP endpoints
+        // RPC Guard must block non-TLS remote HTTP endpoints and @ userinfo bypasses
         assert!(RpcSecurityGuard::validate_endpoint_url("http://88.198.10.20:8545").is_err());
+        assert!(RpcSecurityGuard::validate_endpoint_url("http://127.0.0.1:@attacker.example:8545").is_err());
+        assert!(RpcSecurityGuard::validate_endpoint_url("http://localhost:8545@attacker.example").is_err());
+        assert!(RpcSecurityGuard::validate_endpoint_url("http://127.0.0.1:9333").is_ok());
         assert!(RpcSecurityGuard::validate_endpoint_url("https://rpc.equinoxnetwork.io").is_ok());
     }
 

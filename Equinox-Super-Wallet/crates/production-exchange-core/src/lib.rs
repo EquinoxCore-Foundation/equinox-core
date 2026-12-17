@@ -234,7 +234,13 @@ impl SovereignExchangeAndIndexer {
             return Err("Invalid price or quantity".to_string());
         }
 
-        let required_usdt_atomic = (eqx_qty_atomic * (price_usdt_cents as u128)) / 100;
+        let required_usdt_atomic = eqx_qty_atomic
+            .checked_mul(price_usdt_cents as u128)
+            .ok_or_else(|| "Order quote notional overflow".to_string())?
+            / 100;
+        if required_usdt_atomic == 0 {
+            return Err("Order quote notional rounds to 0 atomic USDT".to_string());
+        }
 
         // Pre-Trade Balance Lock (যাতে ইউজার একই ব্যালেন্স দিয়ে ডবল অর্ডার না দিতে পারে)
         {
@@ -282,12 +288,25 @@ impl SovereignExchangeAndIndexer {
                     if let Some(queue) = self.asks.get_mut(&ask_p) {
                         while let Some(mut maker) = queue.pop_front() {
                             let fill_qty = incoming.remaining_eqx_atomic.min(maker.remaining_eqx_atomic);
-                            let trade_usdt = (fill_qty * (ask_p as u128)) / 100;
+                            let trade_usdt = fill_qty
+                                .checked_mul(ask_p as u128)
+                                .ok_or_else(|| "Fill notional overflow".to_string())?
+                                / 100;
+                            let limit_usdt = fill_qty
+                                .checked_mul(price_usdt_cents as u128)
+                                .ok_or_else(|| "Limit notional overflow".to_string())?
+                                / 100;
 
-                            // Settle Buyer & Seller balances atomically
+                            // Settle Buyer & Seller balances atomically (refunding price improvement)
                             {
                                 let buyer_w = self.user_wallets.get_mut(&incoming.user_id).unwrap();
-                                *buyer_w.locked_in_orders.get_mut(&SpotAsset::USDT).unwrap() -= trade_usdt;
+                                let locked = buyer_w.locked_in_orders.get_mut(&SpotAsset::USDT).unwrap();
+                                let unlock = (*locked).min(limit_usdt).max(trade_usdt.min(*locked));
+                                *locked -= unlock;
+                                let refund = unlock.saturating_sub(trade_usdt);
+                                if refund > 0 {
+                                    *buyer_w.available.entry(SpotAsset::USDT).or_insert(0) += refund;
+                                }
                                 *buyer_w.available.entry(SpotAsset::EQX).or_insert(0) += fill_qty;
                             }
                             {

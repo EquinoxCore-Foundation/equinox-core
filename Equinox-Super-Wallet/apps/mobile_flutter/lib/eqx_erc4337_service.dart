@@ -265,7 +265,22 @@ class EqxErc4337Service {
         !RegExp(r'^0x[a-fA-F0-9]*$').hasMatch(paymasterData)) {
       throw StateError('Paymaster response is missing valid sponsorship data.');
     }
-    userOp.addAll(sponsored);
+    // Security: strictly whitelist paymaster sponsorship fields so a malicious
+    // bundler/paymaster response can never overwrite signed sender, callData, nonce, or signature.
+    const allowedPaymasterKeys = <String>{
+      'paymaster',
+      'paymasterData',
+      'paymasterVerificationGasLimit',
+      'paymasterPostOpGasLimit',
+      'callGasLimit',
+      'verificationGasLimit',
+      'preVerificationGas',
+    };
+    for (final entry in sponsored.entries) {
+      if (allowedPaymasterKeys.contains(entry.key) && entry.value != null) {
+        userOp[entry.key] = entry.value;
+      }
+    }
 
     // 2. Submit Sponsored UserOp to Bundler (eth_sendUserOperation)
     final sendRes = await http

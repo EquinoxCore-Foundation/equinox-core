@@ -96,14 +96,14 @@ impl RpcRouter {
             let resp = JsonRpcResponse::err(Value::Null, ERR_PAYLOAD_TOO_LARGE, "Payload exceeds 1 MiB limit");
             return serde_json::to_string(&resp).unwrap();
         }
-        if !self.guard.allow_request(client_ip, now_ms) {
-            let resp = JsonRpcResponse::err(Value::Null, ERR_RATE_LIMITED, "RPC rate limit exceeded");
-            return serde_json::to_string(&resp).unwrap();
-        }
 
         let parsed: Value = match serde_json::from_str(raw_body) {
             Ok(v) => v,
             Err(_) => {
+                if !self.guard.allow_request(client_ip, now_ms) {
+                    let resp = JsonRpcResponse::err(Value::Null, ERR_RATE_LIMITED, "RPC rate limit exceeded");
+                    return serde_json::to_string(&resp).unwrap();
+                }
                 let resp = JsonRpcResponse::err(Value::Null, ERR_PARSE, "Invalid JSON");
                 return serde_json::to_string(&resp).unwrap();
             }
@@ -111,6 +111,10 @@ impl RpcRouter {
 
         if let Value::Array(items) = parsed {
             if items.is_empty() {
+                if !self.guard.allow_request(client_ip, now_ms) {
+                    let resp = JsonRpcResponse::err(Value::Null, ERR_RATE_LIMITED, "RPC rate limit exceeded");
+                    return serde_json::to_string(&resp).unwrap();
+                }
                 let resp = JsonRpcResponse::err(Value::Null, ERR_INVALID_REQUEST, "Empty batch");
                 return serde_json::to_string(&resp).unwrap();
             }
@@ -122,11 +126,23 @@ impl RpcRouter {
                 );
                 return serde_json::to_string(&resp).unwrap();
             }
+            // Charge one rate-limit token per batched RPC call so batching cannot amplify traffic 20x.
+            for _ in 0..items.len() {
+                if !self.guard.allow_request(client_ip, now_ms) {
+                    let resp = JsonRpcResponse::err(Value::Null, ERR_RATE_LIMITED, "RPC rate limit exceeded");
+                    return serde_json::to_string(&resp).unwrap();
+                }
+            }
             let responses: Vec<JsonRpcResponse> = items
                 .into_iter()
                 .map(|item| self.dispatch_value(item, bearer_token))
                 .collect();
             return serde_json::to_string(&responses).unwrap();
+        }
+
+        if !self.guard.allow_request(client_ip, now_ms) {
+            let resp = JsonRpcResponse::err(Value::Null, ERR_RATE_LIMITED, "RPC rate limit exceeded");
+            return serde_json::to_string(&resp).unwrap();
         }
 
         let resp = self.dispatch_value(parsed, bearer_token);

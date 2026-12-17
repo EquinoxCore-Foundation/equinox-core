@@ -138,21 +138,9 @@ Future<String> _awaitCallbackCode(
     final code = qp['code'];
     final state = qp['state'];
 
-    if (error != null && error.isNotEmpty) {
-      logGoogleAuth('oauth_callback_error', error);
-      await _writeHtmlResponse(
-        request,
-        status: HttpStatus.badRequest,
-        message: 'Google sign-in was cancelled ($error). You can close this tab.',
-      );
-      if (!completer.isCompleted) {
-        completer.completeError(StateError('Google sign-in error: $error'));
-      }
-      return;
-    }
-
-    if (state != expectedState || code == null || code.isEmpty) {
-      logGoogleAuth('oauth_state_mismatch', 'Invalid state or missing code.');
+    // Verify CSRF state parameter BEFORE processing error or code parameters.
+    if (state != expectedState) {
+      logGoogleAuth('oauth_state_mismatch', 'Invalid state parameter.');
       await _writeHtmlResponse(
         request,
         status: HttpStatus.badRequest,
@@ -160,7 +148,35 @@ Future<String> _awaitCallbackCode(
       );
       if (!completer.isCompleted) {
         completer.completeError(
-          const FormatException('Invalid OAuth callback state or missing code.'),
+          const FormatException('Invalid OAuth callback state.'),
+        );
+      }
+      return;
+    }
+
+    if (error != null && error.isNotEmpty) {
+      logGoogleAuth('oauth_callback_error', error);
+      await _writeHtmlResponse(
+        request,
+        status: HttpStatus.badRequest,
+        message: 'Google sign-in was cancelled. You can close this tab.',
+      );
+      if (!completer.isCompleted) {
+        completer.completeError(StateError('Google sign-in error: $error'));
+      }
+      return;
+    }
+
+    if (code == null || code.isEmpty) {
+      logGoogleAuth('oauth_missing_code', 'Missing authorization code.');
+      await _writeHtmlResponse(
+        request,
+        status: HttpStatus.badRequest,
+        message: 'Missing OAuth authorization code. Please try again.',
+      );
+      if (!completer.isCompleted) {
+        completer.completeError(
+          const FormatException('Missing OAuth authorization code.'),
         );
       }
       return;
@@ -196,9 +212,15 @@ Future<void> _writeHtmlResponse(
 }) async {
   request.response.statusCode = status;
   request.response.headers.contentType = ContentType.html;
+  final safeMessage = message
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&#39;');
   request.response.write(
     '<!doctype html><html><body style="font-family:sans-serif;background:#09090B;color:#fff;padding:32px">'
-    '<h3>Equinox Super Wallet</h3><p>$message</p></body></html>',
+    '<h3>Equinox Super Wallet</h3><p>$safeMessage</p></body></html>',
   );
   await request.response.close();
 }

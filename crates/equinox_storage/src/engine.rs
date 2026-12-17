@@ -31,6 +31,15 @@ impl UtxoStorageEngine {
         cache_capacity: usize,
         sync_on_commit: bool,
     ) -> Result<Self, StorageError> {
+        Self::open_with_seed_utxos(wal_path, cache_capacity, sync_on_commit, &[])
+    }
+
+    pub fn open_with_seed_utxos(
+        wal_path: impl AsRef<Path>,
+        cache_capacity: usize,
+        sync_on_commit: bool,
+        seed_utxos: &[(OutPoint, UtxoEntry)],
+    ) -> Result<Self, StorageError> {
         let (wal, recovered_batches, healed) = WalFile::open(wal_path)?;
         let mut engine = Self {
             wal,
@@ -43,10 +52,24 @@ impl UtxoStorageEngine {
             healed_tail_on_open: healed,
         };
 
+        // Pre-seed non-Mainnet (Testnet faucet) UTXOs prior to WAL replay so blocks
+        // spending faucet UTXOs validate cleanly on crash recovery/restart.
+        if !sync_on_commit {
+            for (op, entry) in seed_utxos {
+                engine.utxo_set.insert(*op, *entry);
+                engine.hot_cache.put(*op, *entry);
+            }
+        }
+
         for batch in recovered_batches {
+            engine.validate_batch_in_memory(&batch)?;
             engine.apply_validated_in_memory(&batch);
         }
         Ok(engine)
+    }
+
+    pub fn utxos(&self) -> impl Iterator<Item = (&OutPoint, &UtxoEntry)> {
+        self.utxo_set.iter()
     }
 
     pub fn wal_path(&self) -> &Path {
@@ -101,16 +124,13 @@ impl UtxoStorageEngine {
         Ok(())
     }
 
-    /// All-or-nothing atomic UTXO commit: validates entire block before writing WAL or mutating RAM.
-    pub fn apply_block_batch(&mut self, batch: &WriteBatch) -> Result<(), StorageError> {
+    fn validate_batch_in_memory(&self, batch: &WriteBatch) -> Result<(), StorageError> {
         if batch.height != self.next_expected_height {
             return Err(StorageError::HeightMismatch {
                 expected: self.next_expected_height,
                 got: batch.height,
             });
         }
-
-        // Phase 1: Strict pre-validation (zero mutation on failure)
         let mut seen_spends = HashSet::with_capacity(batch.spends.len());
         for sp in &batch.spends {
             if !seen_spends.insert(*sp) {
@@ -120,7 +140,6 @@ impl UtxoStorageEngine {
                 return Err(StorageError::MissingUtxo(*sp));
             }
         }
-
         let mut seen_creates = HashSet::with_capacity(batch.creates.len());
         for (op, _) in &batch.creates {
             if !seen_creates.insert(*op) {
@@ -130,6 +149,12 @@ impl UtxoStorageEngine {
                 return Err(StorageError::DuplicateOutput(*op));
             }
         }
+        Ok(())
+    }
+
+    /// All-or-nothing atomic UTXO commit: validates entire block before writing WAL or mutating RAM.
+    pub fn apply_block_batch(&mut self, batch: &WriteBatch) -> Result<(), StorageError> {
+        self.validate_batch_in_memory(batch)?;
 
         // Phase 2: Durable WAL commit first
         self.wal.append_batch(batch, self.sync_on_commit)?;

@@ -2,7 +2,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -82,21 +82,47 @@ fn write_framed(stream: &mut TcpStream, data: &[u8]) -> Result<(), String> {
     stream.flush().map_err(|e| e.to_string())
 }
 
+fn read_exact_with_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("P2P frame read deadline exceeded (Slowloris guard)".to_string());
+        }
+        let rem = (deadline - now).min(Duration::from_secs(2));
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut buf[offset..]) {
+            Ok(0) => return Err("Peer closed connection".to_string()),
+            Ok(n) => offset += n,
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                if Instant::now() >= deadline {
+                    return Err("P2P frame read deadline exceeded (Slowloris guard)".to_string());
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
 fn read_framed_blocking(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
+    read_exact_with_deadline(stream, &mut len_buf, deadline)?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > MAX_NOISE_PACKET_BYTES {
         return Err("Invalid or oversized P2P frame".to_string());
     }
     let mut payload = vec![0u8; len];
-    stream
-        .read_exact(&mut payload)
-        .map_err(|e| e.to_string())?;
+    read_exact_with_deadline(stream, &mut payload, deadline)?;
     Ok(payload)
 }
 
-/// Polls for an incoming frame with a 100ms timeout so outbound live broadcasts never stall.
+/// Polls for an incoming frame with a 100ms timeout and enforces a strict 10s overall frame deadline.
 fn read_framed_poll(stream: &mut TcpStream) -> Result<Option<Vec<u8>>, String> {
     let mut first = [0u8; 1];
     match stream.read(&mut first) {
@@ -109,19 +135,15 @@ fn read_framed_poll(stream: &mut TcpStream) -> Result<Option<Vec<u8>>, String> {
         Err(e) => return Err(e.to_string()),
     }
 
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut rest_len = [0u8; 3];
-    stream
-        .read_exact(&mut rest_len)
-        .map_err(|e| e.to_string())?;
+    read_exact_with_deadline(stream, &mut rest_len, deadline)?;
     let len = u32::from_be_bytes([first[0], rest_len[0], rest_len[1], rest_len[2]]) as usize;
     if len == 0 || len > MAX_NOISE_PACKET_BYTES {
         return Err("Invalid or oversized P2P frame".to_string());
     }
     let mut payload = vec![0u8; len];
-    stream
-        .read_exact(&mut payload)
-        .map_err(|e| e.to_string())?;
+    read_exact_with_deadline(stream, &mut payload, deadline)?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     Ok(Some(payload))
 }
@@ -212,17 +234,27 @@ fn run_peer_sync_loop_with_timeouts(
     if request_initial_sync {
         let local_h = node.lock().unwrap().storage.tip_height();
         if peer_best_height > local_h {
-            let _ = send_encrypted(
+            if send_encrypted(
                 &mut stream,
                 &mut channel,
                 &WireMessage::GetBlocks {
                     from_height: local_h + 1,
                     max_count: 25,
                 },
-            );
+            )
+            .is_err()
+            {
+                broadcaster.unregister(peer_id);
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
             last_sync_req = Instant::now();
         }
-        let _ = send_encrypted(&mut stream, &mut channel, &WireMessage::GetMempool);
+        if send_encrypted(&mut stream, &mut channel, &WireMessage::GetMempool).is_err() {
+            broadcaster.unregister(peer_id);
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
         mempool_synced = true;
     }
 
@@ -343,6 +375,7 @@ fn run_peer_sync_loop_with_timeouts(
                     .lock()
                     .unwrap()
                     .get_blocks_from(from_height, max_count as usize);
+                let mut write_failed = false;
                 for blk in blocks {
                     if send_encrypted(
                         &mut stream,
@@ -351,8 +384,12 @@ fn run_peer_sync_loop_with_timeouts(
                     )
                     .is_err()
                     {
+                        write_failed = true;
                         break;
                     }
+                }
+                if write_failed {
+                    break;
                 }
             }
             WireMessage::BlockData(raw_block) => match FullBlock::decode_bytes(&raw_block) {
@@ -377,14 +414,18 @@ fn run_peer_sync_loop_with_timeouts(
                         Ok(None) => {}
                         Err(err) if err.starts_with("GAP:") => {
                             let my_h = node.lock().unwrap().storage.tip_height();
-                            let _ = send_encrypted(
+                            if send_encrypted(
                                 &mut stream,
                                 &mut channel,
                                 &WireMessage::GetBlocks {
                                     from_height: my_h + 1,
                                     max_count: 25,
                                 },
-                            );
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
                             last_sync_req = Instant::now();
                         }
                         Err(err) => {
@@ -409,6 +450,7 @@ fn run_peer_sync_loop_with_timeouts(
             },
             WireMessage::GetMempool => {
                 let txs = node.lock().unwrap().mempool.all_transactions(50);
+                let mut write_failed = false;
                 for tx in txs {
                     if send_encrypted(
                         &mut stream,
@@ -417,24 +459,51 @@ fn run_peer_sync_loop_with_timeouts(
                     )
                     .is_err()
                     {
+                        write_failed = true;
                         break;
                     }
                 }
-            }
-            WireMessage::TxData(raw_tx) => {
-                if let Ok(tx) = SignedTransaction::decode_bytes(&raw_tx) {
-                    let sub_res = node.lock().unwrap().submit_transaction(tx);
-                    if let Ok((txid, fee)) = sub_res {
-                        println!(
-                            "[SYNC] Mempool TX synced from {}: {}.. (fee: {} atomic)",
-                            peer_addr,
-                            &to_hex(&txid)[..16],
-                            fee
-                        );
-                        broadcaster.broadcast(WireMessage::TxData(raw_tx), Some(peer_id));
-                    }
+                if write_failed {
+                    break;
                 }
             }
+            WireMessage::TxData(raw_tx) => match SignedTransaction::decode_bytes(&raw_tx) {
+                Ok(tx) => {
+                    let sub_res = node.lock().unwrap().submit_transaction(tx);
+                    match sub_res {
+                        Ok((txid, fee)) => {
+                            println!(
+                                "[SYNC] Mempool TX synced from {}: {}.. (fee: {} atomic)",
+                                peer_addr,
+                                &to_hex(&txid)[..16],
+                                fee
+                            );
+                            broadcaster.broadcast(WireMessage::TxData(raw_tx), Some(peer_id));
+                        }
+                        Err(reason)
+                            if reason.contains("signature")
+                                || reason.contains("Signature")
+                                || reason.contains("Chain ID mismatch") =>
+                        {
+                            node.lock().unwrap().banlist.record_offense(
+                                peer_addr.ip(),
+                                Misbehavior::InvalidSignature,
+                                now_secs(),
+                            );
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(_) => {
+                    node.lock().unwrap().banlist.record_offense(
+                        peer_addr.ip(),
+                        Misbehavior::MalformedFrame,
+                        now_secs(),
+                    );
+                    break;
+                }
+            },
             WireMessage::VerAck
             | WireMessage::Pong(_)
             | WireMessage::InvBlock(_)
@@ -571,14 +640,30 @@ pub fn spawn_p2p_listener(
         .map_err(|e| format!("P2P nonblocking error: {}", e))?;
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
 
+    let active_inbound_threads = Arc::new(AtomicUsize::new(0));
+    const MAX_INBOUND_THREADS: usize = 64;
+
     thread::spawn(move || {
         while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, peer_addr)) => {
+                    if node.lock().unwrap().banlist.is_banned(peer_addr.ip(), now_secs()) {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        continue;
+                    }
+                    if active_inbound_threads.load(Ordering::Relaxed) >= MAX_INBOUND_THREADS {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        continue;
+                    }
                     let n = Arc::clone(&node);
                     let b = Arc::clone(&broadcaster);
                     let s = Arc::clone(&shutdown);
-                    thread::spawn(move || handle_inbound_peer(stream, peer_addr, n, b, s));
+                    let counter = Arc::clone(&active_inbound_threads);
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    thread::spawn(move || {
+                        handle_inbound_peer(stream, peer_addr, n, b, s);
+                        counter.fetch_sub(1, Ordering::Relaxed);
+                    });
                 }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(40));

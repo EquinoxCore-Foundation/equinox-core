@@ -41,7 +41,7 @@ use crate::genesis::{
     build_mainnet_genesis_batch, to_hex, GenesisVaultSpec, TESTNET_DEVELOPER_VAULT_H160,
     TESTNET_FOUNDER_VAULT_H160, TESTNET_LIQUIDITY_VAULT_H160, TESTNET_MARKETING_VAULT_H160,
 };
-use crate::miner::spawn_cpu_miner;
+use crate::miner::{spawn_cpu_miner, spawn_testnet_auto_sealer, AutoSealerConfig};
 use crate::p2p_tcp::{spawn_outbound_peer, spawn_p2p_listener};
 use crate::rpc_http::spawn_rpc_server;
 use crate::runtime::{NetworkMode, NodeState, PeerBroadcaster, SharedNode};
@@ -272,6 +272,7 @@ fn spawn_outbound_peer_with_retry(
 struct LiveNodeConfig {
     mode: NetworkMode,
     enable_mine: bool,
+    auto_seal: bool,
     mine_threads: usize,
     p2p_port: u16,
     rpc_host: String,
@@ -281,10 +282,22 @@ struct LiveNodeConfig {
     data_file: PathBuf,
 }
 
-fn parse_live_node_args(args: &[String]) -> Result<LiveNodeConfig, String> {
+fn parse_bool_env_value(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_live_node_args_with_env(
+    args: &[String],
+    testnet_auto_mine_env: Option<&str>,
+) -> Result<LiveNodeConfig, String> {
     let mut cfg = LiveNodeConfig {
         mode: NetworkMode::Testnet,
         enable_mine: false,
+        auto_seal: true,
         mine_threads: thread::available_parallelism()
             .map(|n| (n.get() / 2).max(1))
             .unwrap_or(2),
@@ -295,6 +308,7 @@ fn parse_live_node_args(args: &[String]) -> Result<LiveNodeConfig, String> {
         peers_to_dial: Vec::new(),
         data_file: PathBuf::from("equinox_testnet_utxo.wal"),
     };
+    let mut auto_seal_cli_override: Option<bool> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -303,6 +317,8 @@ fn parse_live_node_args(args: &[String]) -> Result<LiveNodeConfig, String> {
             "--mainnet" => cfg.mode = NetworkMode::Mainnet,
             "--testnet" => cfg.mode = NetworkMode::Testnet,
             "--mine" => cfg.enable_mine = true,
+            "--auto-seal" | "--auto-mine" => auto_seal_cli_override = Some(true),
+            "--no-auto-seal" | "--no-auto-mine" => auto_seal_cli_override = Some(false),
             "--threads" => {
                 let val = args
                     .get(i + 1)
@@ -367,13 +383,27 @@ fn parse_live_node_args(args: &[String]) -> Result<LiveNodeConfig, String> {
         i += 1;
     }
 
+    // EQUINOX_TESTNET_AUTO_MINE defaults to true ONLY on Testnet (chain_id == 9333); disabled on Mainnet.
+    cfg.auto_seal = if cfg.mode == NetworkMode::Testnet {
+        auto_seal_cli_override
+            .unwrap_or_else(|| testnet_auto_mine_env.and_then(parse_bool_env_value).unwrap_or(true))
+    } else {
+        false
+    };
+
     Ok(cfg)
+}
+
+fn parse_live_node_args(args: &[String]) -> Result<LiveNodeConfig, String> {
+    let env_val = env::var("EQUINOX_TESTNET_AUTO_MINE").ok();
+    parse_live_node_args_with_env(args, env_val.as_deref())
 }
 
 fn run_live_node(args: &[String]) -> Result<(), String> {
     let cfg = parse_live_node_args(args)?;
     let mode = cfg.mode;
     let enable_mine = cfg.enable_mine;
+    let auto_seal = cfg.auto_seal;
     let mine_threads = cfg.mine_threads;
     let p2p_port = cfg.p2p_port;
     let rpc_host = cfg.rpc_host;
@@ -382,7 +412,9 @@ fn run_live_node(args: &[String]) -> Result<(), String> {
     let peers_to_dial = cfg.peers_to_dial;
     let data_file = cfg.data_file;
 
-    let state = NodeState::bootstrap(mode, &data_file, miner_addr)?;
+    let mut state = NodeState::bootstrap(mode, &data_file, miner_addr)?;
+    let should_auto_seal = !enable_mine && auto_seal && state.is_testnet_9333();
+    state.auto_sealer_enabled = should_auto_seal;
     let miner_display = state.miner_address.clone();
     let chain_id = state.mode.chain_id();
     let tip_h = state.storage.tip_height();
@@ -413,6 +445,13 @@ fn run_live_node(args: &[String]) -> Result<(), String> {
     println!("  JSON-RPC 2.0  : http://{} (Escrow, Timelock, Proof & @name.eqx)", rpc_addr);
     println!("  Miner Address : {}", miner_display);
     println!("  WAL Ledger    : {} (Height #{})", data_file.display(), tip_h);
+    if enable_mine {
+        println!("  Block Producer: Argon2id CPU PoW Miner ({} threads)", mine_threads);
+    } else if should_auto_seal {
+        println!("  Block Producer: Testnet Auto-Block Sealer (Chain 9333 | 3s Mempool Check)");
+    } else {
+        println!("  Block Producer: Passive Sync Only (Auto-Sealer disabled)");
+    }
     println!("  Press Ctrl+C to stop cleanly.");
     println!("================================================================");
 
@@ -437,6 +476,13 @@ fn run_live_node(args: &[String]) -> Result<(), String> {
             Arc::clone(&shutdown),
             mine_threads,
         );
+    } else if should_auto_seal {
+        let _sealer_handle = spawn_testnet_auto_sealer(
+            Arc::clone(&node),
+            Arc::clone(&broadcaster),
+            Arc::clone(&shutdown),
+            AutoSealerConfig::default(),
+        );
     }
 
     loop {
@@ -455,7 +501,7 @@ fn main() {
             println!("Usage:");
             println!("  equinox_node verify");
             println!("  equinox_node ceremony-preview");
-            println!("  equinox_node run --testnet [--mine] [--p2p-port 19333] [--rpc-host 127.0.0.1] [--rpc-port 18545] [--wal PATH] [--peer IP:PORT]");
+            println!("  equinox_node run --testnet [--mine] [--no-auto-seal] [--p2p-port 19333] [--rpc-host 127.0.0.1] [--rpc-port 18545] [--wal PATH] [--peer IP:PORT]");
             Ok(())
         }
     };
@@ -519,8 +565,26 @@ mod tests {
         let cfg = parse_live_node_args(&args).unwrap();
         assert_eq!(cfg.mode, NetworkMode::Testnet);
         assert!(!cfg.enable_mine);
+        assert!(cfg.auto_seal);
         assert_eq!(cfg.rpc_host, "0.0.0.0");
         assert_eq!(cfg.rpc_port, 10000);
+
+        let no_seal_args: Vec<String> = vec!["--testnet", "--no-auto-seal"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let no_seal_cfg = parse_live_node_args(&no_seal_args).unwrap();
+        assert!(!no_seal_cfg.auto_seal);
+
+        // EQUINOX_TESTNET_AUTO_MINE defaults to true on Testnet, supports false override, and stays disabled on Mainnet
+        let env_disabled = parse_live_node_args_with_env(&args, Some("false")).unwrap();
+        assert!(!env_disabled.auto_seal);
+        let env_enabled = parse_live_node_args_with_env(&args, Some("1")).unwrap();
+        assert!(env_enabled.auto_seal);
+        let mainnet_args: Vec<String> = vec!["--mainnet"].into_iter().map(String::from).collect();
+        let mainnet_cfg = parse_live_node_args_with_env(&mainnet_args, Some("true")).unwrap();
+        assert_eq!(mainnet_cfg.mode, NetworkMode::Mainnet);
+        assert!(!mainnet_cfg.auto_seal);
 
         let missing: Vec<String> = vec!["--rpc-port".to_string()];
         assert!(parse_live_node_args(&missing).is_err());
@@ -1495,6 +1559,142 @@ mod tests {
         );
 
         shutdown.store(true, Ordering::Relaxed);
+        cleanup_wal(&wal);
+    }
+
+    #[test]
+    fn test_testnet_auto_sealer_http_rpc_pending_and_confirmed_balance() {
+        let wal = temp_wal("auto_sealer_http");
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let alice = SecretSeed::generate();
+        let alice_pk = alice.public_key_bytes();
+        let alice_h160 = hash160(&alice_pk);
+        let alice_addr = encode_address_for_network(&alice_pk, AddressNetwork::Testnet);
+
+        let bob = SecretSeed::generate();
+        let bob_pk = bob.public_key_bytes();
+        let bob_h160 = hash160(&bob_pk);
+        let bob_addr = encode_address_for_network(&bob_pk, AddressNetwork::Testnet);
+
+        let mut state = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        state.auto_sealer_enabled = true;
+        let chain_id = state.mode.chain_id();
+        let node = Arc::new(Mutex::new(state));
+        let bc = PeerBroadcaster::new();
+
+        let rpc_addr = spawn_rpc_server(
+            "127.0.0.1:0",
+            Arc::clone(&node),
+            Arc::clone(&bc),
+            Arc::clone(&shutdown),
+        )
+        .unwrap();
+
+        // Mint via faucet and submit signed tx via HTTP JSON-RPC while auto-sealer isn't spawned yet
+        // so we can deterministically inspect pending balances before Block #1 seals.
+        let faucet_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "eqx_faucet",
+            "params": [alice_addr, 500_000_000u64],
+            "id": 1
+        })
+        .to_string();
+        assert!(http_post_rpc(rpc_addr, &faucet_req).contains(r#""ok":true"#));
+
+        let (utxo_op, utxo_val) = node.lock().unwrap().utxos_for_hash160(&alice_h160)[0];
+        let send_amt: u128 = 200_000_000;
+        let fee: u128 = 5_000;
+        let tx = SignedTransaction::sign_transfer(
+            &alice,
+            chain_id,
+            vec![utxo_op],
+            vec![
+                TxOutput::p2pkh(send_amt, bob_h160),
+                TxOutput::p2pkh(utxo_val - send_amt - fee, alice_h160),
+            ],
+        )
+        .unwrap();
+        let send_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "eqx_sendRawTransaction",
+            "params": [to_hex(&tx.encode_bytes())],
+            "id": 2
+        })
+        .to_string();
+        let send_resp = http_post_rpc(rpc_addr, &send_req);
+        assert!(send_resp.contains(r#""status":"accepted_in_mempool""#));
+
+        let alice_bal_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "eqx_getBalance",
+            "params": [alice_addr],
+            "id": 3
+        })
+        .to_string();
+        let alice_pending_resp = http_post_rpc(rpc_addr, &alice_bal_req);
+        assert!(alice_pending_resp.contains(r#""balance_atomic":"500000000""#));
+        assert!(alice_pending_resp.contains(r#""unconfirmed_incoming":"0""#));
+        assert!(alice_pending_resp.contains(r#""unconfirmed_outgoing":"200005000""#));
+
+        let bob_bal_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "eqx_getBalance",
+            "params": [bob_addr],
+            "id": 4
+        })
+        .to_string();
+        let bob_pending_resp = http_post_rpc(rpc_addr, &bob_bal_req);
+        assert!(bob_pending_resp.contains(r#""balance_atomic":"0""#));
+        assert!(bob_pending_resp.contains(r#""unconfirmed_incoming":"200000000""#));
+        assert!(bob_pending_resp.contains(r#""unconfirmed_outgoing":"0""#));
+
+        // Now start Testnet Auto-Block Sealer and verify automatic block confirmation & balance update
+        let sealer_handle = spawn_testnet_auto_sealer(
+            Arc::clone(&node),
+            Arc::clone(&bc),
+            Arc::clone(&shutdown),
+            AutoSealerConfig {
+                poll_interval: Duration::from_millis(50),
+            },
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut confirmed = false;
+        while std::time::Instant::now() < deadline {
+            let info_resp = http_post_rpc(
+                rpc_addr,
+                r#"{"jsonrpc":"2.0","method":"eqx_getChainInfo","params":[],"id":5}"#,
+            );
+            if info_resp.contains(r#""height":1"#)
+                && info_resp.contains(r#""auto_sealer_enabled":true"#)
+                && info_resp.contains(r#""pending_txns":0"#)
+            {
+                confirmed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(confirmed, "Auto-sealer did not confirm tx and advance chain height");
+
+        let bob_confirmed_resp = http_post_rpc(rpc_addr, &bob_bal_req);
+        assert!(bob_confirmed_resp.contains(r#""balance_atomic":"200000000""#));
+        assert!(bob_confirmed_resp.contains(r#""unconfirmed_incoming":"0""#));
+        assert!(bob_confirmed_resp.contains(r#""unconfirmed_outgoing":"0""#));
+
+        let tx_status_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "eqx_getTransactionByHash",
+            "params": [to_hex(&tx.txid())],
+            "id": 6
+        })
+        .to_string();
+        let tx_status_resp = http_post_rpc(rpc_addr, &tx_status_req);
+        assert!(tx_status_resp.contains(r#""status":"CONFIRMED""#));
+        assert!(tx_status_resp.contains(r#""block_height":1"#));
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = sealer_handle.join();
         cleanup_wal(&wal);
     }
 }

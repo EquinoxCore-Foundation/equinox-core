@@ -90,29 +90,35 @@ pub fn native_token_precompile(input: &Bytes, gas_limit: u64) -> PrecompileResul
             nonce_bytes.copy_from_slice(&data[cursor..cursor + 8]);
             let nonce = u64::from_be_bytes(nonce_bytes);
 
-            if crate::wallet::address::is_valid_address(from) {
-                if !crate::wallet::address::verify_address_ownership(from, &pubkey_bytes)
-                    .unwrap_or(false)
-                {
-                    return Err(PrecompileError::Other(
-                        "Public key does not match sender address ownership".into(),
-                    ).into());
-                }
+            if !crate::wallet::address::verify_address_ownership(from, &pubkey_bytes)
+                .unwrap_or(false)
+            {
+                return Err(PrecompileError::Other(
+                    "Unauthorized sender: public key does not own valid sender address".into(),
+                ).into());
             }
 
             let msg = crate::token_auth::build_transfer_message(asset_id, from, to, amount, nonce);
             crate::token_auth::verify_ed25519_signature(&pubkey_bytes, &msg, &sig_bytes)
                 .map_err(|e| PrecompileError::Other(format!("Invalid bridge transfer signature: {}", e)))?;
 
-            let res = with_registry(|reg| reg.transfer(asset_id, from, to, amount))
-                .map_err(|e| PrecompileError::Other(e))?;
+            let res = with_registry(|reg| {
+                if reg.is_auth_nonce_used(from, nonce) {
+                    return Err("Replay attack prevented: bridge transfer nonce already used".to_string());
+                }
+                reg.transfer(asset_id, from, to, amount)
+                    .map_err(|e| format!("Native transfer failed: {:?}", e))?;
+                reg.record_auth_nonce(from, nonce);
+                Ok(())
+            })
+            .map_err(|e| PrecompileError::Other(e))?;
 
             match res {
                 Ok(()) => {
                     let out = U256::from(1u64).to_be_bytes::<32>();
                     Ok(PrecompileOutput::new(GAS_TRANSFER, Bytes::copy_from_slice(&out)))
                 }
-                Err(e) => Err(PrecompileError::Other(format!("Native transfer failed: {:?}", e)).into()),
+                Err(e) => Err(PrecompileError::Other(e).into()),
             }
         }
         _ => Err(PrecompileError::Other("Unknown precompile opcode".into()).into()),
@@ -179,10 +185,14 @@ mod tests {
     fn test_evm_precompile_bridge_reads_and_transfers_native_token() {
         use ed25519_dalek::{Signer, SigningKey};
 
+        let signing_key = SigningKey::from_bytes(&[0x77u8; 32]);
+        let pubkey = signing_key.verifying_key().to_bytes();
+        let from_addr = crate::wallet::address::pubkey_to_address(&pubkey);
+
         // 1. Deploy a native UTXO token in NativeTokenRegistry
         let asset_id = with_registry(|reg| {
             let id = match reg.deploy_token(
-                "eqx1bridge_creator".to_string(),
+                from_addr.clone(),
                 "Bridge Token".to_string(),
                 "BRG".to_string(),
                 6,
@@ -193,15 +203,14 @@ mod tests {
                 Err(_) => reg.ticker_index.get("BRG").cloned().unwrap(),
             };
             // Ensure test creator has sufficient balance even if ticker was already registered
-            reg.balances.insert((id.clone(), "eqx1bridge_creator".to_string()), 1_000_000);
+            reg.balances.insert((id.clone(), from_addr.clone()), 1_000_000);
             id
         })
         .expect("registry lock");
 
-        let signing_key = SigningKey::from_bytes(&[0x77u8; 32]);
-        let pubkey = signing_key.verifying_key().to_bytes();
-        let nonce = 101u64;
-        let msg = crate::token_auth::build_transfer_message(&asset_id, "eqx1bridge_creator", "eqx1evm_user", 100_000, nonce);
+        let nonce = 101u64
+            .wrapping_add(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+        let msg = crate::token_auth::build_transfer_message(&asset_id, &from_addr, "eqx1evm_user", 100_000, nonce);
         let sig = signing_key.sign(&msg).to_bytes();
 
         // 2. Call Precompile 0x0800 from inside revm to transfer 100_000 tokens with valid signature
@@ -209,7 +218,7 @@ mod tests {
         let caller = Address::from([0x33; 20]);
         let transfer_input = encode_transfer_call(
             &asset_id,
-            "eqx1bridge_creator",
+            &from_addr,
             "eqx1evm_user",
             100_000,
             &pubkey,
@@ -224,13 +233,30 @@ mod tests {
                 .modify_tx_env(|tx| {
                     tx.caller = caller;
                     tx.transact_to = TransactTo::Call(NATIVE_TOKEN_PRECOMPILE_ADDR);
-                    tx.data = Bytes::from(transfer_input);
+                    tx.data = Bytes::from(transfer_input.clone());
                     tx.gas_limit = 100_000;
                 })
                 .build();
 
             let res = evm.transact_commit().expect("evm transfer call");
-            assert!(matches!(res, ExecutionResult::Success { .. }));
+            assert!(matches!(res, ExecutionResult::Success { .. }), "Unexpected EVM res: {:?}", res);
+        }
+
+        // Security regression: replaying the exact same transfer payload/nonce must be rejected!
+        {
+            let mut evm = Evm::builder()
+                .with_db(&mut db)
+                .append_handler_register(register_equinox_precompiles)
+                .modify_tx_env(|tx| {
+                    tx.caller = caller;
+                    tx.transact_to = TransactTo::Call(NATIVE_TOKEN_PRECOMPILE_ADDR);
+                    tx.data = Bytes::from(transfer_input);
+                    tx.gas_limit = 100_000;
+                })
+                .build();
+
+            let replay_res = evm.transact_commit().expect("evm replay call");
+            assert!(matches!(replay_res, ExecutionResult::Halt { .. } | ExecutionResult::Revert { .. }));
         }
 
         // 3. Call Precompile 0x0800 from inside revm to read eqx1evm_user balance

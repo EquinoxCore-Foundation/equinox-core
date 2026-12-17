@@ -123,6 +123,7 @@ pub struct RpcSharedState {
     pub known_blocks_by_hash: HashMap<Hash256, Block>,
     pub faucet_nonce: u64,
     pub session_tracker: SessionSpendTracker,
+    pub x402_session_tracker: SessionSpendTracker,
     pub x402_spent_nonces: HashSet<Hash256>,
 }
 
@@ -211,6 +212,7 @@ impl RpcSharedState {
             known_blocks_by_hash: HashMap::new(),
             faucet_nonce: 0,
             session_tracker: SessionSpendTracker::default(),
+            x402_session_tracker: SessionSpendTracker::default(),
             x402_spent_nonces: HashSet::new(),
         }
     }
@@ -1394,7 +1396,7 @@ Connection: close\r\n\r\n{}",
                     owner_signature,
                 };
                 let best_height = state.best_height;
-                match state.session_tracker.register_grant(grant.clone(), best_height, active_chain_id) {
+                match state.x402_session_tracker.register_grant(grant.clone(), best_height, active_chain_id) {
                     Ok(sid) => JsonRpcResponse::success(req_id, json!({
                         "session_id": hex::encode(sid),
                         "status": "active",
@@ -1462,30 +1464,33 @@ Connection: close\r\n\r\n{}",
                 let Ok(sig_arr) = <[u8; 64]>::try_from(sig_vec.as_slice()) else {
                     return JsonRpcResponse::error(req_id, -32602, "agent_signature must be 64 bytes");
                 };
-                let Some(rec) = state.session_tracker.grants.get(&sid).cloned() else {
+                let Some(rec) = state.x402_session_tracker.grants.get(&sid).cloned() else {
                     return JsonRpcResponse::error(req_id, -32004, "Unknown session_id");
                 };
                 if !verify_x402_agent_payment(&rec.grant.agent_pubkey, active_chain_id, &sid, recipient, amount_atomic, nonce, resource, &sig_arr) {
                     return JsonRpcResponse::error(req_id, -32010, "Invalid x402 agent signature");
                 }
-                {
+                let nkey = {
                     let mut nbuf = sid.to_vec();
                     nbuf.extend_from_slice(nonce.as_bytes());
-                    let nkey = sha256d_tagged(b"EQX_X402_NONCE_V1", &nbuf);
-                    if !state.x402_spent_nonces.insert(nkey) {
-                        return JsonRpcResponse::error(req_id, -32010, "x402 nonce already settled");
-                    }
+                    sha256d_tagged(b"EQX_X402_NONCE_V1", &nbuf)
+                };
+                if state.x402_spent_nonces.contains(&nkey) {
+                    return JsonRpcResponse::error(req_id, -32010, "x402 nonce already settled");
                 }
                 let best_height = state.best_height;
-                match state.session_tracker.record_spend_by_id(&sid, amount_atomic, best_height) {
-                    Ok((rem_day, rem_total)) => JsonRpcResponse::success(req_id, json!({
-                        "verified": true,
-                        "settled": true,
-                        "protocol": "x402",
-                        "session_id": hex::encode(sid),
-                        "remaining_today": rem_day.to_string(),
-                        "remaining_total": rem_total.to_string()
-                    })),
+                match state.x402_session_tracker.record_spend_by_id(&sid, amount_atomic, best_height) {
+                    Ok((rem_day, rem_total)) => {
+                        state.x402_spent_nonces.insert(nkey);
+                        JsonRpcResponse::success(req_id, json!({
+                            "verified": true,
+                            "settled": true,
+                            "protocol": "x402",
+                            "session_id": hex::encode(sid),
+                            "remaining_today": rem_day.to_string(),
+                            "remaining_total": rem_total.to_string()
+                        }))
+                    }
                     Err(e) => JsonRpcResponse::error(req_id, -32010, e),
                 }
             }
@@ -2004,6 +2009,97 @@ mod tests {
             RpcServer::resolve_bearer_token_from_cli_or_env(&args_eq).as_deref(),
             Some("eq-secret-456")
         );
+    }
+
+    #[test]
+    fn test_x402_isolated_tracker_and_nonce_only_inserted_on_success() {
+        use crate::crypto::keys::KeyPair;
+        use crate::crypto::pq_shield::sign_x402_agent_payment;
+
+        let test_dir = std::env::temp_dir().join("eqx_rpc_x402_isolation_test");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        let cfg = NetworkConfig::testnet();
+        let chain_id = cfg.chain_id;
+        let shared = Arc::new(Mutex::new(RpcSharedState::new_with_network(
+            UtxoSet::new(),
+            Mempool::with_network(&cfg),
+            None,
+            1,
+            0,
+            0,
+            cfg,
+            test_dir.clone(),
+        )));
+
+        let owner = KeyPair::from_secret_bytes([0x11u8; 32]);
+        let agent = KeyPair::from_secret_bytes([0x22u8; 32]);
+        let grant = SessionKeyGrant::sign_grant(&owner, agent.public_key(), 1_000, 2_000, 100, chain_id).unwrap();
+        let sid = grant.session_id();
+
+        let create_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eqx_createSessionGrant",
+            "params": {
+                "owner_pubkey": hex::encode(grant.owner_pubkey),
+                "agent_pubkey": hex::encode(grant.agent_pubkey),
+                "max_spend_per_day": grant.max_spend_per_day,
+                "total_spend_cap": grant.total_spend_cap,
+                "expires_at_height": grant.expires_at_height,
+                "chain_id": grant.chain_id,
+                "owner_signature": hex::encode(&grant.owner_signature),
+            }
+        })
+        .to_string();
+        let create_resp = RpcServer::process_json_rpc_payload(&create_req, &shared);
+        assert_eq!(create_resp.result.as_ref().unwrap()["status"], "active");
+        assert!(shared.lock().unwrap().session_tracker.grants.is_empty());
+        assert!(shared.lock().unwrap().x402_session_tracker.grants.contains_key(&sid));
+
+        // Failed spend (exceeds daily cap) must NOT burn nonce "n1"
+        let over_cap_sig = sign_x402_agent_payment(&agent, chain_id, &sid, "teqx1recip", 1_500, "n1", "/api/x");
+        let fail_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "eqx_verifyX402Payment",
+            "params": {
+                "session_id": hex::encode(sid),
+                "recipient": "teqx1recip",
+                "amount_atomic": 1_500,
+                "nonce": "n1",
+                "resource": "/api/x",
+                "agent_signature": hex::encode(over_cap_sig),
+            }
+        })
+        .to_string();
+        let fail_resp = RpcServer::process_json_rpc_payload(&fail_req, &shared);
+        assert!(fail_resp.error.is_some());
+        assert!(shared.lock().unwrap().x402_spent_nonces.is_empty());
+
+        // Valid spend reusing "n1" now succeeds and records "n1"
+        let ok_sig = sign_x402_agent_payment(&agent, chain_id, &sid, "teqx1recip", 600, "n1", "/api/x");
+        let ok_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "eqx_verifyX402Payment",
+            "params": {
+                "session_id": hex::encode(sid),
+                "recipient": "teqx1recip",
+                "amount_atomic": 600,
+                "nonce": "n1",
+                "resource": "/api/x",
+                "agent_signature": hex::encode(ok_sig),
+            }
+        })
+        .to_string();
+        let ok_resp = RpcServer::process_json_rpc_payload(&ok_req, &shared);
+        assert_eq!(ok_resp.result.as_ref().unwrap()["settled"], true);
+        assert_eq!(shared.lock().unwrap().x402_spent_nonces.len(), 1);
+
+        // Replaying "n1" must now fail
+        let replay_resp = RpcServer::process_json_rpc_payload(&ok_req, &shared);
+        assert!(replay_resp.error.is_some());
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 }
 

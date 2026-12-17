@@ -46,8 +46,9 @@ pub struct NativeTokenRegistry {
         deserialize_with = "deserialize_auth_nonces"
     )]
     pub used_auth_nonces: HashSet<(String, u64)>,
-    /// FIFO eviction queue so capping `used_auth_nonces` never clears all replay nonces globally.
-    #[serde(skip)]
+    /// FIFO eviction queue persisted to disk so capping `used_auth_nonces` never clears all replay nonces globally
+    /// and never becomes unbounded after restart.
+    #[serde(default)]
     pub auth_nonce_order: VecDeque<(String, u64)>,
 }
 
@@ -211,13 +212,48 @@ impl NativeTokenRegistry {
         self.used_auth_nonces.contains(&(actor.to_string(), nonce))
     }
 
+    pub fn rebuild_auth_nonce_order_if_needed(&mut self) {
+        if self.used_auth_nonces.is_empty() {
+            self.auth_nonce_order.clear();
+            return;
+        }
+        let mut seen: HashSet<(String, u64)> = HashSet::with_capacity(self.used_auth_nonces.len());
+        let mut normalized = VecDeque::with_capacity(self.used_auth_nonces.len());
+        for entry in self.auth_nonce_order.drain(..) {
+            if self.used_auth_nonces.contains(&entry) && seen.insert(entry.clone()) {
+                normalized.push_back(entry);
+            }
+        }
+        if seen.len() < self.used_auth_nonces.len() {
+            let mut missing: Vec<(String, u64)> = self
+                .used_auth_nonces
+                .iter()
+                .filter(|k| !seen.contains(*k))
+                .cloned()
+                .collect();
+            missing.sort();
+            for entry in missing {
+                normalized.push_back(entry);
+            }
+        }
+        self.auth_nonce_order = normalized;
+    }
+
     pub fn record_auth_nonce(&mut self, actor: &str, nonce: u64) -> bool {
+        const MAX_AUTH_NONCES: usize = 1_000_000;
+        self.record_auth_nonce_with_cap(actor, nonce, MAX_AUTH_NONCES)
+    }
+
+    pub fn record_auth_nonce_with_cap(&mut self, actor: &str, nonce: u64, max_nonces: usize) -> bool {
+        let cap = max_nonces.max(1);
         let key = (actor.to_string(), nonce);
         if self.used_auth_nonces.contains(&key) {
             return false;
         }
-        const MAX_AUTH_NONCES: usize = 1_000_000;
-        while self.used_auth_nonces.len() >= MAX_AUTH_NONCES {
+        if self.auth_nonce_order.len() != self.used_auth_nonces.len() {
+            self.rebuild_auth_nonce_order_if_needed();
+        }
+        while self.used_auth_nonces.len() >= cap {
             if let Some(oldest) = self.auth_nonce_order.pop_front() {
                 self.used_auth_nonces.remove(&oldest);
             } else {
@@ -370,7 +406,10 @@ impl NativeTokenRegistry {
                 Ok(data) => {
                     if !data.trim().is_empty() {
                         match serde_json::from_str::<Self>(&data) {
-                            Ok(reg) => return Ok(reg),
+                            Ok(mut reg) => {
+                                reg.rebuild_auth_nonce_order_if_needed();
+                                return Ok(reg);
+                            }
                             Err(e) => primary_err = Some(format!("Primary JSON deserialize error: {}", e)),
                         }
                     } else {
@@ -385,7 +424,8 @@ impl NativeTokenRegistry {
         if bak_path.exists() {
             if let Ok(bak_data) = std::fs::read_to_string(&bak_path) {
                 if !bak_data.trim().is_empty() {
-                    if let Ok(reg) = serde_json::from_str::<Self>(&bak_data) {
+                    if let Ok(mut reg) = serde_json::from_str::<Self>(&bak_data) {
+                        reg.rebuild_auth_nonce_order_if_needed();
                         // Successfully recovered from backup; restore primary file
                         let _ = std::fs::copy(&bak_path, target_path);
                         return Ok(reg);
@@ -595,5 +635,51 @@ mod tests {
         assert!(!reg.assets.contains_key(&meta.asset_id));
         assert!(!reg.ticker_index.contains_key("RRG"));
         assert_eq!(reg.balance_of(&meta.asset_id, "eqx1creator"), 0);
+    }
+
+    #[test]
+    fn test_auth_nonce_order_persists_and_rebuilds_deterministically() {
+        let dir = std::env::temp_dir().join("eqx_token_nonce_persist_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token_registry.json");
+
+        let mut reg = NativeTokenRegistry::new();
+        assert!(reg.record_auth_nonce_with_cap("eqx1a", 10, 3));
+        assert!(reg.record_auth_nonce_with_cap("eqx1b", 20, 3));
+        assert!(reg.record_auth_nonce_with_cap("eqx1c", 30, 3));
+        reg.save_to_disk(&path).expect("save");
+
+        let mut loaded = NativeTokenRegistry::load_from_disk(&path).expect("load");
+        assert_eq!(loaded.auth_nonce_order.len(), 3);
+        assert_eq!(
+            loaded.auth_nonce_order.front(),
+            Some(&("eqx1a".to_string(), 10))
+        );
+
+        // Next nonce must evict only the oldest ("eqx1a", 10), keeping ("eqx1b", 20) & ("eqx1c", 30)
+        assert!(loaded.record_auth_nonce_with_cap("eqx1d", 40, 3));
+        assert_eq!(loaded.used_auth_nonces.len(), 3);
+        assert!(!loaded.is_auth_nonce_used("eqx1a", 10));
+        assert!(loaded.is_auth_nonce_used("eqx1b", 20));
+        assert!(loaded.is_auth_nonce_used("eqx1c", 30));
+        assert!(loaded.is_auth_nonce_used("eqx1d", 40));
+
+        // Legacy snapshot missing `auth_nonce_order` must rebuild deterministically and remain bounded
+        let legacy_json = serde_json::json!({
+            "assets": {},
+            "ticker_index": {},
+            "balances": [],
+            "used_auth_nonces": [["eqx1z", 1], ["eqx1a", 2], ["eqx1m", 3]]
+        })
+        .to_string();
+        std::fs::write(&path, legacy_json).unwrap();
+        let mut legacy_loaded = NativeTokenRegistry::load_from_disk(&path).expect("legacy load");
+        assert_eq!(legacy_loaded.auth_nonce_order.len(), 3);
+        assert!(legacy_loaded.record_auth_nonce_with_cap("eqx1n", 4, 3));
+        assert_eq!(legacy_loaded.used_auth_nonces.len(), 3);
+        assert!(!legacy_loaded.is_auth_nonce_used("eqx1a", 2));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

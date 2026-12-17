@@ -263,8 +263,17 @@ fn handle_create_session_grant(params: &Value, id: &Value, st: &mut NodeState) -
         .register_grant(grant.clone(), current_height, active_chain_id)
     {
         Ok(session_id) => {
-            let rec = st.x402_session_tracker.get(&session_id).unwrap();
-            let spent_today = rec.effective_spent_today(current_height);
+            let (spent_today, total_spent) = {
+                let rec = st.x402_session_tracker.get(&session_id).unwrap();
+                (rec.effective_spent_today(current_height), rec.total_spent)
+            };
+            if let Err(e) = st.persist_x402_state() {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32000, "message": e },
+                    "id": id
+                });
+            }
             json!({
                 "jsonrpc": "2.0",
                 "result": {
@@ -278,9 +287,9 @@ fn handle_create_session_grant(params: &Value, id: &Value, st: &mut NodeState) -
                     "total_spend_cap": grant.total_spend_cap.to_string(),
                     "expires_at_height": grant.expires_at_height,
                     "spent_today": spent_today.to_string(),
-                    "total_spent": rec.total_spent.to_string(),
+                    "total_spent": total_spent.to_string(),
                     "remaining_today": grant.max_spend_per_day.saturating_sub(spent_today).to_string(),
-                    "remaining_total": grant.total_spend_cap.saturating_sub(rec.total_spent).to_string(),
+                    "remaining_total": grant.total_spend_cap.saturating_sub(total_spent).to_string(),
                     "current_height": current_height
                 },
                 "id": id
@@ -630,10 +639,24 @@ fn handle_verify_x402_payment(
 
     match outcome {
         Ok((remaining_today, remaining_total)) => {
+            let (spent_today, total_spent, expires_at_height) = {
+                let updated = st.x402_session_tracker.get(&session_id).unwrap();
+                (
+                    updated.effective_spent_today(eval_height),
+                    updated.total_spent,
+                    updated.grant.expires_at_height,
+                )
+            };
             if settle {
                 st.x402_spent_nonces.insert(nonce_key);
+                if let Err(e) = st.persist_x402_state() {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32000, "message": e },
+                        "id": id
+                    });
+                }
             }
-            let updated = st.x402_session_tracker.get(&session_id).unwrap();
             let receipt_hash: [u8; 32] = {
                 let mut h = Sha256::new();
                 h.update(&x402_payment_payload(
@@ -657,11 +680,11 @@ fn handle_verify_x402_payment(
                     "session_id": to_hex(&session_id),
                     "recipient": st.format_address(&recipient_h160),
                     "amount_atomic": amount_atomic.to_string(),
-                    "spent_today": updated.effective_spent_today(eval_height).to_string(),
-                    "total_spent": updated.total_spent.to_string(),
+                    "spent_today": spent_today.to_string(),
+                    "total_spent": total_spent.to_string(),
                     "remaining_today": remaining_today.to_string(),
                     "remaining_total": remaining_total.to_string(),
-                    "expires_at_height": updated.grant.expires_at_height,
+                    "expires_at_height": expires_at_height,
                     "pq_hybrid_verified": pq_hybrid_verified,
                     "receipt_hash": to_hex(&receipt_hash),
                     "resource": resource,
@@ -1621,6 +1644,10 @@ mod tests {
     fn cleanup(wal: &std::path::Path) {
         let _ = fs::remove_file(wal);
         let _ = fs::remove_file(wal.with_extension("blocks"));
+        let _ = fs::remove_file(wal.with_extension("sessions"));
+        let _ = fs::remove_file(wal.with_extension("faucet"));
+        let _ = fs::remove_file(wal.with_extension("x402_sessions"));
+        let _ = fs::remove_file(wal.with_extension("x402_nonces"));
     }
 
     #[test]
@@ -1977,7 +2004,33 @@ mod tests {
         }));
         assert!(empty_nonce_res["error"].is_object());
 
-        // 4. Mine block #1 and verify NodeState::bootstrap cleanly recovers UTXOs and balances.
+        // Settle a valid x402 payment and verify flat-file persistence across restart.
+        let valid_x402_sig = sign_x402_agent_payment(
+            &agent_seed,
+            9333,
+            &grant.session_id(),
+            &recip_h160,
+            1_000,
+            "persisted-nonce-1",
+            "/api/test",
+        );
+        let valid_x402_payload = json!({
+            "jsonrpc":"2.0",
+            "method":"eqx_verifyX402Payment",
+            "params":{
+                "session_id": sid_hex,
+                "recipient": recip_addr,
+                "amount_atomic": "1000",
+                "nonce": "persisted-nonce-1",
+                "resource": "/api/test",
+                "agent_signature": to_hex(&valid_x402_sig),
+            },
+            "id":5
+        });
+        let settled_res = rpc(valid_x402_payload.clone());
+        assert_eq!(settled_res["result"]["settled"], true, "settled_res={:?}", settled_res);
+
+        // 4. Mine block #1 and verify NodeState::bootstrap cleanly recovers UTXOs, balances, and x402 state.
         let shutdown = std::sync::atomic::AtomicBool::new(false);
         let _ = crate::miner::seal_one_testnet_block(&node, &shutdown).unwrap();
         let height_before;
@@ -1998,7 +2051,33 @@ mod tests {
         assert_eq!(reopened.storage.tip_height(), height_before);
         assert_eq!(*reopened.balances.get(&owner_addr).unwrap_or(&0), bal_before);
         assert!(reopened.utxo_index.contains_key(&owner_h160));
-        drop(reopened);
+        assert_eq!(
+            reopened
+                .x402_session_tracker
+                .get(&grant.session_id())
+                .unwrap()
+                .total_spent,
+            1_000
+        );
+
+        let reopened_node = Arc::new(Mutex::new(reopened));
+        let replay_body = valid_x402_payload.to_string();
+        let (_, replay_str, _) = route_http_request(
+            "POST / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            replay_body.as_bytes(),
+            &reopened_node,
+            &bc,
+        );
+        let replay_res: Value = serde_json::from_str(&replay_str).unwrap();
+        assert!(
+            replay_res["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("replay"),
+            "persisted x402 nonce must block replay after restart: {:?}",
+            replay_res
+        );
+        drop(reopened_node);
 
         cleanup(&wal);
     }

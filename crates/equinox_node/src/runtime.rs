@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -140,6 +140,107 @@ impl PeerBroadcaster {
     }
 }
 
+pub const MAX_X402_SPENT_NONCES: usize = 100_000;
+
+/// Bounded FIFO replay-protection cache for HTTP x402 nonces with flat-file persistence.
+#[derive(Debug, Clone)]
+pub struct BoundedX402NonceCache {
+    set: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+    max_entries: usize,
+}
+
+impl Default for BoundedX402NonceCache {
+    fn default() -> Self {
+        Self::new(MAX_X402_SPENT_NONCES)
+    }
+}
+
+impl BoundedX402NonceCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub fn contains(&self, key: &[u8; 32]) -> bool {
+        self.set.contains(key)
+    }
+
+    pub fn insert(&mut self, key: [u8; 32]) -> bool {
+        if self.set.contains(&key) {
+            return false;
+        }
+        while self.set.len() >= self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        if self.set.insert(key) {
+            self.order.push_back(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    pub fn encode_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(16 + self.order.len() * 32);
+        buf.extend_from_slice(b"EQXX402N");
+        buf.extend_from_slice(&(self.order.len() as u32).to_le_bytes());
+        for key in &self.order {
+            buf.extend_from_slice(key);
+        }
+        let crc = crc32fast::hash(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf
+    }
+
+    pub fn decode_bytes(raw: &[u8]) -> Result<Self, String> {
+        if raw.len() < 16 {
+            return Err("Invalid x402 nonce snapshot length".to_string());
+        }
+        let body = &raw[..raw.len() - 4];
+        let stored_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
+        if crc32fast::hash(body) != stored_crc || &body[0..8] != b"EQXX402N" {
+            return Err("Invalid x402 nonce snapshot header or checksum".to_string());
+        }
+        let count = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+        let expected_body_len = 12usize
+            .checked_add(
+                count
+                    .checked_mul(32)
+                    .ok_or_else(|| "x402 nonce snapshot size overflow".to_string())?,
+            )
+            .ok_or_else(|| "x402 nonce snapshot size overflow".to_string())?;
+        if body.len() != expected_body_len {
+            return Err("Corrupt x402 nonce snapshot length".to_string());
+        }
+        let mut cache = Self::new(MAX_X402_SPENT_NONCES);
+        let mut off = 12usize;
+        for _ in 0..count {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&body[off..off + 32]);
+            off += 32;
+            cache.insert(key);
+        }
+        Ok(cache)
+    }
+}
+
 pub struct NodeState {
     pub mode: NetworkMode,
     pub storage: UtxoStorageEngine,
@@ -167,6 +268,8 @@ pub struct NodeState {
     pub blocks_by_height: BTreeMap<u64, FullBlock>,
     pub blocks_path: PathBuf,
     pub sessions_path: PathBuf,
+    pub x402_sessions_path: PathBuf,
+    pub x402_nonces_path: PathBuf,
     pub faucet_path: PathBuf,
     pub recent_blocks: Vec<BlockSummary>,
     pub faucet_nonce: u64,
@@ -176,7 +279,7 @@ pub struct NodeState {
     pub launchpad: FairLaunchpadRegistry,
     pub session_tracker: SessionSpendTracker,
     pub x402_session_tracker: SessionSpendTracker,
-    pub x402_spent_nonces: HashSet<[u8; 32]>,
+    pub x402_spent_nonces: BoundedX402NonceCache,
     pub auto_sealer_enabled: bool,
 }
 
@@ -280,7 +383,9 @@ fn append_saved_block(path: &Path, blk: &FullBlock) -> Result<(), String> {
 
 /// Atomically writes `data` to `path` via write-temp + fsync + rename so crash/power loss never leaves partial state.
 fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
     {
         let mut f = File::create(&tmp)
             .map_err(|e| format!("Failed to create temp file {}: {}", tmp.display(), e))?;
@@ -358,6 +463,8 @@ impl NodeState {
         let wal_ref = wal_path.as_ref();
         let blocks_path = wal_ref.with_extension("blocks");
         let sessions_path = wal_ref.with_extension("sessions");
+        let x402_sessions_path = wal_ref.with_extension("x402_sessions");
+        let x402_nonces_path = wal_ref.with_extension("x402_nonces");
         let faucet_path = wal_ref.with_extension("faucet");
         let saved_faucet = if mode == NetworkMode::Testnet {
             load_faucet_records(&faucet_path)
@@ -468,6 +575,14 @@ impl NodeState {
             .ok()
             .and_then(|raw| SessionSpendTracker::decode_bytes(&raw).ok())
             .unwrap_or_default();
+        let saved_x402_sessions = fs::read(&x402_sessions_path)
+            .ok()
+            .and_then(|raw| SessionSpendTracker::decode_bytes(&raw).ok())
+            .unwrap_or_default();
+        let saved_x402_nonces = fs::read(&x402_nonces_path)
+            .ok()
+            .and_then(|raw| BoundedX402NonceCache::decode_bytes(&raw).ok())
+            .unwrap_or_default();
 
         let genesis_summary = BlockSummary {
             height: 0,
@@ -506,6 +621,8 @@ impl NodeState {
             blocks_by_height: BTreeMap::new(),
             blocks_path: blocks_path.clone(),
             sessions_path,
+            x402_sessions_path,
+            x402_nonces_path,
             faucet_path,
             recent_blocks: vec![genesis_summary],
             faucet_nonce: saved_faucet.len() as u64,
@@ -521,8 +638,8 @@ impl NodeState {
             },
             launchpad: FairLaunchpadRegistry::new(),
             session_tracker: saved_sessions,
-            x402_session_tracker: SessionSpendTracker::new(),
-            x402_spent_nonces: HashSet::new(),
+            x402_session_tracker: saved_x402_sessions,
+            x402_spent_nonces: saved_x402_nonces,
             auto_sealer_enabled: false,
         };
 
@@ -1088,6 +1205,18 @@ impl NodeState {
         self.balances.get(&canonical).copied().unwrap_or(0)
     }
 
+    pub fn persist_x402_state(&self) -> Result<(), String> {
+        atomic_write_file(
+            &self.x402_sessions_path,
+            &self.x402_session_tracker.encode_bytes(),
+        )?;
+        atomic_write_file(
+            &self.x402_nonces_path,
+            &self.x402_spent_nonces.encode_bytes(),
+        )?;
+        Ok(())
+    }
+
     pub fn pending_balance_for_hash160(&mut self, h160: &[u8; 20]) -> (u128, u128) {
         self.mempool.pending_balance_delta(h160, &mut self.storage)
     }
@@ -1514,5 +1643,36 @@ mod tests {
 
         let _ = std::fs::remove_file(&wal);
         let _ = std::fs::remove_file(wal.with_extension("blocks"));
+    }
+
+    #[test]
+    fn test_bounded_x402_nonce_cache_fifo_eviction_and_snapshot_roundtrip() {
+        let mut cache = BoundedX402NonceCache::new(3);
+        let k1 = [0x01u8; 32];
+        let k2 = [0x02u8; 32];
+        let k3 = [0x03u8; 32];
+        let k4 = [0x04u8; 32];
+
+        assert!(cache.insert(k1));
+        assert!(cache.insert(k2));
+        assert!(cache.insert(k3));
+        assert!(!cache.insert(k2));
+        assert_eq!(cache.len(), 3);
+
+        // Inserting k4 must evict oldest (k1) while preserving k2 and k3
+        assert!(cache.insert(k4));
+        assert_eq!(cache.len(), 3);
+        assert!(!cache.contains(&k1));
+        assert!(cache.contains(&k2));
+        assert!(cache.contains(&k3));
+        assert!(cache.contains(&k4));
+
+        let encoded = cache.encode_bytes();
+        let decoded = BoundedX402NonceCache::decode_bytes(&encoded).expect("decode x402 nonces");
+        assert_eq!(decoded.len(), 3);
+        assert!(!decoded.contains(&k1));
+        assert!(decoded.contains(&k2));
+        assert!(decoded.contains(&k3));
+        assert!(decoded.contains(&k4));
     }
 }

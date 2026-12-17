@@ -554,8 +554,12 @@
 
   async function toggleHook(hookId, enabled) {
     if (state.nodeLive) {
-      await rpc("eqx_setSwapHookEnabled", { hook_id: hookId, enabled: enabled });
-      await syncFromNode();
+      try {
+        await rpc("eqx_setSwapHookEnabled", { hook_id: hookId, enabled: enabled });
+        await syncFromNode();
+      } catch (e) {
+        if (typeof showToast === "function") showToast("Hook auth required: " + (e.message || "Owner Ed25519 signature required"));
+      }
       return;
     }
     state.hooks.forEach(function (h) {
@@ -567,9 +571,13 @@
 
   async function removeHook(hookId) {
     if (state.nodeLive) {
-      await rpc("eqx_removeSwapHook", { hook_id: hookId });
-      if (state.activeHookId === hookId) state.activeHookId = "standard";
-      await syncFromNode();
+      try {
+        await rpc("eqx_removeSwapHook", { hook_id: hookId });
+        if (state.activeHookId === hookId) state.activeHookId = "standard";
+        await syncFromNode();
+      } catch (e) {
+        if (typeof showToast === "function") showToast("Hook auth required: " + (e.message || "Owner Ed25519 signature required"));
+      }
       return;
     }
     state.hooks = state.hooks.filter(function (h) { return h.hook_id !== hookId; });

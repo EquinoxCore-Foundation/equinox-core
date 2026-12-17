@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use equinox_consensus::ATOMIC_UNITS_PER_EQX;
+use equinox_crypto::address::hash160;
+use equinox_crypto::signer::verify_canonical;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -28,6 +30,8 @@ pub const MAX_RULES_PER_HOOK: usize = 16;
 pub const MAX_LIST_ADDRS_PER_RULE: usize = 64;
 pub const MAX_HOOK_LOGS: usize = 100;
 pub const MAX_TAG_BYTES: usize = 64;
+pub const DOMAIN_SWAP_HOOK_AUTH_V1: &[u8] = b"EQX_SWAP_HOOK_AUTH_V1";
+pub const MAX_HOOK_AUTH_NONCES: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeeTierPreset {
@@ -1063,6 +1067,8 @@ pub struct TestnetDexEngine {
     pub trader_rebates: HashMap<String, u128>,
     pub dca_executions: HashMap<(String, String), u64>,
     pub hook_logs: Vec<SwapHookExecutionLog>,
+    pub used_hook_auth_nonces: HashSet<([u8; 32], u64)>,
+    pub hook_auth_nonce_order: VecDeque<([u8; 32], u64)>,
     hook_nonce: u64,
 }
 
@@ -1080,6 +1086,8 @@ impl TestnetDexEngine {
             trader_rebates: HashMap::new(),
             dca_executions: HashMap::new(),
             hook_logs: Vec::new(),
+            used_hook_auth_nonces: HashSet::new(),
+            hook_auth_nonce_order: VecDeque::new(),
             hook_nonce: 0,
         };
 
@@ -1113,6 +1121,8 @@ impl TestnetDexEngine {
             trader_rebates: HashMap::new(),
             dca_executions: HashMap::new(),
             hook_logs: Vec::new(),
+            used_hook_auth_nonces: HashSet::new(),
+            hook_auth_nonce_order: VecDeque::new(),
             hook_nonce: 0,
         }
     }
@@ -1162,6 +1172,148 @@ impl TestnetDexEngine {
         Ok(pool)
     }
 
+    fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
+        let bytes = s.as_bytes();
+        buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    }
+
+    pub fn hook_register_payload(
+        chain_id: u64,
+        pool_id: &str,
+        name: &str,
+        owner: &str,
+        phase: HookPhase,
+        custom_hook_id: Option<&str>,
+        nonce: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(b"EQX_HOOK_REGISTER_V1");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        Self::push_lp_str(&mut buf, pool_id.trim());
+        Self::push_lp_str(&mut buf, name.trim());
+        Self::push_lp_str(&mut buf, owner.trim());
+        Self::push_lp_str(&mut buf, phase.as_str());
+        Self::push_lp_str(&mut buf, custom_hook_id.map(str::trim).unwrap_or(""));
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf
+    }
+
+    pub fn hook_toggle_payload(
+        chain_id: u64,
+        hook_id: &str,
+        enabled: bool,
+        nonce: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(96);
+        buf.extend_from_slice(b"EQX_HOOK_TOGGLE_V1");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        Self::push_lp_str(&mut buf, hook_id.trim());
+        buf.push(u8::from(enabled));
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf
+    }
+
+    pub fn hook_remove_payload(chain_id: u64, hook_id: &str, nonce: u64) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(96);
+        buf.extend_from_slice(b"EQX_HOOK_REMOVE_V1");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        Self::push_lp_str(&mut buf, hook_id.trim());
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf
+    }
+
+    fn verify_hook_owner_signature(
+        &self,
+        expected_owner_h160: &[u8; 20],
+        owner_pubkey: &[u8; 32],
+        payload: &[u8],
+        owner_signature: &[u8; 64],
+        nonce: u64,
+    ) -> Result<(), String> {
+        if hash160(owner_pubkey) != *expected_owner_h160 {
+            return Err("Owner public key does not match hook owner address".to_string());
+        }
+        verify_canonical(
+            owner_pubkey,
+            DOMAIN_SWAP_HOOK_AUTH_V1,
+            payload,
+            owner_signature,
+        )
+        .map_err(|_| "Invalid Ed25519 hook owner signature".to_string())?;
+        if self.used_hook_auth_nonces.contains(&(*owner_pubkey, nonce)) {
+            return Err("Replay rejected: hook authorization nonce already used".to_string());
+        }
+        Ok(())
+    }
+
+    fn record_hook_auth_nonce(&mut self, owner_pubkey: [u8; 32], nonce: u64) {
+        let key = (owner_pubkey, nonce);
+        if self.used_hook_auth_nonces.contains(&key) {
+            return;
+        }
+        while self.used_hook_auth_nonces.len() >= MAX_HOOK_AUTH_NONCES {
+            if let Some(oldest) = self.hook_auth_nonce_order.pop_front() {
+                self.used_hook_auth_nonces.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        if self.used_hook_auth_nonces.insert(key) {
+            self.hook_auth_nonce_order.push_back(key);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_swap_hook_authorized(
+        &mut self,
+        name: &str,
+        pool_id: &str,
+        owner: &str,
+        expected_owner_h160: &[u8; 20],
+        owner_pubkey: &[u8; 32],
+        owner_signature: &[u8; 64],
+        nonce: u64,
+        chain_id: u64,
+        phase: HookPhase,
+        priority: u32,
+        enabled: bool,
+        rules: Vec<HookRule>,
+        current_height: u64,
+        custom_hook_id: Option<&str>,
+    ) -> Result<SwapHook, String> {
+        let payload = Self::hook_register_payload(
+            chain_id,
+            pool_id,
+            name,
+            owner,
+            phase,
+            custom_hook_id,
+            nonce,
+        );
+        self.verify_hook_owner_signature(
+            expected_owner_h160,
+            owner_pubkey,
+            &payload,
+            owner_signature,
+            nonce,
+        )?;
+        let hook = self.register_swap_hook(
+            name,
+            pool_id,
+            owner,
+            phase,
+            priority,
+            enabled,
+            rules,
+            current_height,
+            custom_hook_id,
+        )?;
+        self.record_hook_auth_nonce(*owner_pubkey, nonce);
+        Ok(hook)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn register_swap_hook(
         &mut self,
         name: &str,
@@ -1237,19 +1389,66 @@ impl TestnetDexEngine {
         Ok(hook)
     }
 
-    pub fn set_hook_enabled(&mut self, hook_id: &str, enabled: bool) -> Result<SwapHook, String> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_hook_enabled(
+        &mut self,
+        hook_id: &str,
+        enabled: bool,
+        expected_owner_h160: &[u8; 20],
+        owner_pubkey: &[u8; 32],
+        owner_signature: &[u8; 64],
+        nonce: u64,
+        chain_id: u64,
+    ) -> Result<SwapHook, String> {
+        let key = hook_id.trim();
+        if !self.hooks.contains_key(key) {
+            return Err(format!("Swap hook '{}' not found", hook_id));
+        }
+        let payload = Self::hook_toggle_payload(chain_id, key, enabled, nonce);
+        self.verify_hook_owner_signature(
+            expected_owner_h160,
+            owner_pubkey,
+            &payload,
+            owner_signature,
+            nonce,
+        )?;
         let hook = self
             .hooks
-            .get_mut(hook_id.trim())
+            .get_mut(key)
             .ok_or_else(|| format!("Swap hook '{}' not found", hook_id))?;
         hook.enabled = enabled;
-        Ok(hook.clone())
+        let updated = hook.clone();
+        self.record_hook_auth_nonce(*owner_pubkey, nonce);
+        Ok(updated)
     }
 
-    pub fn remove_hook(&mut self, hook_id: &str) -> Result<SwapHook, String> {
-        self.hooks
-            .remove(hook_id.trim())
-            .ok_or_else(|| format!("Swap hook '{}' not found", hook_id))
+    pub fn remove_hook(
+        &mut self,
+        hook_id: &str,
+        expected_owner_h160: &[u8; 20],
+        owner_pubkey: &[u8; 32],
+        owner_signature: &[u8; 64],
+        nonce: u64,
+        chain_id: u64,
+    ) -> Result<SwapHook, String> {
+        let key = hook_id.trim();
+        if !self.hooks.contains_key(key) {
+            return Err(format!("Swap hook '{}' not found", hook_id));
+        }
+        let payload = Self::hook_remove_payload(chain_id, key, nonce);
+        self.verify_hook_owner_signature(
+            expected_owner_h160,
+            owner_pubkey,
+            &payload,
+            owner_signature,
+            nonce,
+        )?;
+        let removed = self
+            .hooks
+            .remove(key)
+            .ok_or_else(|| format!("Swap hook '{}' not found", hook_id))?;
+        self.record_hook_auth_nonce(*owner_pubkey, nonce);
+        Ok(removed)
     }
 
     fn sorted_hooks_for_pool(

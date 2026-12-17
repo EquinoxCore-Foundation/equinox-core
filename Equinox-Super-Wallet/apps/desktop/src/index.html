@@ -1964,11 +1964,20 @@ function downloadEncryptedBackup() {
   var a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([data], { type: "application/json" })); a.download = "Equinox_Keystore.json"; a.click();
 }
 
-function addDeFiLiquidity() { var eqx = parseFloat(document.getElementById("lpAddEqx").value) || 0; S.eqx -= eqx; S.poolEqx += eqx; updateAllUI(); showToast("Added " + eqx + " EQX"); }
-function removeDeFiLiquidity() { var eqx = S.poolEqx * 0.1; S.poolEqx -= eqx; S.eqx += eqx; updateAllUI(); showToast("Removed 10% LP"); }
-function harvestDeFiYield() { S.eqx += 14.20; updateAllUI(); showToast("Claimed +14.20 EQX"); }
-function stakeMoreEqx() { var amt = parseFloat(document.getElementById("stkAmt").value) || 0; S.eqx -= amt; S.staked += amt; updateAllUI(); showToast("Staked " + amt + " EQX"); }
-function claimO1Dividend() { var d = S.div; S.eqx += d; S.div = 0; updateAllUI(); showToast("Claimed " + d.toFixed(4) + " EQX"); }
+function requireLiveRpcAction(actionLabel) {
+  var cfg = window.EQX_NETWORK && typeof window.EQX_NETWORK.getConfig === "function" ? window.EQX_NETWORK.getConfig() : null;
+  var netTag = cfg && cfg.rpcUrl ? " (" + cfg.rpcUrl + ")" : "";
+  showToast("Testnet/RPC required: " + actionLabel + " must be signed via Tauri IPC Vault & verified on-chain" + netTag + ".");
+}
+function addDeFiLiquidity() { requireLiveRpcAction("Liquidity deposits"); }
+function removeDeFiLiquidity() { requireLiveRpcAction("Liquidity withdrawals"); }
+function harvestDeFiYield() { requireLiveRpcAction("DeFi yield claims"); }
+function stakeMoreEqx() {
+  var amt = parseFloat(document.getElementById("stkAmt").value) || 0;
+  if (amt <= 0) { showToast("Enter a valid positive EQX stake amount."); return; }
+  requireLiveRpcAction("Staking");
+}
+function claimO1Dividend() { requireLiveRpcAction("O1 dividend claims"); }
 function mintNewNft() {
   var name = String(document.getElementById("nftName").value || "");
   S.nftCount += 1;
@@ -1990,11 +1999,33 @@ function exportTaxReport() {
   var csv = "Account,EQX,USDT,BTC,BNB,ETH\n" + S.acctName + "," + S.eqx + "," + S.usdt + "," + S.btc + "," + S.bnb + "," + S.eth + "\n";
   var a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = "Equinox_Statement.csv"; a.click();
 }
-function mineBlockAction() { S.height += 1; S.minted += 0.4064; S.eqx += 0.4064 * 0.983; S.div += 0.4064 * 0.017 * 0.25; updateAllUI(); showToast("Mined Block #" + S.height); }
+async function mineBlockAction() {
+  var cfg = window.EQX_NETWORK && typeof window.EQX_NETWORK.getConfig === "function" ? window.EQX_NETWORK.getConfig() : null;
+  if (!cfg || !cfg.rpcUrl) {
+    showToast("Testnet/RPC required: Block production runs on equinox_node (--mine / Testnet Auto-Sealer).");
+    return;
+  }
+  try {
+    var res = await fetch(cfg.rpcUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eqx_getChainInfo", params: [] })
+    });
+    var d = await res.json();
+    if (d && d.result && typeof d.result.tip_height === "number") {
+      S.height = d.result.tip_height;
+      updateAllUI();
+      showToast("Synced live RPC chain tip #" + d.result.tip_height + " (mining runs on equinox_node).");
+      return;
+    }
+  } catch (e) {}
+  showToast("Testnet/RPC required: Connect to a live equinox_node RPC to query block status.");
+}
 function toggleBgMiner() {
+  if (autoMiner) { clearInterval(autoMiner); autoMiner = null; }
   var btn = document.getElementById("autoMineToggleBtn");
-  if (autoMiner) { clearInterval(autoMiner); autoMiner = null; btn.innerText = "Start Auto-Miner"; }
-  else { autoMiner = setInterval(mineBlockAction, 2200); btn.innerText = "Stop Auto-Miner"; }
+  if (btn) btn.innerText = "Start Auto-Miner";
+  showToast("Testnet/RPC required: Block mining is handled by equinox_node (--mine / Testnet Auto-Sealer), not browser simulation.");
 }
 function searchExplorer() {
   var q = document.getElementById("expQuery").value.trim() || S.height;

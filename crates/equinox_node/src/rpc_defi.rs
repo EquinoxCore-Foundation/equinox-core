@@ -3,10 +3,11 @@
 use serde_json::{json, Value};
 
 use crate::dex_hooks::{
-    FeeTierConfig, FeeTierPreset, HookPhase, HookRule, BPS_DENOMINATOR, FEE_TIER_HIGH_VOLATILITY_BPS,
-    FEE_TIER_STABLE_BPS, FEE_TIER_STANDARD_BPS, SPLIT_BUILDER_BPS, SPLIT_FOUNDER_BPS,
-    SPLIT_LP_BPS,
+    FeeTierConfig, FeeTierPreset, HookPhase, HookRule, TestnetDexEngine, BPS_DENOMINATOR,
+    FEE_TIER_HIGH_VOLATILITY_BPS, FEE_TIER_STABLE_BPS, FEE_TIER_STANDARD_BPS, SPLIT_BUILDER_BPS,
+    SPLIT_FOUNDER_BPS, SPLIT_LP_BPS,
 };
+use crate::genesis::from_hex;
 use crate::launchpad::{
     FairLaunchConfig, LaunchMode, DEFAULT_AUCTION_DURATION_SECS, MIN_LP_LOCK_BLOCKS,
     VESTING_LOCK_30_DAYS_SECS,
@@ -136,6 +137,20 @@ fn get_bool_param(params: &Value, keys: &[&str], pos: Option<usize>) -> Option<b
         }
     }
     None
+}
+
+fn get_fixed_hex_param<const N: usize>(params: &Value, keys: &[&str]) -> Result<[u8; N], String> {
+    let raw = get_str_param(params, keys, None)
+        .ok_or_else(|| format!("Missing required hex field '{}'", keys[0]))?;
+    let clean = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    let bytes = from_hex(clean)?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("Field '{}' must decode to exactly {} bytes", keys[0], N))
 }
 
 fn parse_fee_config_from_params(
@@ -489,11 +504,24 @@ pub fn dispatch_testnet_defi_rpc(
             };
             let pool_id = get_str_param(params, &["pool_id"], Some(1))
                 .unwrap_or_else(|| "EQX_USDT".to_string());
-            let owner = get_str_param(params, &["owner", "address"], Some(2))
-                .unwrap_or_else(|| st.miner_address.clone());
-            if st.decode_network_address(owner.trim()).is_err() {
-                return err_resp(id, -32602, "Invalid Testnet hook owner address");
-            }
+            let Some(owner) = get_str_param(params, &["owner", "address"], Some(2)) else {
+                return err_resp(id, -32602, "Missing hook 'owner' address");
+            };
+            let owner_h160 = match st.decode_network_address(owner.trim()) {
+                Ok(h) => h,
+                Err(_) => return err_resp(id, -32602, "Invalid Testnet hook owner address"),
+            };
+            let owner_pubkey = match get_fixed_hex_param::<32>(params, &["owner_pubkey"]) {
+                Ok(pk) => pk,
+                Err(e) => return err_resp(id, -32602, e),
+            };
+            let owner_signature = match get_fixed_hex_param::<64>(params, &["owner_signature"]) {
+                Ok(sig) => sig,
+                Err(e) => return err_resp(id, -32602, e),
+            };
+            let Some(nonce) = get_u64_param(params, &["nonce"], None) else {
+                return err_resp(id, -32602, "Missing required u64 'nonce' for hook signature");
+            };
             let phase_str = get_str_param(params, &["phase"], Some(3))
                 .unwrap_or_else(|| "before_swap".to_string());
             let phase = match HookPhase::from_str(&phase_str) {
@@ -531,10 +559,15 @@ pub fn dispatch_testnet_defi_rpc(
                 }
             };
 
-            match st.dex.register_swap_hook(
+            match st.dex.register_swap_hook_authorized(
                 &name,
                 &pool_id,
                 &owner,
+                &owner_h160,
+                &owner_pubkey,
+                &owner_signature,
+                nonce,
+                chain_id,
                 phase,
                 priority,
                 enabled,
@@ -594,7 +627,32 @@ pub fn dispatch_testnet_defi_rpc(
             let Some(enabled) = get_bool_param(params, &["enabled"], Some(1)) else {
                 return err_resp(id, -32602, "Missing boolean 'enabled'");
             };
-            match st.dex.set_hook_enabled(&hook_id, enabled) {
+            let owner_pubkey = match get_fixed_hex_param::<32>(params, &["owner_pubkey"]) {
+                Ok(pk) => pk,
+                Err(e) => return err_resp(id, -32602, e),
+            };
+            let owner_signature = match get_fixed_hex_param::<64>(params, &["owner_signature"]) {
+                Ok(sig) => sig,
+                Err(e) => return err_resp(id, -32602, e),
+            };
+            let Some(nonce) = get_u64_param(params, &["nonce"], None) else {
+                return err_resp(id, -32602, "Missing required u64 'nonce' for hook signature");
+            };
+            let Some(hook_owner) = st.dex.hooks.get(hook_id.trim()).map(|h| h.owner.clone()) else {
+                return err_resp(id, -32004, format!("Swap hook '{}' not found", hook_id));
+            };
+            let Ok(expected_owner_h160) = st.decode_network_address(hook_owner.trim()) else {
+                return err_resp(id, -32010, "Stored hook owner address is invalid");
+            };
+            match st.dex.set_hook_enabled(
+                &hook_id,
+                enabled,
+                &expected_owner_h160,
+                &owner_pubkey,
+                &owner_signature,
+                nonce,
+                chain_id,
+            ) {
                 Ok(hook) => ok_resp(
                     id,
                     json!({
@@ -603,7 +661,7 @@ pub fn dispatch_testnet_defi_rpc(
                         "hook": hook.to_json()
                     }),
                 ),
-                Err(e) => err_resp(id, -32004, e),
+                Err(e) => err_resp(id, -32010, e),
             }
         }
 
@@ -611,7 +669,31 @@ pub fn dispatch_testnet_defi_rpc(
             let Some(hook_id) = get_str_param(params, &["hook_id"], Some(0)) else {
                 return err_resp(id, -32602, "Missing hook_id");
             };
-            match st.dex.remove_hook(&hook_id) {
+            let owner_pubkey = match get_fixed_hex_param::<32>(params, &["owner_pubkey"]) {
+                Ok(pk) => pk,
+                Err(e) => return err_resp(id, -32602, e),
+            };
+            let owner_signature = match get_fixed_hex_param::<64>(params, &["owner_signature"]) {
+                Ok(sig) => sig,
+                Err(e) => return err_resp(id, -32602, e),
+            };
+            let Some(nonce) = get_u64_param(params, &["nonce"], None) else {
+                return err_resp(id, -32602, "Missing required u64 'nonce' for hook signature");
+            };
+            let Some(hook_owner) = st.dex.hooks.get(hook_id.trim()).map(|h| h.owner.clone()) else {
+                return err_resp(id, -32004, format!("Swap hook '{}' not found", hook_id));
+            };
+            let Ok(expected_owner_h160) = st.decode_network_address(hook_owner.trim()) else {
+                return err_resp(id, -32010, "Stored hook owner address is invalid");
+            };
+            match st.dex.remove_hook(
+                &hook_id,
+                &expected_owner_h160,
+                &owner_pubkey,
+                &owner_signature,
+                nonce,
+                chain_id,
+            ) {
                 Ok(hook) => ok_resp(
                     id,
                     json!({
@@ -620,7 +702,7 @@ pub fn dispatch_testnet_defi_rpc(
                         "removed_hook_id": hook.hook_id
                     }),
                 ),
-                Err(e) => err_resp(id, -32004, e),
+                Err(e) => err_resp(id, -32010, e),
             }
         }
 
@@ -1427,7 +1509,11 @@ mod tests {
     fn test_programmable_swap_hooks_builtin_custom_and_liquidity_rpcs() {
         let (node, bc, wal) = test_node("swap_hooks");
         let trader = testnet_addr();
-        let lp_provider = testnet_addr();
+        let lp_provider_seed = SecretSeed::generate();
+        let lp_provider = encode_address_for_network(
+            &lp_provider_seed.public_key_bytes(),
+            AddressNetwork::Testnet,
+        );
 
         // 1. Test "anti_whale_2pct" hook: blocks trade with > 2% price impact, allows <= 2%
         let sim_over_2pct = call_rpc(
@@ -1494,7 +1580,17 @@ mod tests {
         assert_eq!(dca_res["result"]["auto_dca"], true);
         assert_eq!(dca_res["result"]["auto_dca_count"], 1);
 
-        // 3. Test custom "@builder.eqx" hook handle (both ad-hoc and registered with custom rules)
+        // 3. Test custom "@builder.eqx" hook handle (signed by owner)
+        let reg_payload = TestnetDexEngine::hook_register_payload(
+            9333,
+            "EQX_USDT",
+            "Builder VIP Rebate",
+            &lp_provider,
+            HookPhase::Both,
+            Some("@builder.eqx"),
+            1,
+        );
+        let reg_sig = lp_provider_seed.sign_domain(crate::dex_hooks::DOMAIN_SWAP_HOOK_AUTH_V1, &reg_payload);
         let reg_builder = call_rpc(
             &node,
             &bc,
@@ -1506,6 +1602,9 @@ mod tests {
                     "pool_id":"EQX_USDT",
                     "hook_id":"@builder.eqx",
                     "owner": lp_provider,
+                    "owner_pubkey": crate::genesis::to_hex(&lp_provider_seed.public_key_bytes()),
+                    "owner_signature": crate::genesis::to_hex(&reg_sig),
+                    "nonce": 1,
                     "phase":"both",
                     "rules":[
                         { "type": "protocol_cashback_bps", "rebate_bps": 1500 },
@@ -1887,13 +1986,20 @@ mod tests {
 
     #[test]
     fn test_security_audit_defi_math_hooks_and_fee_guards() {
-        use crate::dex_hooks::{DexPool, FeeTierConfig, HookPhase, HookRule, BPS_DENOMINATOR};
+        use crate::dex_hooks::{
+            DexPool, FeeTierConfig, HookPhase, HookRule, BPS_DENOMINATOR, DOMAIN_SWAP_HOOK_AUTH_V1,
+        };
+        use crate::genesis::to_hex;
         use equinox_crypto::address::{encode_address_for_network, AddressNetwork};
         use equinox_crypto::signer::SecretSeed;
 
         let (node, bc, wal) = test_node("audit_defi_sec");
-        let creator = encode_address_for_network(&SecretSeed::generate().public_key_bytes(), AddressNetwork::Testnet);
-        let trader = encode_address_for_network(&SecretSeed::generate().public_key_bytes(), AddressNetwork::Testnet);
+        let creator_seed = SecretSeed::generate();
+        let creator =
+            encode_address_for_network(&creator_seed.public_key_bytes(), AddressNetwork::Testnet);
+        let attacker_seed = SecretSeed::generate();
+        let trader =
+            encode_address_for_network(&SecretSeed::generate().public_key_bytes(), AddressNetwork::Testnet);
 
         // 1. eqx_createLaunch rejects decimals > 18 (prevents u8 truncation wrap).
         let bad_dec = call_rpc(
@@ -1941,8 +2047,9 @@ mod tests {
             .unwrap()
             .contains("undercut pool base_fee_bps"));
 
-        // 3. eqx_registerSwapHook rejects duplicate custom_hook_id overwrite + empty trader bypass + cashback > 100%.
-        let reg1 = call_rpc(
+        // 3. eqx_registerSwapHook requires valid owner Ed25519 signature, rejects hijack/unsigned/replay,
+        //    and enforces owner Ed25519 signatures on eqx_setSwapHookEnabled & eqx_removeSwapHook.
+        let unsigned_reg = call_rpc(
             &node,
             &bc,
             json!({
@@ -1956,10 +2063,53 @@ mod tests {
                     "phase":"before_swap",
                     "rules":[{"type":"address_denylist","addresses":[creator]}]
                 },
+                "id":30
+            }),
+        );
+        assert!(unsigned_reg["error"].is_object());
+
+        let reg_payload = TestnetDexEngine::hook_register_payload(
+            9333,
+            "EQX_USDT",
+            "DenylistGuard",
+            &creator,
+            HookPhase::BeforeSwap,
+            Some("@guard_hook.eqx"),
+            10,
+        );
+        let reg_sig = creator_seed.sign_domain(DOMAIN_SWAP_HOOK_AUTH_V1, &reg_payload);
+        let reg1 = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_registerSwapHook",
+                "params":{
+                    "hook_id":"@guard_hook.eqx",
+                    "pool_id":"EQX_USDT",
+                    "name":"DenylistGuard",
+                    "owner": creator,
+                    "owner_pubkey": to_hex(&creator_seed.public_key_bytes()),
+                    "owner_signature": to_hex(&reg_sig),
+                    "nonce": 10,
+                    "phase":"before_swap",
+                    "rules":[{"type":"address_denylist","addresses":[creator]}]
+                },
                 "id":3
             }),
         );
         assert_eq!(reg1["result"]["ok"], true);
+
+        let hijack_payload = TestnetDexEngine::hook_register_payload(
+            9333,
+            "EQX_USDT",
+            "Hijack",
+            &creator,
+            HookPhase::BeforeSwap,
+            Some("@guard_hook.eqx"),
+            11,
+        );
+        let hijack_sig = creator_seed.sign_domain(DOMAIN_SWAP_HOOK_AUTH_V1, &hijack_payload);
         let reg_dup = call_rpc(
             &node,
             &bc,
@@ -1971,6 +2121,9 @@ mod tests {
                     "pool_id":"EQX_USDT",
                     "name":"Hijack",
                     "owner": creator,
+                    "owner_pubkey": to_hex(&creator_seed.public_key_bytes()),
+                    "owner_signature": to_hex(&hijack_sig),
+                    "nonce": 11,
                     "phase":"before_swap",
                     "rules":[]
                 },
@@ -1978,6 +2131,126 @@ mod tests {
             }),
         );
         assert!(reg_dup["error"].is_object());
+
+        // Foreign key attempting to toggle or remove @guard_hook.eqx must be rejected
+        let rogue_toggle_payload =
+            TestnetDexEngine::hook_toggle_payload(9333, "@guard_hook.eqx", false, 1);
+        let rogue_toggle_sig =
+            attacker_seed.sign_domain(DOMAIN_SWAP_HOOK_AUTH_V1, &rogue_toggle_payload);
+        let rogue_toggle = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_setSwapHookEnabled",
+                "params":{
+                    "hook_id":"@guard_hook.eqx",
+                    "enabled": false,
+                    "owner_pubkey": to_hex(&attacker_seed.public_key_bytes()),
+                    "owner_signature": to_hex(&rogue_toggle_sig),
+                    "nonce": 1
+                },
+                "id":31
+            }),
+        );
+        assert!(rogue_toggle["error"].is_object());
+
+        let rogue_remove_payload =
+            TestnetDexEngine::hook_remove_payload(9333, "@guard_hook.eqx", 2);
+        let rogue_remove_sig =
+            attacker_seed.sign_domain(DOMAIN_SWAP_HOOK_AUTH_V1, &rogue_remove_payload);
+        let rogue_remove = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_removeSwapHook",
+                "params":{
+                    "hook_id":"@guard_hook.eqx",
+                    "owner_pubkey": to_hex(&attacker_seed.public_key_bytes()),
+                    "owner_signature": to_hex(&rogue_remove_sig),
+                    "nonce": 2
+                },
+                "id":32
+            }),
+        );
+        assert!(rogue_remove["error"].is_object());
+
+        // Owner signed toggle & remove succeed; replaying the toggle nonce fails
+        let owner_toggle_payload =
+            TestnetDexEngine::hook_toggle_payload(9333, "@guard_hook.eqx", false, 12);
+        let owner_toggle_sig =
+            creator_seed.sign_domain(DOMAIN_SWAP_HOOK_AUTH_V1, &owner_toggle_payload);
+        let toggle_req = json!({
+            "jsonrpc":"2.0",
+            "method":"eqx_setSwapHookEnabled",
+            "params":{
+                "hook_id":"@guard_hook.eqx",
+                "enabled": false,
+                "owner_pubkey": to_hex(&creator_seed.public_key_bytes()),
+                "owner_signature": to_hex(&owner_toggle_sig),
+                "nonce": 12
+            },
+            "id":33
+        });
+        assert_eq!(call_rpc(&node, &bc, toggle_req.clone())["result"]["ok"], true);
+        assert!(call_rpc(&node, &bc, toggle_req)["error"].is_object());
+
+        let owner_remove_payload =
+            TestnetDexEngine::hook_remove_payload(9333, "@guard_hook.eqx", 13);
+        let owner_remove_sig =
+            creator_seed.sign_domain(DOMAIN_SWAP_HOOK_AUTH_V1, &owner_remove_payload);
+        let owner_remove = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_removeSwapHook",
+                "params":{
+                    "hook_id":"@guard_hook.eqx",
+                    "owner_pubkey": to_hex(&creator_seed.public_key_bytes()),
+                    "owner_signature": to_hex(&owner_remove_sig),
+                    "nonce": 13
+                },
+                "id":34
+            }),
+        );
+        assert_eq!(owner_remove["result"]["ok"], true);
+
+        // Re-register signed @guard_hook.eqx for the anon_bypass test below
+        let reg2_payload = TestnetDexEngine::hook_register_payload(
+            9333,
+            "EQX_USDT",
+            "DenylistGuard",
+            &creator,
+            HookPhase::BeforeSwap,
+            Some("@guard_hook.eqx"),
+            14,
+        );
+        let reg2_sig = creator_seed.sign_domain(DOMAIN_SWAP_HOOK_AUTH_V1, &reg2_payload);
+        assert_eq!(
+            call_rpc(
+                &node,
+                &bc,
+                json!({
+                    "jsonrpc":"2.0",
+                    "method":"eqx_registerSwapHook",
+                    "params":{
+                        "hook_id":"@guard_hook.eqx",
+                        "pool_id":"EQX_USDT",
+                        "name":"DenylistGuard",
+                        "owner": creator,
+                        "owner_pubkey": to_hex(&creator_seed.public_key_bytes()),
+                        "owner_signature": to_hex(&reg2_sig),
+                        "nonce": 14,
+                        "phase":"before_swap",
+                        "rules":[{"type":"address_denylist","addresses":[creator]}]
+                    },
+                    "id":35
+                })
+            )["result"]["ok"],
+            true
+        );
 
         let anon_bypass = call_rpc(
             &node,

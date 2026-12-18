@@ -19,7 +19,9 @@ import 'screens/rewards_screen.dart';
 import 'screens/scam_shield_screen.dart';
 import 'services/equinox_dex_service.dart';
 import 'services/equinox_intent_service.dart';
+import 'services/equinox_live_sync_engine.dart';
 import 'services/equinox_rpc_service.dart';
+import 'services/equinox_ws_service.dart';
 import 'services/market_feed_service.dart';
 import 'services/network_controller.dart';
 import 'services/theme_controller.dart';
@@ -52,12 +54,18 @@ class EqxCleanWalletTab extends StatefulWidget {
     this.onOpenSwapIntent,
     this.swapDexService,
     this.initialUsdPrices,
+    this.liveSyncEngine,
+    this.wsService,
+    this.fallbackPollInterval = const Duration(seconds: 3),
   });
 
   final http.Client? eqxHttpClient;
   final ValueChanged<EquinoxParsedIntent>? onOpenSwapIntent;
   final EquinoxDexService? swapDexService;
   final Map<String, double>? initialUsdPrices;
+  final EquinoxLiveSyncEngine? liveSyncEngine;
+  final EquinoxWsService? wsService;
+  final Duration fallbackPollInterval;
 
   @override
   State<EqxCleanWalletTab> createState() => _EqxCleanWalletTabState();
@@ -92,6 +100,10 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   int _lastNetworkEpoch = NetworkController.instance.cacheEpoch;
   int _lastBalanceRevision = NetworkController.instance.balanceRevision;
   int _eqxBalanceVersion = 0;
+  String? _lastAppliedLiveBalanceEqx;
+  late final EquinoxLiveSyncEngine _liveSync;
+  late final bool _ownsLiveSync;
+  StreamSubscription<String>? _receivedToastSub;
   String _chartSymbol = 'BTC';
   String _opAsset = 'BTC';
   final TextEditingController _opAmountCtrl = TextEditingController(text: '250');
@@ -132,6 +144,15 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
       'USDC': 1.0,
       ...?widget.initialUsdPrices,
     };
+    _ownsLiveSync = widget.liveSyncEngine == null;
+    _liveSync = widget.liveSyncEngine ??
+        EquinoxLiveSyncEngine(
+          wsService: widget.wsService,
+          httpClient: widget.eqxHttpClient,
+          fallbackPollInterval: widget.fallbackPollInterval,
+        );
+    _liveSync.addListener(_onLiveSyncChanged);
+    _receivedToastSub = _liveSync.receivedToasts.listen(_onReceivedToast);
     NetworkController.instance.addListener(_onNetworkChanged);
     if (NetworkController.instance.backgroundPollingEnabled) {
       _loadRealVault();
@@ -144,8 +165,61 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   @override
   void dispose() {
     NetworkController.instance.removeListener(_onNetworkChanged);
+    _liveSync.removeListener(_onLiveSyncChanged);
+    unawaited(_receivedToastSub?.cancel());
+    _receivedToastSub = null;
+    if (_ownsLiveSync) {
+      _liveSync.dispose();
+    }
     _opAmountCtrl.dispose();
     super.dispose();
+  }
+
+  void _onLiveSyncChanged() {
+    if (!mounted) return;
+    final config = NetworkController.instance.config;
+    final liveBal = _liveSync.confirmedBalanceEqx;
+    if (liveBal != null && liveBal != _lastAppliedLiveBalanceEqx) {
+      _lastAppliedLiveBalanceEqx = liveBal;
+      final addr = _addrs?.eqxAddress ?? '';
+      final status = _liveSync.wsService.isConnected
+          ? 'Live WS (${config.chainId})'
+          : 'Live RPC (${config.chainId})';
+      final updated = ChainBalance(
+        chainName: config.name,
+        symbol: config.symbol,
+        address: addr,
+        balance: liveBal,
+        status: status,
+      );
+      setState(() {
+        _applyEqxBalance(updated, config);
+        _loading = false;
+      });
+    } else {
+      setState(() {});
+    }
+  }
+
+  void _onReceivedToast(String message) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        key: const ValueKey('dashboard-received-toast'),
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: const Color(0xFF059669),
+        content: Text(
+          message,
+          style: const TextStyle(
+            color: Colors.white,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ),
+    );
   }
 
   void _onNetworkChanged() {
@@ -154,6 +228,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     if (controller.cacheEpoch != _lastNetworkEpoch) {
       _lastNetworkEpoch = controller.cacheEpoch;
       _lastBalanceRevision = controller.balanceRevision;
+      _lastAppliedLiveBalanceEqx = null;
       final shouldPoll = controller.backgroundPollingEnabled;
       setState(() {
         _addrs = null;
@@ -237,6 +312,20 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     return EqxMultiChainVault.deriveAddresses(seed, networkConfig: config);
   }
 
+  void _applyFetchedEqxBalance(
+    ChainBalance eqxBalance,
+    EquinoxNetworkConfig config, {
+    Set<String>? savedVisibleAssetIds,
+  }) {
+    _liveSync.syncExternalConfirmedBalance(eqxBalance.balance);
+    _lastAppliedLiveBalanceEqx = eqxBalance.balance;
+    _applyEqxBalance(
+      eqxBalance,
+      config,
+      savedVisibleAssetIds: savedVisibleAssetIds,
+    );
+  }
+
   Future<void> _refreshEqxBalanceOnly() async {
     final controller = NetworkController.instance;
     final config = controller.config;
@@ -253,7 +342,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
       }
       setState(() {
         _addrs = addrs;
-        _applyEqxBalance(eqxBalance, config);
+        _applyFetchedEqxBalance(eqxBalance, config);
         _loading = false;
       });
     } catch (_) {}
@@ -277,6 +366,14 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
         return;
       }
       setState(() => _addrs = addrs);
+      if (controller.backgroundPollingEnabled) {
+        unawaited(
+          _liveSync.start(
+            primaryAddress: addrs.eqxAddress,
+            secondaryAddress: addrs.standardEqxAddress,
+          ),
+        );
+      }
 
       final startEqxVersion = _eqxBalanceVersion;
       final savedVisibleAssetIdsFuture = _safeLoadVisibleAssetIds();
@@ -295,9 +392,11 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
       if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
         return;
       }
+      _liveSync.seedBaselineIfEmpty(eqxBalance.balance);
       setState(() {
         _addrs = addrs;
         if (_eqxBalanceVersion == startEqxVersion) {
+          _lastAppliedLiveBalanceEqx = eqxBalance.balance;
           _applyEqxBalance(
             eqxBalance,
             config,
@@ -307,13 +406,12 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
         _loading = false;
       });
 
-      final versionAfterFastEqx = _eqxBalanceVersion;
       final list = await allBalancesFuture;
       if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
         return;
       }
       final merged = List<ChainBalance>.from(list);
-      if (_eqxBalanceVersion != versionAfterFastEqx) {
+      if (_eqxBalanceVersion != startEqxVersion) {
         final newerEqx = _balances
             .where((b) => b.symbol == config.symbol || b.symbol == 'EQX')
             .firstOrNull;
@@ -476,7 +574,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
       }
       setState(() {
         _addrs = addrs;
-        _applyEqxBalance(eqxBalance, config);
+        _applyFetchedEqxBalance(eqxBalance, config);
         _loading = false;
       });
       if (_balances.length <= 1) {
@@ -1214,6 +1312,47 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                       ),
                     ],
                   ),
+                  if (!_hideBalance && _liveSync.hasPendingIncoming) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      key: const ValueKey('dashboard-pending-badge'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF10B981).withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: const Color(0xFF10B981).withValues(alpha: 0.35),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.bolt_rounded,
+                            size: 13,
+                            color: Color(0xFF34D399),
+                          ),
+                          const SizedBox(width: 5),
+                          Flexible(
+                            child: Text(
+                              _liveSync.pendingBadgeText(netConfig.symbol),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Color(0xFF34D399),
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                fontFamily: 'monospace',
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 14),
                   Wrap(
                     spacing: 8,

@@ -1,0 +1,27 @@
+services:
+  equinox-gateway:
+    build:
+      context: ../..
+      dockerfile: crates/equinox_gateway/Dockerfile
+    container_name: equinox_gateway
+    restart: unless-stopped
+    ports:
+      - "${PORT:-18787}:18787"
+    environment:
+      PORT: "18787"
+      GATEWAY_HOST: "0.0.0.0"
+      GATEWAY_QUORUM_THRESHOLD: "${GATEWAY_QUORUM_THRESHOLD:-2}"
+      GATEWAY_WS_INTERVAL_MS: "${GATEWAY_WS_INTERVAL_MS:-1000}"
+      GATEWAY_DEMO_MODE: "${GATEWAY_DEMO_MODE:-false}"
+      GATEWAY_ADMIN_TOKEN: "${GATEWAY_ADMIN_TOKEN:-}"
+      RUST_LOG: "${RUST_LOG:-info}"
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18787/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s

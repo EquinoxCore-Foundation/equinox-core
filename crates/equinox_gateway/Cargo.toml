@@ -1,0 +1,40 @@
+[package]
+name = "equinox_gateway"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Enterprise-grade Master Bridge, Multi-Node Quorum Router, Anti-Fork Shield, and 1-Second WebSocket Push Gateway for Equinox Core (EQX), Bitcoin, Ethereum, Solana, and Arbitrum."
+
+[[bin]]
+name = "equinox_gateway"
+path = "src/main.rs"
+
+[dependencies]
+equinox_consensus = { path = "../equinox_consensus" }
+axum = { version = "0.8", features = ["ws"] }
+blake3 = "1"
+ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
+futures = "0.3"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+tokio = { version = "1.0", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

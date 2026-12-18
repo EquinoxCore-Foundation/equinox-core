@@ -1,0 +1,32 @@
+services:
+  equinox-gateway:
+    build:
+      context: .
+      dockerfile: crates/equinox_gateway/Dockerfile
+    container_name: equinox_gateway
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      GATEWAY_HOST: "0.0.0.0"
+      UPSTREAM_NODES: "${UPSTREAM_NODES:-http://127.0.0.1:18545,https://equinox-testnet-rpc.onrender.com}"
+      PRIMARY_SEALER_URL: "${PRIMARY_SEALER_URL:-http://127.0.0.1:18545}"
+      GATEWAY_API_KEYS: "${GATEWAY_API_KEYS:-}"
+      MAX_BODY_BYTES: "${MAX_BODY_BYTES:-2097152}"
+      RATE_LIMIT_PER_MIN: "${RATE_LIMIT_PER_MIN:-600}"
+      GATEWAY_QUORUM_THRESHOLD: "${GATEWAY_QUORUM_THRESHOLD:-2}"
+      GATEWAY_PROBE_INTERVAL_MS: "${GATEWAY_PROBE_INTERVAL_MS:-3000}"
+      GATEWAY_WS_INTERVAL_MS: "${GATEWAY_WS_INTERVAL_MS:-1000}"
+      GATEWAY_DEMO_MODE: "${GATEWAY_DEMO_MODE:-false}"
+      RUST_LOG: "${RUST_LOG:-info}"
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s

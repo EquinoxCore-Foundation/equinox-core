@@ -309,6 +309,34 @@ class NetworkController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Updates live node height/chain metadata from WebSocket or lightweight sync
+  /// without triggering a full network epoch reset.
+  void applyLiveNodeUpdate({
+    int? tipHeight,
+    int? chainId,
+    bool? nodeOnline,
+  }) {
+    var changed = false;
+    if (tipHeight != null && tipHeight >= 0 && tipHeight != _liveTipHeight) {
+      _liveTipHeight = tipHeight;
+      changed = true;
+    }
+    if (chainId != null && chainId != _liveChainId) {
+      _liveChainId = chainId;
+      changed = true;
+    }
+    if (nodeOnline != null && nodeOnline != _nodeOnline) {
+      _nodeOnline = nodeOnline;
+      if (nodeOnline) {
+        _nodeHealthError = null;
+      }
+      changed = true;
+    }
+    if (changed) {
+      notifyListeners();
+    }
+  }
+
   static int? _parseIntField(dynamic raw) {
     if (raw is int) return raw;
     if (raw is num) return raw.toInt();
@@ -316,36 +344,52 @@ class NetworkController extends ChangeNotifier {
     return null;
   }
 
+  static bool _isTransientHealthError(Object error) {
+    if (error is http.ClientException || error is TimeoutException) {
+      return true;
+    }
+    final typeName = error.runtimeType.toString();
+    if (typeName.contains('HandshakeException') ||
+        typeName.contains('SocketException') ||
+        typeName.contains('HttpException')) {
+      return true;
+    }
+    final msg = error.toString();
+    return msg.contains('HandshakeException') ||
+        msg.contains('SocketException') ||
+        msg.contains('Connection closed before full header');
+  }
+
   Future<bool> refreshNodeHealth({http.Client? httpClient}) async {
     final requestEpoch = _cacheEpoch;
     final activeConfig = config;
     final targetUri = Uri.parse(activeConfig.rpcUrl);
-    final client = httpClient ?? http.Client();
-    final ownsClient = httpClient == null;
 
     await Future<void>.microtask(() {});
     if (requestEpoch != _cacheEpoch) {
-      if (ownsClient) {
-        client.close();
-      }
       return _nodeOnline;
     }
 
     _checkingNodeHealth = true;
     notifyListeners();
 
-    try {
-      String? lastError;
-      for (final method in const <String>[
-        'eqx_getMetrics',
-        'eqx_getChainInfo',
-        'eqx_getNodeStatus',
-      ]) {
+    String? lastError;
+    for (final method in const <String>[
+      'eqx_getMetrics',
+      'eqx_getChainInfo',
+      'eqx_getNodeStatus',
+    ]) {
+      for (var attempt = 0; attempt <= 2; attempt++) {
+        final client = httpClient ?? http.Client();
+        final ownsClient = httpClient == null;
         try {
           final response = await client
               .post(
                 targetUri,
-                headers: const {'Content-Type': 'application/json'},
+                headers: const {
+                  'Content-Type': 'application/json',
+                  'Connection': 'close',
+                },
                 body: jsonEncode({
                   'jsonrpc': '2.0',
                   'id': DateTime.now().millisecondsSinceEpoch,
@@ -357,25 +401,25 @@ class NetworkController extends ChangeNotifier {
 
           if (response.statusCode != 200) {
             lastError = 'HTTP ${response.statusCode}';
-            continue;
+            break;
           }
 
           final decoded = jsonDecode(response.body);
           if (decoded is! Map<String, dynamic> || decoded['error'] != null) {
             lastError = decoded is Map ? '${decoded['error']}' : 'RPC error';
-            continue;
+            break;
           }
           final result = decoded['result'];
           if (result is! Map<String, dynamic>) {
             lastError = 'Malformed RPC result';
-            continue;
+            break;
           }
 
           final tipHeight =
               _parseIntField(result['tip_height'] ?? result['best_height']);
           if (tipHeight == null) {
             lastError = 'Missing tip_height / best_height';
-            continue;
+            break;
           }
           final remoteChainId = _parseIntField(result['chain_id']);
 
@@ -391,23 +435,27 @@ class NetworkController extends ChangeNotifier {
           return true;
         } catch (e) {
           lastError = e.toString();
+          if (attempt < 2 && _isTransientHealthError(e)) {
+            continue;
+          }
+          break;
+        } finally {
+          if (ownsClient) {
+            client.close();
+          }
         }
       }
-
-      if (requestEpoch == _cacheEpoch) {
-        _nodeOnline = false;
-        _checkingNodeHealth = false;
-        _liveChainId = null;
-        _liveTipHeight = null;
-        _nodeHealthError = lastError;
-        notifyListeners();
-      }
-      return false;
-    } finally {
-      if (ownsClient) {
-        client.close();
-      }
     }
+
+    if (requestEpoch == _cacheEpoch) {
+      _nodeOnline = false;
+      _checkingNodeHealth = false;
+      _liveChainId = null;
+      _liveTipHeight = null;
+      _nodeHealthError = lastError;
+      notifyListeners();
+    }
+    return false;
   }
 
   EquinoxNetworkConfig get config => EquinoxNetworkConfig.forNetwork(

@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:math';
-import 'dart:typed_data';
 import 'package:bip39/bip39.dart' as bip39;
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:pointycastle/export.dart';
@@ -83,6 +83,7 @@ class EqxMultiChainVault {
   static const _vaultIterations = 210000;
   static const _vaultAad = 'equinox-wallet-vault-v1';
   static String? _unlockedMnemonic;
+  static final ValueNotifier<bool> unlockedNotifier = ValueNotifier<bool>(false);
   static const _bitcoinApiBase = 'https://blockstream.info/api';
   static const tronMainnetRpcUrl = 'https://api.trongrid.io';
   static const _evmMainnetRpcs = <String, String>{
@@ -252,6 +253,7 @@ class EqxMultiChainVault {
       );
     }
     _unlockedMnemonic = normalizeMnemonic(mnemonic);
+    unlockedNotifier.value = true;
   }
 
   static Future<String> unlockVault(String password) async {
@@ -281,6 +283,7 @@ class EqxMultiChainVault {
       );
     }
     _unlockedMnemonic = mnemonic;
+    unlockedNotifier.value = true;
     return mnemonic;
   }
 
@@ -294,10 +297,12 @@ class EqxMultiChainVault {
       );
     }
     _unlockedMnemonic = normalized;
+    unlockedNotifier.value = true;
   }
 
   static void lockVault() {
     _unlockedMnemonic = null;
+    unlockedNotifier.value = false;
   }
 
   static Future<String?> loadUnlockedSeed() async => _unlockedMnemonic;

@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: equinox-master-gateway
+    runtime: docker
+    dockerfilePath: ./crates/equinox_gateway/Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "18787"
+      - key: GATEWAY_QUORUM_THRESHOLD
+        value: "2"
+      - key: GATEWAY_WS_INTERVAL_MS
+        value: "1000"
+      - key: GATEWAY_DEMO_MODE
+        value: "false"
+      - key: RUST_LOG
+        value: "info"

@@ -1,0 +1,77 @@
+{
+  "host": "0.0.0.0",
+  "port": 18787,
+  "admin_token": null,
+  "ws_push_interval_ms": 1000,
+  "health_probe_interval_ms": 10000,
+  "max_ws_subscribers": 2048,
+  "max_ws_queue_len": 128,
+  "rate_limit_burst": 120,
+  "rate_limit_refill_per_sec": 40,
+  "demo_mode": false,
+  "chains": {
+    "equinox": {
+      "quorum_threshold": 2,
+      "request_timeout_ms": 4000,
+      "circuit_breaker_failures": 3,
+      "circuit_cooldown_ms": 15000,
+      "nodes": [
+        { "id": "eqx-local-1", "url": "http://127.0.0.1:18545", "weight": 2 },
+        { "id": "eqx-seed-2", "url": "https://equinox-testnet-rpc.onrender.com", "weight": 1 }
+      ]
+    },
+    "bitcoin": {
+      "quorum_threshold": 2,
+      "request_timeout_ms": 5000,
+      "circuit_breaker_failures": 3,
+      "circuit_cooldown_ms": 15000,
+      "nodes": [
+        { "id": "btc-publicnode-1", "url": "https://bitcoin-rpc.publicnode.com", "weight": 1 },
+        { "id": "btc-drpc-2", "url": "https://bitcoin.drpc.org", "weight": 1 }
+      ]
+    },
+    "ethereum": {
+      "quorum_threshold": 2,
+      "request_timeout_ms": 4000,
+      "circuit_breaker_failures": 3,
+      "circuit_cooldown_ms": 15000,
+      "nodes": [
+        { "id": "eth-llamarpc-1", "url": "https://eth.llamarpc.com", "weight": 1 },
+        { "id": "eth-publicnode-2", "url": "https://ethereum-rpc.publicnode.com", "weight": 1 },
+        { "id": "eth-cloudflare-3", "url": "https://cloudflare-eth.com", "weight": 1 }
+      ]
+    },
+    "solana": {
+      "quorum_threshold": 2,
+      "request_timeout_ms": 4000,
+      "circuit_breaker_failures": 3,
+      "circuit_cooldown_ms": 15000,
+      "nodes": [
+        { "id": "sol-mainnet-1", "url": "https://api.mainnet-beta.solana.com", "weight": 1 },
+        { "id": "sol-publicnode-2", "url": "https://solana-rpc.publicnode.com", "weight": 1 }
+      ]
+    },
+    "arbitrum": {
+      "quorum_threshold": 2,
+      "request_timeout_ms": 4000,
+      "circuit_breaker_failures": 3,
+      "circuit_cooldown_ms": 15000,
+      "nodes": [
+        { "id": "arb-official-1", "url": "https://arb1.arbitrum.io/rpc", "weight": 1 },
+        { "id": "arb-publicnode-2", "url": "https://arbitrum-one-rpc.publicnode.com", "weight": 1 }
+      ]
+    }
+  },
+  "bridge": {
+    "required_validator_quorum": 2,
+    "validator_secrets": [
+      "replace-with-validator-1-secret",
+      "replace-with-validator-2-secret",
+      "replace-with-validator-3-secret"
+    ],
+    "default_fee_bps": 15,
+    "max_single_transfer_usd_cents": 25000000,
+    "order_ttl_secs": 3600,
+    "max_tracked_orders": 10000
+  }
+}

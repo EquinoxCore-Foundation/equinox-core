@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -52,6 +53,27 @@ class EquinoxSendResult {
   final String recipientAddress;
   final String changeAddress;
   final String status;
+}
+
+class EquinoxBalanceSnapshot {
+  const EquinoxBalanceSnapshot({
+    this.balanceEqx,
+    this.balanceAtomic,
+    required this.unconfirmedIncomingAtomic,
+    required this.unconfirmedOutgoingAtomic,
+    this.blockHeight,
+  });
+
+  final String? balanceEqx;
+  final BigInt? balanceAtomic;
+  final BigInt unconfirmedIncomingAtomic;
+  final BigInt unconfirmedOutgoingAtomic;
+  final int? blockHeight;
+
+  bool get hasUnconfirmedIncoming => unconfirmedIncomingAtomic > BigInt.zero;
+
+  String get unconfirmedIncomingEqx =>
+      EquinoxRpcService.formatAtomicToEqx(unconfirmedIncomingAtomic);
 }
 
 class EquinoxRpcService {
@@ -180,6 +202,49 @@ class EquinoxRpcService {
       }
     }
     return null;
+  }
+
+  static EquinoxBalanceSnapshot parseBalanceSnapshot(
+    Map<String, dynamic> result,
+  ) {
+    BigInt? balanceAtomic;
+    for (final key in const <String>[
+      'spendable_atomic',
+      'balance_atomic',
+      'total_atomic',
+    ]) {
+      final parsed = _tryParseBigInt(result[key]);
+      if (parsed != null) {
+        balanceAtomic = parsed;
+        break;
+      }
+    }
+    final balanceEqx = parseBalanceEqx(result);
+    if (balanceAtomic == null && balanceEqx != null) {
+      try {
+        balanceAtomic = parseDecimalEqxToAtomic(balanceEqx);
+      } catch (_) {}
+    }
+    final unconfirmedIncomingAtomic =
+        _tryParseBigInt(result['unconfirmed_incoming']) ?? BigInt.zero;
+    final unconfirmedOutgoingAtomic =
+        _tryParseBigInt(result['unconfirmed_outgoing']) ?? BigInt.zero;
+    final rawHeight = result['block_height'] ?? result['tip_height'];
+    int? blockHeight;
+    if (rawHeight is int) {
+      blockHeight = rawHeight;
+    } else if (rawHeight is num) {
+      blockHeight = rawHeight.toInt();
+    } else if (rawHeight is String) {
+      blockHeight = int.tryParse(rawHeight.trim());
+    }
+    return EquinoxBalanceSnapshot(
+      balanceEqx: balanceEqx,
+      balanceAtomic: balanceAtomic,
+      unconfirmedIncomingAtomic: unconfirmedIncomingAtomic,
+      unconfirmedOutgoingAtomic: unconfirmedOutgoingAtomic,
+      blockHeight: blockHeight,
+    );
   }
 
   static String _toHex(List<int> bytes) =>
@@ -478,51 +543,80 @@ class EquinoxRpcService {
 
   Future<JsonMap> callRpc(String method, Object params) => _call(method, params);
 
+  static const int maxSocketRetries = 2;
+
+  static bool _isTransientSocketError(Object error) {
+    if (error is http.ClientException || error is TimeoutException) {
+      return true;
+    }
+    final typeName = error.runtimeType.toString();
+    if (typeName.contains('HandshakeException') ||
+        typeName.contains('SocketException') ||
+        typeName.contains('HttpException')) {
+      return true;
+    }
+    final msg = error.toString();
+    return msg.contains('HandshakeException') ||
+        msg.contains('SocketException') ||
+        msg.contains('Connection closed before full header');
+  }
+
   Future<JsonMap> _call(String method, Object params) async {
-    final client = _httpClient ?? http.Client();
-    final ownsClient = _httpClient == null;
-    try {
-      final headers = <String, String>{
-        'Content-Type': 'application/json',
-      };
-      final token = bearerToken?.trim() ?? '';
-      if (token.isNotEmpty) {
-        headers['Authorization'] = 'Bearer $token';
-      }
-      final payload = jsonEncode({
-        'jsonrpc': '2.0',
-        'id': DateTime.now().millisecondsSinceEpoch,
-        'method': method,
-        'params': params,
-      });
-      final response = await client
-          .post(Uri.parse(rpcUrl), headers: headers, body: payload)
-          .timeout(requestTimeout);
-      final body = response.body;
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        try {
-          final decodedErr = jsonDecode(body);
-          if (decodedErr is Map && decodedErr['error'] != null) {
-            return Map<String, dynamic>.from(decodedErr);
-          }
-        } catch (_) {}
-        return <String, dynamic>{
-          'error': <String, dynamic>{
-            'code': response.statusCode,
-            'message': 'HTTP ${response.statusCode}',
-          },
-        };
-      }
-      final decoded = jsonDecode(body);
-      if (decoded is Map) {
-        return Map<String, dynamic>.from(decoded);
-      }
-      return <String, dynamic>{'error': 'Invalid JSON-RPC response'};
-    } finally {
-      if (ownsClient) {
-        client.close();
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+      'Connection': 'close',
+    };
+    final token = bearerToken?.trim() ?? '';
+    if (token.isNotEmpty) {
+      headers['Authorization'] = 'Bearer $token';
+    }
+    final payload = jsonEncode({
+      'jsonrpc': '2.0',
+      'id': DateTime.now().millisecondsSinceEpoch,
+      'method': method,
+      'params': params,
+    });
+    final uri = Uri.parse(rpcUrl);
+
+    for (var attempt = 0; attempt <= maxSocketRetries; attempt++) {
+      final client = _httpClient ?? http.Client();
+      final ownsClient = _httpClient == null;
+      try {
+        final response = await client
+            .post(uri, headers: headers, body: payload)
+            .timeout(requestTimeout);
+        final body = response.body;
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          try {
+            final decodedErr = jsonDecode(body);
+            if (decodedErr is Map && decodedErr['error'] != null) {
+              return Map<String, dynamic>.from(decodedErr);
+            }
+          } catch (_) {}
+          return <String, dynamic>{
+            'error': <String, dynamic>{
+              'code': response.statusCode,
+              'message': 'HTTP ${response.statusCode}',
+            },
+          };
+        }
+        final decoded = jsonDecode(body);
+        if (decoded is Map) {
+          return Map<String, dynamic>.from(decoded);
+        }
+        return <String, dynamic>{'error': 'Invalid JSON-RPC response'};
+      } catch (error) {
+        if (attempt < maxSocketRetries && _isTransientSocketError(error)) {
+          continue;
+        }
+        rethrow;
+      } finally {
+        if (ownsClient) {
+          client.close();
+        }
       }
     }
+    return <String, dynamic>{'error': 'Exhausted RPC retries'};
   }
 
   static JsonMap normalizeNodeStatus(Map<String, dynamic> raw) {
@@ -743,6 +837,11 @@ class EquinoxRpcService {
       return map;
     }
     throw StateError('Invalid eqx_getBalance response');
+  }
+
+  Future<EquinoxBalanceSnapshot> getBalanceSnapshot(String address) async {
+    final raw = await getBalance(address);
+    return parseBalanceSnapshot(raw);
   }
 
   Future<EquinoxFeeEstimate> getFeeEstimate() async {

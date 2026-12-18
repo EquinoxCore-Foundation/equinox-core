@@ -26,6 +26,20 @@ pub const ANTI_WHALE_MAX_DRAIN_BPS: u128 = 500;
 pub const HOOK_ANTI_WHALE_2PCT_MAX_IMPACT_BPS: u64 = 200;
 
 pub const MINIMUM_LIQUIDITY_LOCK: u128 = 1_000;
+
+// Immutable Algorithmic Protocol Fee-Share Constants (Zero Admin Control)
+pub const MIN_PROTOCOL_SHARE_BPS: u64 = 100; // 1.00%
+pub const MAX_VOLUME_BASE_PROTOCOL_SHARE_BPS: u64 = 400; // 4.00% max volume-driven base
+pub const MAX_IMPACT_BOOST_PROTOCOL_SHARE_BPS: u64 = 100; // +1.00% max single-trade impact boost
+pub const MAX_PROTOCOL_SHARE_BPS: u64 = 500; // 5.00% hard ceiling
+
+// Single-Sided Community Liquidity Vault Constants (ERC-4626 Virtual Offset + Guards)
+pub const VIRTUAL_SHARES_OFFSET: u128 = 1_000_000;
+pub const VIRTUAL_ASSETS_OFFSET: u128 = 1;
+pub const VAULT_SWAP_FEE_BPS: u64 = 30; // 0.30% immutable vault swap fee
+pub const VAULT_WITHDRAW_COOLDOWN_BLOCKS: u64 = 20;
+pub const VAULT_ROLLING_WINDOW_SECS: u64 = 86_400;
+pub const VAULT_ASSUMED_BLOCK_SECS: u64 = 10;
 pub const MAX_RULES_PER_HOOK: usize = 16;
 pub const MAX_LIST_ADDRS_PER_RULE: usize = 64;
 pub const MAX_HOOK_LOGS: usize = 100;
@@ -1062,6 +1076,7 @@ pub struct TestnetDexEngine {
     pub default_builder_address: String,
     pub default_founder_treasury_address: String,
     pub pools: BTreeMap<String, DexPool>,
+    pub community_vault: CommunityLiquidityVault,
     pub hooks: BTreeMap<String, SwapHook>,
     pub trader_last_swap_height: HashMap<(String, String), u64>,
     pub trader_rebates: HashMap<String, u128>,
@@ -1077,10 +1092,22 @@ impl TestnetDexEngine {
         default_builder_address: String,
         default_founder_treasury_address: String,
     ) -> Self {
+        let mut community_vault = CommunityLiquidityVault::new(
+            "EQX".to_string(),
+            default_founder_treasury_address.clone(),
+            Some(10_000_000 * ATOMIC_UNITS_PER_EQX),
+        );
+        let _ = community_vault.deposit(
+            "EQX_TESTNET_GENESIS_VAULT_LP",
+            100_000 * ATOMIC_UNITS_PER_EQX,
+            0,
+        );
+
         let mut engine = Self {
             default_builder_address: default_builder_address.clone(),
             default_founder_treasury_address: default_founder_treasury_address.clone(),
             pools: BTreeMap::new(),
+            community_vault,
             hooks: BTreeMap::new(),
             trader_last_swap_height: HashMap::new(),
             trader_rebates: HashMap::new(),
@@ -1116,6 +1143,7 @@ impl TestnetDexEngine {
             default_builder_address: String::new(),
             default_founder_treasury_address: String::new(),
             pools: BTreeMap::new(),
+            community_vault: CommunityLiquidityVault::new("EQX".to_string(), String::new(), None),
             hooks: BTreeMap::new(),
             trader_last_swap_height: HashMap::new(),
             trader_rebates: HashMap::new(),
@@ -1958,5 +1986,641 @@ impl TestnetDexEngine {
         }
 
         Ok(sim)
+    }
+
+    pub fn vault_reference_spot_fp8(&self) -> u128 {
+        self.pools
+            .get("EQX_USDT")
+            .map(DexPool::spot_price_fp8)
+            .filter(|&p| p > 0)
+            .unwrap_or(ATOMIC_UNITS_PER_EQX)
+    }
+
+    pub fn quote_vault_swap(
+        &self,
+        input_asset: &str,
+        amount_in: u128,
+        current_height: u64,
+        current_timestamp: u64,
+    ) -> Result<VaultSwapQuote, String> {
+        self.community_vault.quote_swap(
+            input_asset,
+            amount_in,
+            self.vault_reference_spot_fp8(),
+            current_height,
+            current_timestamp,
+        )
+    }
+
+    pub fn execute_vault_swap(
+        &mut self,
+        input_asset: &str,
+        amount_in: u128,
+        current_height: u64,
+        current_timestamp: u64,
+    ) -> Result<VaultSwapQuote, String> {
+        let spot_fp8 = self.vault_reference_spot_fp8();
+        self.community_vault.execute_swap(
+            input_asset,
+            amount_in,
+            spot_fp8,
+            current_height,
+            current_timestamp,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultSwapQuote {
+    pub input_asset: String,
+    pub output_asset: String,
+    pub amount_in: u128,
+    pub net_amount_out: u128,
+    pub price_impact_bps: u64,
+    pub total_swap_fee: u128,
+    pub protocol_share_bps: u64,
+    pub lp_share_bps: u64,
+    pub protocol_cut: u128,
+    pub lp_cut: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultStatsSnapshot {
+    pub asset_symbol: String,
+    pub total_lp_assets: u128,
+    pub total_shares: u128,
+    pub nav_fp8: u128,
+    pub rolling_24h_volume: u128,
+    pub protocol_share_bps: u64,
+    pub lp_share_bps: u64,
+    pub protocol_fee_accrued: u128,
+    pub actual_vault_balance: u128,
+    pub max_tvl_cap: Option<u128>,
+    pub paused: bool,
+}
+
+/// Non-custodial, adminless single-sided community liquidity vault with ERC-4626
+/// virtual offsets and an immutable algorithmic 1%–5% protocol fee-share engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommunityLiquidityVault {
+    pub asset_symbol: String,
+    pub treasury_address: String,
+    pub total_lp_assets: u128,
+    pub total_shares: u128,
+    pub lp_shares: BTreeMap<String, u128>,
+    pub last_deposit_height: HashMap<String, u64>,
+    pub protocol_fee_accrued: u128,
+    pub actual_vault_balance: u128,
+    pub rolling_24h_volume: u128,
+    pub last_volume_height: u64,
+    pub last_volume_timestamp: u64,
+    pub max_tvl_cap: Option<u128>,
+    pub paused: bool,
+    pub swap_count: u64,
+}
+
+impl CommunityLiquidityVault {
+    pub fn new(
+        asset_symbol: String,
+        treasury_address: String,
+        max_tvl_cap: Option<u128>,
+    ) -> Self {
+        Self {
+            asset_symbol: asset_symbol.trim().to_ascii_uppercase(),
+            treasury_address: treasury_address.trim().to_string(),
+            total_lp_assets: 0,
+            total_shares: 0,
+            lp_shares: BTreeMap::new(),
+            last_deposit_height: HashMap::new(),
+            protocol_fee_accrued: 0,
+            actual_vault_balance: 0,
+            rolling_24h_volume: 0,
+            last_volume_height: 0,
+            last_volume_timestamp: 0,
+            max_tvl_cap,
+            paused: false,
+            swap_count: 0,
+        }
+    }
+
+    pub fn check_solvency(&self) -> bool {
+        match self.total_lp_assets.checked_add(self.protocol_fee_accrued) {
+            Some(required) => required <= self.actual_vault_balance,
+            None => false,
+        }
+    }
+
+    pub fn enforce_solvency(&mut self) -> Result<(), String> {
+        if !self.check_solvency() {
+            self.paused = true;
+            return Err(
+                "Vault auto-paused: solvency invariant violated (total_lp_assets + protocol_fee_accrued > actual_vault_balance)"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Updates observed actual vault balance and auto-pauses immediately if insolvent.
+    pub fn sync_actual_vault_balance(&mut self, observed_actual_balance: u128) -> bool {
+        self.actual_vault_balance = observed_actual_balance;
+        if !self.check_solvency() {
+            self.paused = true;
+            return false;
+        }
+        true
+    }
+
+    /// Share NAV in 1e8 fixed-point scaled per `VIRTUAL_SHARES_OFFSET` base unit
+    /// (starts at `100_000_000` = `1.00000000` and increases as LP fees auto-compound).
+    pub fn nav_fp8(&self) -> u128 {
+        let effective_assets = self.total_lp_assets.saturating_add(VIRTUAL_ASSETS_OFFSET);
+        let effective_shares = self.total_shares.saturating_add(VIRTUAL_SHARES_OFFSET);
+        let unit_scale = ATOMIC_UNITS_PER_EQX.saturating_mul(VIRTUAL_SHARES_OFFSET);
+        DexPool::mul_div_u256(unit_scale, effective_assets, effective_shares).unwrap_or(0)
+    }
+
+    pub fn effective_rolling_volume(&self, current_height: u64, current_timestamp: u64) -> u128 {
+        if self.rolling_24h_volume == 0 {
+            return 0;
+        }
+        let elapsed_secs = current_timestamp.saturating_sub(self.last_volume_timestamp);
+        let elapsed_block_secs = current_height
+            .saturating_sub(self.last_volume_height)
+            .saturating_mul(VAULT_ASSUMED_BLOCK_SECS);
+        let elapsed = elapsed_secs.max(elapsed_block_secs);
+        if elapsed == 0 {
+            return self.rolling_24h_volume;
+        }
+        if elapsed >= VAULT_ROLLING_WINDOW_SECS {
+            return 0;
+        }
+        let remaining = (VAULT_ROLLING_WINDOW_SECS - elapsed) as u128;
+        DexPool::mul_div_u256(
+            self.rolling_24h_volume,
+            remaining,
+            VAULT_ROLLING_WINDOW_SECS as u128,
+        )
+        .unwrap_or(0)
+    }
+
+    /// Hybrid algorithmic 1%–5% protocol fee-share:
+    /// - Rolling 24h EWMA volume moves base share smoothly across 100..=400 bps.
+    /// - Single-trade size relative to `total_lp_assets` adds 0..=100 bps impact boost.
+    /// - Strictly clamped to `MIN_PROTOCOL_SHARE_BPS..=MAX_PROTOCOL_SHARE_BPS` (100..=500 bps).
+    pub fn compute_protocol_share_bps(
+        &self,
+        trade_amount_vault_units: u128,
+        current_height: u64,
+        current_timestamp: u64,
+    ) -> u64 {
+        let rolling_vol = self.effective_rolling_volume(current_height, current_timestamp);
+        let volume_span = (MAX_VOLUME_BASE_PROTOCOL_SHARE_BPS - MIN_PROTOCOL_SHARE_BPS) as u128;
+
+        let volume_addon = if self.total_lp_assets == 0 || rolling_vol == 0 {
+            0
+        } else {
+            let capped_vol = rolling_vol.min(self.total_lp_assets);
+            DexPool::mul_div_u256(capped_vol, volume_span, self.total_lp_assets)
+                .unwrap_or(volume_span)
+                .min(volume_span)
+        };
+
+        let impact_span = MAX_IMPACT_BOOST_PROTOCOL_SHARE_BPS as u128;
+        let impact_boost = if self.total_lp_assets == 0 || trade_amount_vault_units == 0 {
+            0
+        } else {
+            // Reaches full +100 bps boost when single trade uses >= 10% (1000 bps) of total_lp_assets.
+            let threshold = (self.total_lp_assets / 10).max(1);
+            let capped_trade = trade_amount_vault_units.min(threshold);
+            DexPool::mul_div_u256(capped_trade, impact_span, threshold)
+                .unwrap_or(impact_span)
+                .min(impact_span)
+        };
+
+        let raw = (MIN_PROTOCOL_SHARE_BPS as u128)
+            .saturating_add(volume_addon)
+            .saturating_add(impact_boost);
+        raw.clamp(MIN_PROTOCOL_SHARE_BPS as u128, MAX_PROTOCOL_SHARE_BPS as u128) as u64
+    }
+
+    /// LP-favoring rounding: `protocol_cut` is floored and every remaining dust unit goes to `lp_cut`.
+    pub fn split_fee_lp_favoring(
+        total_fee: u128,
+        protocol_share_bps: u64,
+    ) -> Result<(u128, u128), String> {
+        let clamped_bps = protocol_share_bps.clamp(MIN_PROTOCOL_SHARE_BPS, MAX_PROTOCOL_SHARE_BPS);
+        let protocol_cut =
+            DexPool::mul_div_u256(total_fee, clamped_bps as u128, BPS_DENOMINATOR)?;
+        let lp_cut = total_fee
+            .checked_sub(protocol_cut)
+            .ok_or_else(|| "Vault fee split underflow".to_string())?;
+        Ok((protocol_cut, lp_cut))
+    }
+
+    pub fn deposit(
+        &mut self,
+        depositor: &str,
+        assets: u128,
+        current_height: u64,
+    ) -> Result<u128, String> {
+        self.enforce_solvency()?;
+        if self.paused {
+            return Err("Vault is paused".to_string());
+        }
+        let clean_depositor = depositor.trim();
+        if clean_depositor.is_empty() {
+            return Err("Depositor address cannot be empty".to_string());
+        }
+        if assets == 0 {
+            return Err("Deposit amount must be > 0".to_string());
+        }
+
+        let new_total_assets = self
+            .total_lp_assets
+            .checked_add(assets)
+            .ok_or_else(|| "Vault total_lp_assets overflow".to_string())?;
+        if let Some(cap) = self.max_tvl_cap {
+            if new_total_assets > cap {
+                return Err(format!(
+                    "Guarded launch cap exceeded: {} > max_tvl_cap {}",
+                    new_total_assets, cap
+                ));
+            }
+        }
+
+        let effective_shares = self
+            .total_shares
+            .checked_add(VIRTUAL_SHARES_OFFSET)
+            .ok_or_else(|| "Vault virtual shares overflow".to_string())?;
+        let effective_assets = self
+            .total_lp_assets
+            .checked_add(VIRTUAL_ASSETS_OFFSET)
+            .ok_or_else(|| "Vault virtual assets overflow".to_string())?;
+        let shares_minted =
+            DexPool::mul_div_u256(assets, effective_shares, effective_assets)?;
+        if shares_minted == 0 {
+            return Err("Deposit too small to mint vault shares".to_string());
+        }
+
+        let new_total_shares = self
+            .total_shares
+            .checked_add(shares_minted)
+            .ok_or_else(|| "Vault total_shares overflow".to_string())?;
+        let new_actual_balance = self
+            .actual_vault_balance
+            .checked_add(assets)
+            .ok_or_else(|| "Vault actual balance overflow".to_string())?;
+        let current_user_shares = self.lp_shares.get(clean_depositor).copied().unwrap_or(0);
+        let new_user_shares = current_user_shares
+            .checked_add(shares_minted)
+            .ok_or_else(|| "Depositor share balance overflow".to_string())?;
+
+        self.total_lp_assets = new_total_assets;
+        self.total_shares = new_total_shares;
+        self.actual_vault_balance = new_actual_balance;
+        self.lp_shares.insert(clean_depositor.to_string(), new_user_shares);
+        self.last_deposit_height
+            .insert(clean_depositor.to_string(), current_height);
+
+        self.enforce_solvency()?;
+        Ok(shares_minted)
+    }
+
+    pub fn preview_redeem(&self, shares: u128) -> Result<u128, String> {
+        if shares == 0 {
+            return Err("Shares to redeem must be > 0".to_string());
+        }
+        let effective_assets = self
+            .total_lp_assets
+            .checked_add(VIRTUAL_ASSETS_OFFSET)
+            .ok_or_else(|| "Vault virtual assets overflow".to_string())?;
+        let effective_shares = self
+            .total_shares
+            .checked_add(VIRTUAL_SHARES_OFFSET)
+            .ok_or_else(|| "Vault virtual shares overflow".to_string())?;
+        DexPool::mul_div_u256(shares, effective_assets, effective_shares)
+    }
+
+    pub fn redeem(
+        &mut self,
+        owner: &str,
+        shares: u128,
+        current_height: u64,
+    ) -> Result<u128, String> {
+        self.enforce_solvency()?;
+        if self.paused {
+            return Err("Vault is paused".to_string());
+        }
+        let clean_owner = owner.trim();
+        if clean_owner.is_empty() {
+            return Err("Owner address cannot be empty".to_string());
+        }
+        if shares == 0 {
+            return Err("Shares to redeem must be > 0".to_string());
+        }
+
+        let user_shares = self.lp_shares.get(clean_owner).copied().unwrap_or(0);
+        if shares > user_shares {
+            return Err(format!(
+                "Insufficient vault shares: owned {} < requested {}",
+                user_shares, shares
+            ));
+        }
+
+        let deposit_height = self
+            .last_deposit_height
+            .get(clean_owner)
+            .copied()
+            .unwrap_or(0);
+        let unlock_height = deposit_height.saturating_add(VAULT_WITHDRAW_COOLDOWN_BLOCKS);
+        if current_height < unlock_height {
+            return Err(format!(
+                "JIT/Flash-deposit cooldown active: deposited at block {}, unlock at block {} (current {})",
+                deposit_height, unlock_height, current_height
+            ));
+        }
+
+        let assets_out = self.preview_redeem(shares)?;
+        if assets_out == 0 {
+            return Err("Redeem amount rounds to zero".to_string());
+        }
+        if assets_out > self.total_lp_assets || assets_out > self.actual_vault_balance {
+            self.paused = true;
+            return Err("Vault liquidity insufficient for redemption".to_string());
+        }
+
+        self.total_shares = self
+            .total_shares
+            .checked_sub(shares)
+            .ok_or_else(|| "Vault total_shares underflow".to_string())?;
+        self.total_lp_assets = self
+            .total_lp_assets
+            .checked_sub(assets_out)
+            .ok_or_else(|| "Vault total_lp_assets underflow".to_string())?;
+        self.actual_vault_balance = self
+            .actual_vault_balance
+            .checked_sub(assets_out)
+            .ok_or_else(|| "Vault actual_vault_balance underflow".to_string())?;
+
+        let remaining_shares = user_shares - shares;
+        if remaining_shares == 0 {
+            self.lp_shares.remove(clean_owner);
+        } else {
+            self.lp_shares
+                .insert(clean_owner.to_string(), remaining_shares);
+        }
+
+        self.enforce_solvency()?;
+        Ok(assets_out)
+    }
+
+    /// Zero Admin-Drain: treasury can ONLY claim accrued protocol fees from the
+    /// segregated `protocol_fee_accrued` bucket and can never touch `total_lp_assets`.
+    pub fn claim_protocol_fees(
+        &mut self,
+        caller: &str,
+        amount: Option<u128>,
+    ) -> Result<u128, String> {
+        self.enforce_solvency()?;
+        if self.paused {
+            return Err("Vault is paused".to_string());
+        }
+        let clean_caller = caller.trim();
+        if self.treasury_address.is_empty() || clean_caller != self.treasury_address {
+            return Err("Unauthorized: only configured treasury address can claim protocol fees".to_string());
+        }
+        let to_claim = amount.unwrap_or(self.protocol_fee_accrued);
+        if to_claim == 0 {
+            return Err("No protocol fees to claim".to_string());
+        }
+        if to_claim > self.protocol_fee_accrued {
+            return Err(format!(
+                "Requested claim {} exceeds protocol_fee_accrued {}; LP funds are untouchable",
+                to_claim, self.protocol_fee_accrued
+            ));
+        }
+        if to_claim > self.actual_vault_balance {
+            self.paused = true;
+            return Err("Vault actual balance insufficient for protocol fee claim".to_string());
+        }
+
+        self.protocol_fee_accrued = self
+            .protocol_fee_accrued
+            .checked_sub(to_claim)
+            .ok_or_else(|| "protocol_fee_accrued underflow".to_string())?;
+        self.actual_vault_balance = self
+            .actual_vault_balance
+            .checked_sub(to_claim)
+            .ok_or_else(|| "actual_vault_balance underflow".to_string())?;
+
+        self.enforce_solvency()?;
+        Ok(to_claim)
+    }
+
+    /// Test/audit-only helper simulating direct out-of-band token donation to the vault.
+    pub fn donate_assets(&mut self, amount: u128) -> Result<(), String> {
+        if amount == 0 {
+            return Err("Donation must be > 0".to_string());
+        }
+        self.total_lp_assets = self
+            .total_lp_assets
+            .checked_add(amount)
+            .ok_or_else(|| "total_lp_assets overflow".to_string())?;
+        self.actual_vault_balance = self
+            .actual_vault_balance
+            .checked_add(amount)
+            .ok_or_else(|| "actual_vault_balance overflow".to_string())?;
+        self.enforce_solvency()
+    }
+
+    pub fn stats_snapshot(
+        &self,
+        current_height: u64,
+        current_timestamp: u64,
+    ) -> VaultStatsSnapshot {
+        let rolling = self.effective_rolling_volume(current_height, current_timestamp);
+        let protocol_share_bps =
+            self.compute_protocol_share_bps(0, current_height, current_timestamp);
+        let lp_share_bps = (BPS_DENOMINATOR as u64).saturating_sub(protocol_share_bps);
+        VaultStatsSnapshot {
+            asset_symbol: self.asset_symbol.clone(),
+            total_lp_assets: self.total_lp_assets,
+            total_shares: self.total_shares,
+            nav_fp8: self.nav_fp8(),
+            rolling_24h_volume: rolling,
+            protocol_share_bps,
+            lp_share_bps,
+            protocol_fee_accrued: self.protocol_fee_accrued,
+            actual_vault_balance: self.actual_vault_balance,
+            max_tvl_cap: self.max_tvl_cap,
+            paused: self.paused || !self.check_solvency(),
+        }
+    }
+
+    fn compute_quote_internal(
+        &self,
+        input_asset: &str,
+        amount_in: u128,
+        spot_fp8: u128,
+        current_height: u64,
+        current_timestamp: u64,
+    ) -> Result<(VaultSwapQuote, u128, u128), String> {
+        if self.paused || !self.check_solvency() {
+            return Err("Vault is paused".to_string());
+        }
+        if self.total_lp_assets == 0 {
+            return Err("Vault has zero liquidity".to_string());
+        }
+        if amount_in == 0 {
+            return Err("Swap amount_in must be > 0".to_string());
+        }
+        let clean_input = input_asset.trim().to_ascii_uppercase();
+        if clean_input.is_empty() {
+            return Err("input_asset cannot be empty".to_string());
+        }
+        let safe_spot_fp8 = spot_fp8.max(1);
+        let quote_reserve = DexPool::mul_div_u256(
+            self.total_lp_assets,
+            safe_spot_fp8,
+            ATOMIC_UNITS_PER_EQX,
+        )?
+        .max(1);
+
+        let is_vault_input = clean_input == self.asset_symbol;
+        let (output_asset, virtual_in, virtual_out, trade_vault_units) = if is_vault_input {
+            (
+                "USDT".to_string(),
+                self.total_lp_assets,
+                quote_reserve,
+                amount_in,
+            )
+        } else {
+            let eqx_equiv = DexPool::mul_div_u256(amount_in, ATOMIC_UNITS_PER_EQX, safe_spot_fp8)?;
+            (
+                self.asset_symbol.clone(),
+                quote_reserve,
+                self.total_lp_assets,
+                eqx_equiv,
+            )
+        };
+
+        let total_swap_fee =
+            DexPool::mul_div_u256(amount_in, VAULT_SWAP_FEE_BPS as u128, BPS_DENOMINATOR)?;
+        let effective_in = amount_in
+            .checked_sub(total_swap_fee)
+            .ok_or_else(|| "Swap fee exceeds input".to_string())?;
+        if effective_in == 0 {
+            return Err("Effective input after fee is zero".to_string());
+        }
+
+        let denom = virtual_in
+            .checked_add(effective_in)
+            .ok_or_else(|| "Virtual reserve overflow".to_string())?;
+        let net_amount_out = DexPool::mul_div_u256(effective_in, virtual_out, denom)?;
+        if net_amount_out == 0 {
+            return Err("Swap output rounds to zero".to_string());
+        }
+
+        let new_in = denom;
+        let new_out = virtual_out
+            .checked_sub(net_amount_out)
+            .ok_or_else(|| "Virtual output reserve underflow".to_string())?;
+        let spot_before_scaled = DexPool::mul_u128_wide(virtual_out, new_in);
+        let spot_after_scaled = DexPool::mul_u128_wide(new_out, virtual_in);
+        let price_impact_bps = DexPool::ratio_bps_u256(spot_after_scaled, spot_before_scaled);
+
+        let protocol_share_bps = self.compute_protocol_share_bps(
+            trade_vault_units,
+            current_height,
+            current_timestamp,
+        );
+        let lp_share_bps = (BPS_DENOMINATOR as u64).saturating_sub(protocol_share_bps);
+        let (protocol_cut, lp_cut) =
+            Self::split_fee_lp_favoring(total_swap_fee, protocol_share_bps)?;
+
+        let fee_in_vault_units = if is_vault_input {
+            total_swap_fee
+        } else {
+            DexPool::mul_div_u256(total_swap_fee, ATOMIC_UNITS_PER_EQX, safe_spot_fp8)?
+        };
+
+        Ok((
+            VaultSwapQuote {
+                input_asset: clean_input,
+                output_asset,
+                amount_in,
+                net_amount_out,
+                price_impact_bps,
+                total_swap_fee,
+                protocol_share_bps,
+                lp_share_bps,
+                protocol_cut,
+                lp_cut,
+            },
+            trade_vault_units,
+            fee_in_vault_units,
+        ))
+    }
+
+    pub fn quote_swap(
+        &self,
+        input_asset: &str,
+        amount_in: u128,
+        spot_fp8: u128,
+        current_height: u64,
+        current_timestamp: u64,
+    ) -> Result<VaultSwapQuote, String> {
+        let (quote, _, _) = self.compute_quote_internal(
+            input_asset,
+            amount_in,
+            spot_fp8,
+            current_height,
+            current_timestamp,
+        )?;
+        Ok(quote)
+    }
+
+    pub fn execute_swap(
+        &mut self,
+        input_asset: &str,
+        amount_in: u128,
+        spot_fp8: u128,
+        current_height: u64,
+        current_timestamp: u64,
+    ) -> Result<VaultSwapQuote, String> {
+        self.enforce_solvency()?;
+        let (quote, trade_vault_units, fee_vault_units) = self.compute_quote_internal(
+            input_asset,
+            amount_in,
+            spot_fp8,
+            current_height,
+            current_timestamp,
+        )?;
+
+        let (vault_protocol_cut, vault_lp_cut) =
+            Self::split_fee_lp_favoring(fee_vault_units, quote.protocol_share_bps)?;
+
+        let decayed_vol = self.effective_rolling_volume(current_height, current_timestamp);
+        self.rolling_24h_volume = decayed_vol.saturating_add(trade_vault_units);
+        self.last_volume_height = current_height;
+        self.last_volume_timestamp = current_timestamp;
+
+        self.total_lp_assets = self
+            .total_lp_assets
+            .checked_add(vault_lp_cut)
+            .ok_or_else(|| "Vault total_lp_assets overflow".to_string())?;
+        self.protocol_fee_accrued = self
+            .protocol_fee_accrued
+            .checked_add(vault_protocol_cut)
+            .ok_or_else(|| "Vault protocol_fee_accrued overflow".to_string())?;
+        self.actual_vault_balance = self
+            .actual_vault_balance
+            .checked_add(fee_vault_units)
+            .ok_or_else(|| "Vault actual_vault_balance overflow".to_string())?;
+        self.swap_count = self.swap_count.saturating_add(1);
+
+        self.enforce_solvency()?;
+        Ok(quote)
     }
 }

@@ -4,8 +4,9 @@ use serde_json::{json, Value};
 
 use crate::dex_hooks::{
     FeeTierConfig, FeeTierPreset, HookPhase, HookRule, TestnetDexEngine, BPS_DENOMINATOR,
-    FEE_TIER_HIGH_VOLATILITY_BPS, FEE_TIER_STABLE_BPS, FEE_TIER_STANDARD_BPS, SPLIT_BUILDER_BPS,
-    SPLIT_FOUNDER_BPS, SPLIT_LP_BPS,
+    FEE_TIER_HIGH_VOLATILITY_BPS, FEE_TIER_STABLE_BPS, FEE_TIER_STANDARD_BPS,
+    MAX_PROTOCOL_SHARE_BPS, MIN_PROTOCOL_SHARE_BPS, SPLIT_BUILDER_BPS, SPLIT_FOUNDER_BPS,
+    SPLIT_LP_BPS, VAULT_SWAP_FEE_BPS, VAULT_WITHDRAW_COOLDOWN_BLOCKS,
 };
 use crate::genesis::from_hex;
 use crate::launchpad::{
@@ -37,6 +38,8 @@ pub fn is_testnet_defi_method(method: &str) -> bool {
             | "eqx_getSwapQuote"
             | "eqx_executeSwap"
             | "eqx_executeRouterSwap"
+            | "eqx_getVaultStats"
+            | "eqx_quoteVaultSwap"
             | "eqx_createLaunch"
             | "eqx_createFairLaunch"
             | "eqx_buyLaunch"
@@ -893,6 +896,82 @@ pub fn dispatch_testnet_defi_rpc(
                     )
                 }
                 Err(e) => err_resp(id, -32017, e),
+            }
+        }
+
+        // =========================================================================
+        // 2b. Single-Sided Community Liquidity Vault (Read-Only Quote & Stats)
+        // =========================================================================
+        "eqx_getVaultStats" => {
+            let stats = st.dex.community_vault.stats_snapshot(tip_height, now_ts);
+            ok_resp(
+                id,
+                json!({
+                    "chain_id": chain_id,
+                    "network": network,
+                    "asset_symbol": stats.asset_symbol,
+                    "tvl": stats.total_lp_assets.to_string(),
+                    "tvl_atomic": stats.total_lp_assets.to_string(),
+                    "total_lp_assets_atomic": stats.total_lp_assets.to_string(),
+                    "total_shares": stats.total_shares.to_string(),
+                    "total_shares_atomic": stats.total_shares.to_string(),
+                    "nav_fp8": stats.nav_fp8.to_string(),
+                    "rolling_24h_volume": stats.rolling_24h_volume.to_string(),
+                    "rolling_24h_volume_atomic": stats.rolling_24h_volume.to_string(),
+                    "protocol_share_bps": stats.protocol_share_bps,
+                    "lp_share_bps": stats.lp_share_bps,
+                    "protocol_fee_accrued_atomic": stats.protocol_fee_accrued.to_string(),
+                    "actual_vault_balance_atomic": stats.actual_vault_balance.to_string(),
+                    "guarded_cap": stats.max_tvl_cap.map(|c| c.to_string()),
+                    "guarded_cap_atomic": stats.max_tvl_cap.map(|c| c.to_string()),
+                    "paused": stats.paused,
+                    "cooldown_blocks": VAULT_WITHDRAW_COOLDOWN_BLOCKS,
+                    "swap_fee_bps": VAULT_SWAP_FEE_BPS,
+                    "min_protocol_share_bps": MIN_PROTOCOL_SHARE_BPS,
+                    "max_protocol_share_bps": MAX_PROTOCOL_SHARE_BPS,
+                    "treasury_address": st.dex.community_vault.treasury_address,
+                    "admin_control": "immutable_algorithmic"
+                }),
+            )
+        }
+
+        "eqx_quoteVaultSwap" => {
+            let Some(input_asset) =
+                get_str_param(params, &["input_asset", "input_token", "asset", "token_in"], Some(0))
+            else {
+                return err_resp(id, -32602, "Missing input_asset parameter");
+            };
+            let amount_in = get_u128_param(
+                params,
+                &["amount_in_atomic", "amount_atomic", "amount_in", "amount"],
+                Some(1),
+            )
+            .unwrap_or(0);
+
+            match st
+                .dex
+                .quote_vault_swap(&input_asset, amount_in, tip_height, now_ts)
+            {
+                Ok(q) => ok_resp(
+                    id,
+                    json!({
+                        "chain_id": chain_id,
+                        "network": network,
+                        "input_asset": q.input_asset,
+                        "output_asset": q.output_asset,
+                        "amount_in_atomic": q.amount_in.to_string(),
+                        "net_amount_out": q.net_amount_out.to_string(),
+                        "net_amount_out_atomic": q.net_amount_out.to_string(),
+                        "price_impact_bps": q.price_impact_bps,
+                        "total_swap_fee": q.total_swap_fee.to_string(),
+                        "total_swap_fee_atomic": q.total_swap_fee.to_string(),
+                        "protocol_share_bps": q.protocol_share_bps,
+                        "lp_share_bps": q.lp_share_bps,
+                        "protocol_cut_atomic": q.protocol_cut.to_string(),
+                        "lp_cut_atomic": q.lp_cut.to_string()
+                    }),
+                ),
+                Err(e) => err_resp(id, -32018, e),
             }
         }
 
@@ -2334,6 +2413,365 @@ mod tests {
                 .unwrap();
             let _ = BPS_DENOMINATOR;
             assert!(sim.rebate_atomic <= sim.total_fee_atomic);
+        }
+
+        cleanup(&wal);
+    }
+
+    #[test]
+    fn test_vault_algorithmic_fee_share_bounds_and_impact_boost() {
+        use crate::dex_hooks::CommunityLiquidityVault;
+
+        let mut vault = CommunityLiquidityVault::new(
+            "EQX".to_string(),
+            testnet_addr(),
+            None,
+        );
+        let lp = testnet_addr();
+        let tvl = 100_000 * ATOMIC_UNITS_PER_EQX;
+        vault.deposit(&lp, tvl, 10).unwrap();
+
+        // Low volume + tiny trade -> exactly MIN_PROTOCOL_SHARE_BPS (100 bps)
+        let low_bps = vault.compute_protocol_share_bps(10 * ATOMIC_UNITS_PER_EQX, 10, 1_000);
+        assert_eq!(low_bps, MIN_PROTOCOL_SHARE_BPS);
+        assert_eq!(low_bps, 100);
+
+        // Large single trade (>=10% of TVL) on zero volume -> 100 + 100 impact boost = 200 bps
+        let large_trade_low_vol = vault.compute_protocol_share_bps(tvl / 10, 10, 1_000);
+        assert_eq!(large_trade_low_vol, 200);
+
+        // Saturate rolling 24h volume >= post-swap total_lp_assets -> base reaches 400 bps
+        let q1 = vault
+            .execute_swap("EQX", tvl, ATOMIC_UNITS_PER_EQX, 10, 1_000)
+            .unwrap();
+        assert!(q1.protocol_share_bps <= MAX_PROTOCOL_SHARE_BPS);
+        let q2 = vault
+            .execute_swap("EQX", tvl, ATOMIC_UNITS_PER_EQX, 10, 1_000)
+            .unwrap();
+        assert!(q2.protocol_share_bps <= MAX_PROTOCOL_SHARE_BPS);
+
+        // Max volume + large trade + extreme amount -> strictly clamped at MAX_PROTOCOL_SHARE_BPS (500 bps)
+        let max_bps = vault.compute_protocol_share_bps(vault.total_lp_assets, 10, 1_000);
+        assert_eq!(max_bps, MAX_PROTOCOL_SHARE_BPS);
+        assert_eq!(max_bps, 500);
+
+        let extreme_bps = vault.compute_protocol_share_bps(u128::MAX / 2, 10, 1_000);
+        assert_eq!(extreme_bps, MAX_PROTOCOL_SHARE_BPS);
+    }
+
+    #[test]
+    fn test_vault_rolling_volume_ewma_decay_returns_to_100_bps() {
+        use crate::dex_hooks::{CommunityLiquidityVault, VAULT_ROLLING_WINDOW_SECS};
+
+        let mut vault = CommunityLiquidityVault::new(
+            "EQX".to_string(),
+            testnet_addr(),
+            None,
+        );
+        let lp = testnet_addr();
+        let tvl = 100_000 * ATOMIC_UNITS_PER_EQX;
+        vault.deposit(&lp, tvl, 10).unwrap();
+
+        // Generate > 100% TVL volume at height=10, timestamp=1_000
+        vault
+            .execute_swap("EQX", tvl, ATOMIC_UNITS_PER_EQX, 10, 1_000)
+            .unwrap();
+        vault
+            .execute_swap("EQX", tvl / 2, ATOMIC_UNITS_PER_EQX, 10, 1_000)
+            .unwrap();
+        let peak_bps = vault.compute_protocol_share_bps(0, 10, 1_000);
+        assert_eq!(peak_bps, 400);
+
+        // After 12 hours (half window) -> volume decays by 50%, base drops smoothly to ~250 bps
+        let half_window_bps =
+            vault.compute_protocol_share_bps(0, 10, 1_000 + VAULT_ROLLING_WINDOW_SECS / 2);
+        assert!(
+            half_window_bps > MIN_PROTOCOL_SHARE_BPS && half_window_bps < peak_bps,
+            "expected decayed share between 100 and 400 bps, got {}",
+            half_window_bps
+        );
+
+        // After full 24h window -> rolling volume decays to 0 and share returns to 100 bps
+        let full_decay_ts = 1_000 + VAULT_ROLLING_WINDOW_SECS;
+        assert_eq!(vault.effective_rolling_volume(10, full_decay_ts), 0);
+        assert_eq!(
+            vault.compute_protocol_share_bps(0, 10, full_decay_ts),
+            MIN_PROTOCOL_SHARE_BPS
+        );
+
+        // Block-height-only decay (timestamp unchanged, height advances >= 8,640 blocks) also resets to 100 bps
+        assert_eq!(vault.effective_rolling_volume(10 + 8_640, 1_000), 0);
+        assert_eq!(
+            vault.compute_protocol_share_bps(0, 10 + 8_640, 1_000),
+            MIN_PROTOCOL_SHARE_BPS
+        );
+    }
+
+    #[test]
+    fn test_vault_first_depositor_inflation_attack_defeated() {
+        use crate::dex_hooks::CommunityLiquidityVault;
+
+        let mut vault = CommunityLiquidityVault::new(
+            "EQX".to_string(),
+            testnet_addr(),
+            None,
+        );
+        let attacker = testnet_addr();
+        let victim = testnet_addr();
+
+        // 1. Attacker deposits 1 atomic unit as first depositor -> receives VIRTUAL_SHARES_OFFSET shares
+        let attacker_shares = vault.deposit(&attacker, 1, 1).unwrap();
+        assert_eq!(attacker_shares, 1_000_000);
+
+        // 2. Attacker donates 100,000 EQX to inflate share price
+        let donation = 100_000 * ATOMIC_UNITS_PER_EQX;
+        vault.donate_assets(donation).unwrap();
+
+        // 3. Tiny dust deposit that would round to 0 shares is rejected cleanly (never steals victim funds)
+        let dust_err = vault.deposit(&victim, 1, 2);
+        assert!(dust_err.is_err());
+
+        // 4. Victim deposits 50,000 EQX -> still receives fair non-zero shares
+        let victim_deposit = 50_000 * ATOMIC_UNITS_PER_EQX;
+        let victim_shares = vault.deposit(&victim, victim_deposit, 2).unwrap();
+        assert!(victim_shares > 0);
+
+        // 5. After 20-block cooldown, victim redeems >= 99.9% of deposit; attacker loses heavily on donation
+        let victim_out = vault.redeem(&victim, victim_shares, 22).unwrap();
+        assert!(
+            victim_out >= victim_deposit - (victim_deposit / 1_000),
+            "victim lost value to inflation attack: deposited {} got {}",
+            victim_deposit,
+            victim_out
+        );
+
+        let attacker_out = vault.redeem(&attacker, attacker_shares, 22).unwrap();
+        let attacker_spent = 1 + donation;
+        assert!(
+            attacker_out < attacker_spent / 2 + ATOMIC_UNITS_PER_EQX,
+            "attacker profited or escaped unscathed: spent {} got {}",
+            attacker_spent,
+            attacker_out
+        );
+    }
+
+    #[test]
+    fn test_vault_cooldown_guarded_cap_and_solvency_auto_pause() {
+        use crate::dex_hooks::CommunityLiquidityVault;
+
+        let cap = 1_000 * ATOMIC_UNITS_PER_EQX;
+        let mut vault = CommunityLiquidityVault::new(
+            "EQX".to_string(),
+            testnet_addr(),
+            Some(cap),
+        );
+        let lp = testnet_addr();
+
+        // Guarded Launch Cap: deposit exceeding cap is blocked
+        let over_cap = vault.deposit(&lp, cap + 1, 100);
+        assert!(over_cap.is_err());
+
+        // Deposit within cap succeeds
+        let shares = vault.deposit(&lp, 500 * ATOMIC_UNITS_PER_EQX, 100).unwrap();
+
+        // Second deposit pushing total over cap is blocked
+        let second_over_cap = vault.deposit(&lp, 500 * ATOMIC_UNITS_PER_EQX + 1, 101);
+        assert!(second_over_cap.is_err());
+
+        // 20-block JIT/Flash-Deposit Cooldown enforcement
+        assert!(vault.redeem(&lp, shares, 100).is_err());
+        assert!(vault.redeem(&lp, shares, 119).is_err());
+        let redeemed = vault.redeem(&lp, shares / 2, 120).unwrap();
+        assert!(redeemed > 0);
+
+        // Solvency Invariant: total_lp_assets + protocol_fee_accrued > actual_vault_balance -> auto-PAUSE
+        let insolvent_ok = vault.sync_actual_vault_balance(vault.total_lp_assets - 1);
+        assert!(!insolvent_ok);
+        assert!(vault.paused);
+        assert!(vault.deposit(&lp, 10 * ATOMIC_UNITS_PER_EQX, 121).is_err());
+        assert!(vault.redeem(&lp, shares / 2, 125).is_err());
+        assert!(vault
+            .quote_swap("EQX", 10 * ATOMIC_UNITS_PER_EQX, ATOMIC_UNITS_PER_EQX, 125, 1_000)
+            .is_err());
+    }
+
+    #[test]
+    fn test_vault_zero_admin_drain_auto_compounding_and_lp_favoring_dust_rounding() {
+        use crate::dex_hooks::CommunityLiquidityVault;
+
+        let treasury = testnet_addr();
+        let attacker = testnet_addr();
+        let lp = testnet_addr();
+        let mut vault = CommunityLiquidityVault::new(
+            "EQX".to_string(),
+            treasury.clone(),
+            None,
+        );
+
+        vault.deposit(&lp, 100_000 * ATOMIC_UNITS_PER_EQX, 1).unwrap();
+        let nav_before = vault.nav_fp8();
+        let shares_before = vault.total_shares;
+
+        // Execute swap -> lp_cut auto-compounds into total_lp_assets while total_shares stays unchanged
+        let quote = vault
+            .execute_swap("EQX", 1_000 * ATOMIC_UNITS_PER_EQX, ATOMIC_UNITS_PER_EQX, 2, 500)
+            .unwrap();
+        assert!(quote.lp_cut > 0);
+        assert!(quote.protocol_cut > 0);
+        assert_eq!(vault.total_shares, shares_before);
+        assert!(vault.nav_fp8() > nav_before);
+
+        let lp_assets_before_claim = vault.total_lp_assets;
+        let accrued_before_claim = vault.protocol_fee_accrued;
+
+        // Non-treasury cannot claim
+        assert!(vault.claim_protocol_fees(&attacker, None).is_err());
+        // Treasury cannot claim more than protocol_fee_accrued (cannot touch LP funds)
+        assert!(vault
+            .claim_protocol_fees(&treasury, Some(accrued_before_claim + 1))
+            .is_err());
+        assert_eq!(vault.total_lp_assets, lp_assets_before_claim);
+
+        // Valid treasury claim leaves total_lp_assets 100% untouched
+        let claimed = vault.claim_protocol_fees(&treasury, None).unwrap();
+        assert_eq!(claimed, accrued_before_claim);
+        assert_eq!(vault.protocol_fee_accrued, 0);
+        assert_eq!(vault.total_lp_assets, lp_assets_before_claim);
+        assert!(vault.check_solvency());
+
+        // LP-favoring dust rounding: protocol_cut is floored and all dust goes to lp_cut
+        let (p1, l1) = CommunityLiquidityVault::split_fee_lp_favoring(1, 500).unwrap();
+        assert_eq!(p1, 0);
+        assert_eq!(l1, 1);
+
+        let (p2, l2) = CommunityLiquidityVault::split_fee_lp_favoring(199, 100).unwrap();
+        assert_eq!(p2, 1); // floor(199 * 100 / 10_000) = 1
+        assert_eq!(l2, 198); // 199 - 1 = 198
+        assert_eq!(p2 + l2, 199);
+
+        let (p3, l3) = CommunityLiquidityVault::split_fee_lp_favoring(10_007, 333).unwrap();
+        assert_eq!(p3, 333); // floor(10007 * 333 / 10_000) = 333
+        assert_eq!(l3, 10_007 - 333);
+        assert_eq!(p3 + l3, 10_007);
+    }
+
+    #[test]
+    fn test_vault_stats_and_quote_vault_swap_rpcs() {
+        let (node, bc, wal) = test_node("vault_rpcs");
+
+        let stats = call_rpc(
+            &node,
+            &bc,
+            json!({"jsonrpc":"2.0","method":"eqx_getVaultStats","params":{},"id":101}),
+        );
+        assert_eq!(stats["result"]["chain_id"], 9333);
+        assert_eq!(stats["result"]["asset_symbol"], "EQX");
+        assert_eq!(
+            stats["result"]["tvl_atomic"],
+            (100_000 * ATOMIC_UNITS_PER_EQX).to_string()
+        );
+        assert!(stats["result"]["total_shares_atomic"]
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap()
+            > 0);
+        assert!(stats["result"]["nav_fp8"]
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap()
+            > 0);
+        let p_bps = stats["result"]["protocol_share_bps"].as_u64().unwrap();
+        let l_bps = stats["result"]["lp_share_bps"].as_u64().unwrap();
+        assert!((100..=500).contains(&p_bps));
+        assert_eq!(p_bps + l_bps, 10_000);
+        assert_eq!(stats["result"]["paused"], false);
+        assert_eq!(
+            stats["result"]["guarded_cap_atomic"],
+            (10_000_000 * ATOMIC_UNITS_PER_EQX).to_string()
+        );
+        assert_eq!(stats["result"]["admin_control"], "immutable_algorithmic");
+
+        // Read-only quote for EQX input
+        let quote_eqx = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_quoteVaultSwap",
+                "params":{
+                    "input_asset":"EQX",
+                    "amount_in_atomic": (1_000 * ATOMIC_UNITS_PER_EQX).to_string()
+                },
+                "id":102
+            }),
+        );
+        assert_eq!(quote_eqx["result"]["input_asset"], "EQX");
+        assert_eq!(quote_eqx["result"]["output_asset"], "USDT");
+        assert!(quote_eqx["result"]["net_amount_out"]
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap()
+            > 0);
+        assert!(quote_eqx["result"]["total_swap_fee"]
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap()
+            > 0);
+        assert!(quote_eqx["result"]["price_impact_bps"].as_u64().unwrap() > 0);
+        let q_bps = quote_eqx["result"]["protocol_share_bps"].as_u64().unwrap();
+        assert!((100..=500).contains(&q_bps));
+
+        // Read-only quote for USDT input
+        let quote_usdt = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_quoteVaultSwap",
+                "params":{
+                    "input_asset":"USDT",
+                    "amount_in_atomic": (500 * ATOMIC_UNITS_PER_EQX).to_string()
+                },
+                "id":103
+            }),
+        );
+        assert_eq!(quote_usdt["result"]["input_asset"], "USDT");
+        assert_eq!(quote_usdt["result"]["output_asset"], "EQX");
+        assert!(quote_usdt["result"]["net_amount_out"]
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap()
+            > 0);
+
+        // Read-only quote must NOT mutate rolling_24h_volume or TVL
+        let stats_after = call_rpc(
+            &node,
+            &bc,
+            json!({"jsonrpc":"2.0","method":"eqx_getVaultStats","params":{},"id":104}),
+        );
+        assert_eq!(
+            stats_after["result"]["rolling_24h_volume_atomic"],
+            stats["result"]["rolling_24h_volume_atomic"]
+        );
+        assert_eq!(
+            stats_after["result"]["tvl_atomic"],
+            stats["result"]["tvl_atomic"]
+        );
+
+        // Execute vault swap through TestnetDexEngine and confirm stats reflect updated TVL & volume
+        {
+            let mut st = node.lock().unwrap();
+            let executed = st
+                .dex
+                .execute_vault_swap("EQX", 2_000 * ATOMIC_UNITS_PER_EQX, 10, 5_000)
+                .unwrap();
+            assert!(executed.lp_cut > 0);
+            assert!(st.dex.community_vault.rolling_24h_volume > 0);
         }
 
         cleanup(&wal);

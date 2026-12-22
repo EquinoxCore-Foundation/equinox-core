@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:forui/forui.dart';
 
+import '../theme/equinox_design_tokens.dart';
+
 enum PremiumSkin {
   obsidianEmerald,
   royalGoldVip,
@@ -108,6 +110,22 @@ class ThemeController {
         return 'Pure OLED Stealth';
     }
   }
+
+  /// Maps [PremiumSkin] to the three-layer [EquinoxSkin] token preset.
+  static EquinoxSkin equinoxSkinFor(PremiumSkin value) {
+    switch (value) {
+      case PremiumSkin.obsidianEmerald:
+        return EquinoxSkin.obsidian;
+      case PremiumSkin.royalGoldVip:
+        return EquinoxSkin.gold;
+      case PremiumSkin.pureOledStealth:
+        return EquinoxSkin.oled;
+    }
+  }
+
+  /// Returns the [EquinoxDesignTokens] ThemeExtension matching [value].
+  static EquinoxDesignTokens designTokensFor(PremiumSkin value) =>
+      EquinoxDesignTokens.fromSkin(equinoxSkinFor(value));
 
   static Future<void> initialize() async {
     try {

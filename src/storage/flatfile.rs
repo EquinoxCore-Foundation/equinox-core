@@ -7,6 +7,7 @@
 use crate::config::{NetworkConfig, MAX_BLOCK_SIZE_BYTES, NETWORK_MAGIC};
 use crate::crypto::hash::{constant_time_eq, sha256d, Hash256};
 use crate::primitives::block::Block;
+use bincode::Options;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -323,7 +324,11 @@ impl FlatFileStorage {
             return Err(StorageError::ChecksumMismatch);
         }
 
-        let block: Block = bincode::deserialize(&payload)
+        let block: Block = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .with_limit(MAX_RECORD_PAYLOAD_BYTES as u64)
+            .deserialize(&payload)
             .map_err(|e| StorageError::SerializationError(e.to_string()))?;
 
         // ৫. পোস্ট-ডিসিরিয়ালাইজেশন ব্লক হ্যাশ ও হাইট যাচাই
@@ -435,7 +440,12 @@ impl FlatFileStorage {
                 }
 
                 // পাওয়ার ফেইলর গার্ড ৬: ডিসিরিয়ালাইজেশন ব্যর্থতা
-                let block: Block = match bincode::deserialize(&payload) {
+                let block: Block = match bincode::DefaultOptions::new()
+                    .with_fixint_encoding()
+                    .reject_trailing_bytes()
+                    .with_limit(MAX_RECORD_PAYLOAD_BYTES as u64)
+                    .deserialize(&payload)
+                {
                     Ok(b) => b,
                     Err(_) => {
                         self.truncate_corrupt_tail(&mut file, file_idx, offset)?;
@@ -669,6 +679,38 @@ mod tests {
         // Opening the same directory with Mainnet magic bytes must NOT accept Testnet blocks
         let mainnet_storage = FlatFileStorage::open_with_network(&dir, &mainnet_cfg).unwrap();
         assert_eq!(mainnet_storage.total_stored_blocks(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_flatfile_bounded_bincode_rejects_oom_vec_length_on_reopen() {
+        let dir = create_temp_storage_dir("oom_bincode_guard");
+        let cfg = NetworkConfig::mainnet();
+        let genesis = cfg.build_genesis_block();
+
+        {
+            let mut storage = FlatFileStorage::open_with_network(&dir, &cfg).unwrap();
+            storage.append_block(&genesis).unwrap();
+            assert_eq!(storage.total_stored_blocks(), 1);
+        }
+
+        // Append a valid framed record whose checksum matches a crafted payload claiming u64::MAX txs.
+        let mut bomb_payload = vec![0u8; 4 + 32 + 32 + 8 + 8 + 8 + 4];
+        bomb_payload.extend_from_slice(&u64::MAX.to_le_bytes()); // huge Vec length prefix
+        let csum = sha256d(&bomb_payload);
+        let blk_file = dir.join("blk00000.dat");
+        {
+            let mut f = OpenOptions::new().append(true).open(&blk_file).unwrap();
+            f.write_all(&cfg.magic_bytes).unwrap();
+            f.write_all(&(bomb_payload.len() as u32).to_le_bytes()).unwrap();
+            f.write_all(&csum[..4]).unwrap();
+            f.write_all(&bomb_payload).unwrap();
+        }
+
+        let reopened = FlatFileStorage::open_with_network(&dir, &cfg)
+            .expect("FlatFileStorage must reject/truncate OOM bincode payload without panic");
+        assert_eq!(reopened.total_stored_blocks(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

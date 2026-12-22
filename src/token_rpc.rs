@@ -348,15 +348,22 @@ pub fn handle_token_rpc_with_network(
     }
 }
 
-/// Backward-compatible wrapper defaulting to Mainnet (or explicit `chain_id` param if supplied).
+/// Backward-compatible wrapper defaulting to Mainnet (or explicit `network` param if supplied).
+/// Note: Mainnet and Testnet both share chain_id 9333 for RPC parity, so `chain_id` alone MUST NOT switch to Testnet.
 pub fn handle_token_rpc_with_registry(
     method: &str,
     params: &Value,
     reg: &mut NativeTokenRegistry,
     save_path: Option<&Path>,
 ) -> Option<Value> {
-    let network = match params.get("chain_id").and_then(|v| v.as_u64()) {
-        Some(id) if id == crate::config::TESTNET_CHAIN_ID => Network::Testnet,
+    let network = match params
+        .get("network")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("testnet") | Some("teqx") => Network::Testnet,
         _ => Network::Mainnet,
     };
     handle_token_rpc_with_network(method, params, reg, save_path, network).map(|res| match res {
@@ -660,5 +667,36 @@ mod tests {
         .unwrap()
         .is_err());
         assert_eq!(reg.balance_of(&asset_id, &alice_addr), 500_000);
+    }
+
+    #[test]
+    fn test_adversarial_chain_id_9333_does_not_hijack_mainnet_to_testnet() {
+        let mainnet_cfg = NetworkConfig::mainnet();
+        let alice = KeyPair::from_secret_bytes([0x51u8; 32]);
+        let expiry = current_unix_secs() + 300;
+        let deploy = sign_deploy_params(
+            &alice,
+            &mainnet_cfg,
+            "MainnetAsset",
+            "MAIN",
+            6,
+            1_000_000,
+            1,
+            expiry,
+        );
+        let mut with_shared_chain_id = deploy.as_object().unwrap().clone();
+        with_shared_chain_id.insert("chain_id".to_string(), json!(9333));
+        let params = serde_json::Value::Object(with_shared_chain_id);
+
+        let mut reg = NativeTokenRegistry::new();
+        let res = handle_token_rpc_with_registry("eqx_deployToken", &params, &mut reg, None)
+            .expect("handled");
+        assert_eq!(
+            res.get("ok").and_then(|v| v.as_bool()),
+            Some(true),
+            "chain_id 9333 must NOT hijack Mainnet wrapper to Testnet: {:?}",
+            res
+        );
+        assert_eq!(reg.assets.len(), 1);
     }
 }

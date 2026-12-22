@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -15,21 +15,34 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
 
+use crate::aggregator::{
+    CommunityVaultAdapter, ExternalDexAggregatorAdapter, HttpExternalDexAggregator,
+    PrivateRfqAdapter, QuorumCommunityVaultAdapter, RegisteredRfqRegistry, SmartOrderRouter,
+    SwapQuoteRequest,
+};
 use crate::bridge::{
     AttestBridgeIntentRequest, BridgeHub, BridgeQuoteRequest, CreateBridgeIntentRequest,
 };
 use crate::chains::ChainId;
 use crate::config::GatewayConfig;
+use crate::labels::{etag_matches, LabelNetwork, PublicLabelsStore, LABELS_CACHE_CONTROL};
 use crate::quorum::{QuorumMode, QuorumRpcEngine, RpcTransport};
 use crate::ratelimit::{GatewaySecurityGuard, MAX_RPC_BATCH_SIZE};
+use crate::solver_auction::{
+    DutchAuctionIntentEngine, RegisterSwapIntentRequest, SolveSwapIntentRequest,
+};
 use crate::ws_engine::{handle_ws_socket, parse_initial_topics, TickTracker, WsPushHub, WsTopic};
 
 pub struct GatewayState {
     pub config: GatewayConfig,
     pub quorum: Arc<QuorumRpcEngine>,
     pub bridge: Arc<BridgeHub>,
+    pub aggregator: Arc<SmartOrderRouter>,
+    pub auction_solver: Arc<DutchAuctionIntentEngine>,
+    pub rfq_registry: Arc<RegisteredRfqRegistry>,
     pub ws_hub: Arc<WsPushHub>,
     pub guard: Arc<GatewaySecurityGuard>,
+    pub labels: Arc<PublicLabelsStore>,
     pub total_rpc_calls: AtomicU64,
     pub total_rpc_errors: AtomicU64,
 }
@@ -51,17 +64,45 @@ impl GatewayState {
             config.max_ws_subscribers,
         ));
         let bridge = Arc::new(BridgeHub::new(config.bridge.clone(), Arc::clone(&ws_hub)));
+        let vault_adapter: Arc<dyn CommunityVaultAdapter> =
+            Arc::new(QuorumCommunityVaultAdapter::new(Arc::clone(&quorum)));
+        let ext_adapter: Arc<dyn ExternalDexAggregatorAdapter> = Arc::new(
+            HttpExternalDexAggregator::with_default_pools(
+                config.swap_router.external_aggregator_urls.clone(),
+            )
+            .expect("external aggregator HTTP client"),
+        );
+        let rfq_registry = Arc::new(RegisteredRfqRegistry::new(Vec::new()));
+        let rfq_adapter: Arc<dyn PrivateRfqAdapter> = Arc::clone(&rfq_registry) as Arc<dyn PrivateRfqAdapter>;
+        let aggregator = Arc::new(SmartOrderRouter::new(
+            vault_adapter,
+            ext_adapter,
+            rfq_adapter,
+            config.swap_router.effective_wallet_routing_fee_bps(),
+        ));
+        let auction_solver = Arc::new(DutchAuctionIntentEngine::new(
+            Arc::clone(&aggregator),
+            Arc::clone(&ws_hub),
+            config.swap_router.min_solver_bond_atomic,
+            config.swap_router.slash_penalty_bps,
+            config.swap_router.require_intent_signature,
+        ));
         let guard = Arc::new(GatewaySecurityGuard::new(
             config.rate_limit_per_min,
             config.api_keys.clone(),
         ));
+        let labels = Arc::new(PublicLabelsStore::load_default());
 
         Arc::new(Self {
             config,
             quorum,
             bridge,
+            aggregator,
+            auction_solver,
+            rfq_registry,
             ws_hub,
             guard,
+            labels,
             total_rpc_calls: AtomicU64::new(0),
             total_rpc_errors: AtomicU64::new(0),
         })
@@ -75,6 +116,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/ready", get(handle_ready))
         .route("/metrics", get(handle_metrics))
         .route("/api/v1/status", get(handle_health))
+        .route("/api/v1/labels", get(handle_get_labels))
         .route("/api/v1/quorum/status", get(handle_quorum_status))
         .route("/api/v1/quorum/probe", post(handle_quorum_probe))
         // Master Bridge Hub endpoints
@@ -89,6 +131,15 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/v1/bridge/intent", post(handle_bridge_intent))
         .route("/api/v1/bridge/attest", post(handle_bridge_attest))
         .route("/api/v1/bridge/status/{intent_id}", get(handle_bridge_status))
+        // Hybrid Smart Order Router (SOR) & Gasless Dutch-Auction Intent Solver
+        .route("/swap/quote", post(handle_swap_quote))
+        .route("/swap/intent", post(handle_swap_intent))
+        .route("/swap/solve", post(handle_swap_solve))
+        .route("/swap/intent/{id}", get(handle_swap_intent_status))
+        .route("/api/v1/swap/quote", post(handle_swap_quote))
+        .route("/api/v1/swap/intent", post(handle_swap_intent))
+        .route("/api/v1/swap/solve", post(handle_swap_solve))
+        .route("/api/v1/swap/intent/{id}", get(handle_swap_intent_status))
         // JSON-RPC 2.0 & WebSocket
         .route("/rpc", post(handle_rpc_root))
         .route("/rpc/{chain}", post(handle_rpc_chain))
@@ -159,11 +210,19 @@ pub async fn spawn_background_engines(state: Arc<GatewayState>) {
     });
 }
 
+fn trust_proxy_headers_enabled() -> bool {
+    std::env::var("EQUINOX_TRUST_PROXY_HEADERS")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        .unwrap_or(false)
+}
+
 fn client_ip_from_headers_or_conn(headers: &HeaderMap, addr: Option<SocketAddr>) -> IpAddr {
-    if let Some(fwd) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = fwd.split(',').next().map(str::trim) {
-            if let Ok(ip) = first.parse::<IpAddr>() {
-                return ip;
+    if trust_proxy_headers_enabled() {
+        if let Some(fwd) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = fwd.split(',').next().map(str::trim) {
+                if let Ok(ip) = first.parse::<IpAddr>() {
+                    return ip;
+                }
             }
         }
     }
@@ -181,6 +240,8 @@ fn extract_api_key(headers: &HeaderMap) -> Option<&str> {
 async fn handle_health(State(state): State<Arc<GatewayState>>) -> Json<Value> {
     let snapshots = state.quorum.snapshot_all().await;
     let bridge = state.bridge.security_status().await;
+    let agg_metrics = state.aggregator.metrics_snapshot().await;
+    let solver_metrics = state.auction_solver.metrics_snapshot().await;
     let quorum_ok_chains = snapshots.iter().filter(|s| s.quorum_available).count();
     let (cache_hits, cache_misses) = state.quorum.cache().stats();
 
@@ -202,6 +263,17 @@ async fn handle_health(State(state): State<Arc<GatewayState>>) -> Json<Value> {
             "pause_reason": bridge.pause_reason,
             "settled_intents": bridge.settled_intents,
             "active_intents": bridge.active_intents
+        },
+        "swap_router": {
+            "wallet_routing_fee_bps": state.aggregator.wallet_routing_fee_bps(),
+            "routed_volume_external_atomic": agg_metrics.routed_volume_external_atomic.to_string(),
+            "routed_volume_community_vault_atomic": agg_metrics.routed_volume_community_vault_atomic.to_string(),
+            "routed_volume_split_hybrid_atomic": agg_metrics.routed_volume_split_hybrid_atomic.to_string(),
+            "algorithmic_protocol_share_bps": agg_metrics.last_algorithmic_protocol_share_bps,
+            "active_solvers": solver_metrics.active_solvers,
+            "slash_count": solver_metrics.total_slash_count,
+            "open_intents": solver_metrics.open_intents,
+            "total_intents": solver_metrics.total_intents
         },
         "chains_quorum_ok": quorum_ok_chains,
         "chains_configured": snapshots.len(),
@@ -226,6 +298,8 @@ async fn handle_ready(State(state): State<Arc<GatewayState>>) -> Response {
 async fn handle_metrics(State(state): State<Arc<GatewayState>>) -> Response {
     let snapshots = state.quorum.snapshot_all().await;
     let bridge = state.bridge.security_status().await;
+    let agg_metrics = state.aggregator.metrics_snapshot().await;
+    let solver_metrics = state.auction_solver.metrics_snapshot().await;
     let (cache_hits, cache_misses) = state.quorum.cache().stats();
 
     let mut out = String::new();
@@ -269,6 +343,30 @@ async fn handle_metrics(State(state): State<Arc<GatewayState>>) -> Response {
         "# TYPE equinox_gateway_bridge_settled_total counter\nequinox_gateway_bridge_settled_total {}\n",
         bridge.settled_intents
     ));
+    out.push_str(&format!(
+        "# TYPE equinox_gateway_routed_volume_external_atomic counter\nequinox_gateway_routed_volume_external_atomic {}\n",
+        agg_metrics.routed_volume_external_atomic
+    ));
+    out.push_str(&format!(
+        "# TYPE equinox_gateway_routed_volume_community_vault_atomic counter\nequinox_gateway_routed_volume_community_vault_atomic {}\n",
+        agg_metrics.routed_volume_community_vault_atomic
+    ));
+    out.push_str(&format!(
+        "# TYPE equinox_gateway_routed_volume_split_hybrid_atomic counter\nequinox_gateway_routed_volume_split_hybrid_atomic {}\n",
+        agg_metrics.routed_volume_split_hybrid_atomic
+    ));
+    out.push_str(&format!(
+        "# TYPE equinox_gateway_active_solvers gauge\nequinox_gateway_active_solvers {}\n",
+        solver_metrics.active_solvers
+    ));
+    out.push_str(&format!(
+        "# TYPE equinox_gateway_solver_slash_total counter\nequinox_gateway_solver_slash_total {}\n",
+        solver_metrics.total_slash_count
+    ));
+    out.push_str(&format!(
+        "# TYPE equinox_gateway_algorithmic_protocol_share_bps gauge\nequinox_gateway_algorithmic_protocol_share_bps {}\n",
+        agg_metrics.last_algorithmic_protocol_share_bps
+    ));
 
     for s in snapshots {
         out.push_str(&format!(
@@ -296,34 +394,129 @@ async fn handle_metrics(State(state): State<Arc<GatewayState>>) -> Response {
         .into_response()
 }
 
-async fn handle_quorum_status(State(state): State<Arc<GatewayState>>) -> Json<Value> {
+#[derive(Deserialize)]
+struct LabelsQuery {
+    network: Option<String>,
+}
+
+async fn handle_get_labels(
+    State(state): State<Arc<GatewayState>>,
+    Query(query): Query<LabelsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let network_filter = match query.network.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => match LabelNetwork::from_query(raw) {
+            Ok(net) => Some(net),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({ "error": err })),
+                )
+                    .into_response();
+            }
+        },
+    };
+
+    let payload = state.labels.get_payload(network_filter);
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(LABELS_CACHE_CONTROL),
+    );
+    if let Ok(etag_val) = HeaderValue::from_str(&payload.etag) {
+        resp_headers.insert(header::ETAG, etag_val);
+    }
+
+    if let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
+        if etag_matches(inm, &payload.etag) {
+            return (StatusCode::NOT_MODIFIED, resp_headers).into_response();
+        }
+    }
+
+    (StatusCode::OK, resp_headers, payload.body.clone()).into_response()
+}
+
+fn enforce_gateway_guard(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    addr: Option<SocketAddr>,
+    rate_msg: &str,
+) -> Option<Response> {
+    if !state.guard.check_api_key(extract_api_key(headers)) {
+        return Some(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Invalid or missing GATEWAY_API_KEYS credential" })),
+            )
+                .into_response(),
+        );
+    }
+    let ip = client_ip_from_headers_or_conn(headers, addr);
+    if !state.guard.allow_request(ip, GatewaySecurityGuard::now_ms()) {
+        return Some(
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": rate_msg })),
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
+async fn handle_quorum_status(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Some(err) = enforce_gateway_guard(&state, &headers, Some(addr), "Quorum rate limit exceeded") {
+        return err;
+    }
     let chains = state.quorum.snapshot_all().await;
-    Json(json!({ "chains": chains }))
+    (StatusCode::OK, Json(json!({ "chains": chains }))).into_response()
 }
 
 async fn handle_quorum_probe(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
 ) -> Response {
-    if state.guard.has_api_keys() && !state.guard.check_api_key(extract_api_key(&headers)) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Invalid or missing GATEWAY_API_KEYS credential" })),
-        )
-            .into_response();
+    if let Some(err) = enforce_gateway_guard(&state, &headers, Some(addr), "Quorum probe rate limit exceeded") {
+        return err;
     }
     let chains = state.quorum.probe_all_chains().await;
     (StatusCode::OK, Json(json!({ "chains": chains }))).into_response()
 }
 
-async fn handle_bridge_routes(State(state): State<Arc<GatewayState>>) -> Json<Value> {
-    Json(json!({ "routes": state.bridge.routes() }))
+async fn handle_bridge_routes(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Some(err) = enforce_gateway_guard(&state, &headers, Some(addr), "Bridge rate limit exceeded") {
+        return err;
+    }
+    (StatusCode::OK, Json(json!({ "routes": state.bridge.routes() }))).into_response()
 }
 
 async fn handle_bridge_quote(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(req): Json<BridgeQuoteRequest>,
 ) -> Response {
+    if let Some(err) = enforce_gateway_guard(&state, &headers, Some(addr), "Bridge rate limit exceeded") {
+        return err;
+    }
     let Ok(amount) = req.amount_atomic.trim().parse::<u128>() else {
         return (
             StatusCode::BAD_REQUEST,
@@ -339,8 +532,13 @@ async fn handle_bridge_quote(
 
 async fn handle_bridge_intent(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(req): Json<CreateBridgeIntentRequest>,
 ) -> Response {
+    if let Some(err) = enforce_gateway_guard(&state, &headers, Some(addr), "Bridge rate limit exceeded") {
+        return err;
+    }
     match state.bridge.create_intent(req).await {
         Ok(intent) => (StatusCode::CREATED, Json(intent)).into_response(),
         Err(e) => {
@@ -356,8 +554,13 @@ async fn handle_bridge_intent(
 
 async fn handle_bridge_attest(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(req): Json<AttestBridgeIntentRequest>,
 ) -> Response {
+    if let Some(err) = enforce_gateway_guard(&state, &headers, Some(addr), "Bridge rate limit exceeded") {
+        return err;
+    }
     match state.bridge.attest_and_settle(req).await {
         Ok(intent) => (StatusCode::OK, Json(intent)).into_response(),
         Err(e) => {
@@ -373,8 +576,13 @@ async fn handle_bridge_attest(
 
 async fn handle_bridge_status(
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(intent_id): Path<String>,
 ) -> Response {
+    if let Some(err) = enforce_gateway_guard(&state, &headers, Some(addr), "Bridge rate limit exceeded") {
+        return err;
+    }
     let security = state.bridge.security_status().await;
     match state.bridge.get_intent(&intent_id).await {
         Some(intent) => (
@@ -393,6 +601,89 @@ async fn handle_bridge_status(
     }
 }
 
+fn enforce_swap_guard(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    addr: Option<SocketAddr>,
+) -> Option<Response> {
+    enforce_gateway_guard(state, headers, addr, "Swap router rate limit exceeded")
+}
+
+async fn handle_swap_quote(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<SwapQuoteRequest>,
+) -> Response {
+    if let Some(err) = enforce_swap_guard(&state, &headers, Some(addr)) {
+        return err;
+    }
+    let Ok(amount_in) = req.amount_in_atomic.trim().parse::<u128>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid amount_in_atomic integer" })),
+        )
+            .into_response();
+    };
+    match state
+        .aggregator
+        .quote_swap(&req.input_asset, &req.output_asset, amount_in, req.max_slippage_bps)
+        .await
+    {
+        Ok(plan) => (StatusCode::OK, Json(plan)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn handle_swap_intent(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<RegisterSwapIntentRequest>,
+) -> Response {
+    if let Some(err) = enforce_swap_guard(&state, &headers, Some(addr)) {
+        return err;
+    }
+    match state.auction_solver.register_intent(req).await {
+        Ok(intent) => (StatusCode::CREATED, Json(intent)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn handle_swap_solve(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<SolveSwapIntentRequest>,
+) -> Response {
+    if let Some(err) = enforce_swap_guard(&state, &headers, Some(addr)) {
+        return err;
+    }
+    match state.auction_solver.solve_intent(req).await {
+        Ok(intent) => (StatusCode::OK, Json(intent)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn handle_swap_intent_status(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(err) = enforce_swap_guard(&state, &headers, Some(addr)) {
+        return err;
+    }
+    match state.auction_solver.get_intent_view(&id, None).await {
+        Some(view) => (StatusCode::OK, Json(view)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Swap intent not found" })),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 struct WsQuery {
     topics: Option<String>,
@@ -401,8 +692,13 @@ struct WsQuery {
 async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Query(q): Query<WsQuery>,
 ) -> Response {
+    if let Some(err) = enforce_gateway_guard(&state, &headers, Some(addr), "WebSocket rate limit exceeded") {
+        return err;
+    }
     let topics = parse_initial_topics(q.topics.as_deref());
     let hub = Arc::clone(&state.ws_hub);
     ws.on_upgrade(move |socket| handle_ws_socket(socket, hub, topics))
@@ -627,12 +923,18 @@ async fn dispatch_single_rpc(
         .execute_quorum_rpc(target_chain, method, &params, mode)
         .await
     {
-        Ok(outcome) => json!({
-            "jsonrpc": "2.0",
-            "result": outcome.result,
-            "quorum": outcome.attestation,
-            "id": id
-        }),
+        Ok(outcome) => {
+            let mut result = outcome.result;
+            if target_chain == ChainId::Equinox {
+                enrich_equinox_atomic_fields(&mut result, &params);
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "result": result,
+                "quorum": outcome.attestation,
+                "id": id
+            })
+        }
         Err(e) => {
             state.total_rpc_errors.fetch_add(1, Ordering::Relaxed);
             rpc_err(id, -32010, e)
@@ -694,6 +996,57 @@ fn rpc_err(id: Value, code: i32, msg: impl Into<String>) -> Value {
         "error": { "code": code, "message": msg.into() },
         "id": id
     })
+}
+
+fn enrich_equinox_atomic_fields(result: &mut Value, params: &Value) {
+    let Some(obj) = result.as_object_mut() else {
+        return;
+    };
+
+    let param_is_testnet = params
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().starts_with("teqx"))
+        .unwrap_or(false);
+    let result_is_testnet = obj
+        .get("network")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_lowercase().contains("testnet"))
+        .unwrap_or(false)
+        || obj
+            .get("address")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().starts_with("teqx"))
+            .unwrap_or(false);
+    let unit = equinox_consensus::atomic_unit_symbol(param_is_testnet || result_is_testnet);
+
+    if !obj.contains_key("atomic_unit") {
+        obj.insert("atomic_unit".to_string(), json!(unit));
+    }
+
+    if !obj.contains_key("balance_eqi") {
+        if let Some(bal) = obj
+            .get("balance_atomic")
+            .or_else(|| obj.get("spendable_atomic"))
+            .or_else(|| obj.get("total_atomic"))
+            .and_then(crate::aggregator::parse_u128_value)
+        {
+            obj.insert("balance_eqi".to_string(), json!(bal.to_string()));
+        }
+    }
+
+    if !obj.contains_key("fee_eqi") {
+        if let Some(fee) = obj
+            .get("fee_atomic")
+            .or_else(|| obj.get("standard_fee_atomic"))
+            .or_else(|| obj.get("network_fee_atomic"))
+            .or_else(|| obj.get("total_swap_fee_atomic"))
+            .and_then(crate::aggregator::parse_u128_value)
+        {
+            obj.insert("fee_eqi".to_string(), json!(fee.to_string()));
+        }
+    }
 }
 
 fn infer_chain_from_method(method: &str) -> ChainId {
@@ -770,4 +1123,297 @@ fn is_strict_quorum_method(method: &str) -> bool {
             | "getrawtransaction"
             | "getSignatureStatuses"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+
+    use axum::body::to_bytes;
+    use axum::http::{Method, Request};
+    use ed25519_dalek::SigningKey;
+    use tower::Service;
+
+    use crate::aggregator::ATOMIC_UNITS_PER_EQX;
+    use crate::quorum::DemoRpcTransport;
+    use crate::solver_auction::sign_swap_intent_ed25519;
+
+    async fn call_router(
+        app: &mut Router,
+        method: Method,
+        uri: &str,
+        body_json: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 44444))));
+        let body = match body_json {
+            Some(v) => {
+                builder = builder.header("content-type", "application/json");
+                axum::body::Body::from(v.to_string())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let req = builder.body(body).unwrap();
+        poll_fn(|cx| Service::<Request<axum::body::Body>>::poll_ready(app, cx))
+            .await
+            .unwrap();
+        let resp = Service::call(app, req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let parsed = serde_json::from_slice::<Value>(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()));
+        (status, headers, parsed)
+    }
+
+    #[tokio::test]
+    async fn test_f_swap_endpoints_rate_limit_cors_health_and_metrics() {
+        let mut cfg = GatewayConfig::default();
+        cfg.demo_mode = true;
+        cfg.rate_limit_per_min = 30;
+        let state = GatewayState::with_transport(cfg, Arc::new(DemoRpcTransport::new()));
+        state
+            .auction_solver
+            .register_solver("bonded-solver-1", 5_000 * ATOMIC_UNITS_PER_EQX)
+            .await
+            .unwrap();
+        let mut app = build_router(Arc::clone(&state));
+
+        // 1. POST /swap/quote -> CORS + quote breakdown
+        let (st_q, hdr_q, q_json) = call_router(
+            &mut app,
+            Method::POST,
+            "/swap/quote",
+            Some(json!({
+                "input_asset": "EQX",
+                "output_asset": "USDT",
+                "amount_in_atomic": (1_000 * ATOMIC_UNITS_PER_EQX).to_string()
+            })),
+        )
+        .await;
+        assert_eq!(st_q, StatusCode::OK);
+        assert_eq!(hdr_q.get("access-control-allow-origin").unwrap(), "*");
+        assert_eq!(q_json["atomic_unit"], "eqi");
+        assert!(q_json["fee_breakdown"]["fee_eqi"].as_str().is_some());
+        assert!(q_json["net_amount_out"].as_str().is_some());
+        assert!(q_json["legs"].is_array());
+        assert!(q_json["fee_breakdown"].is_object());
+
+        // 1b. POST /rpc eqx_getBalance returns atomic_unit ("teqi"/"eqi") and balance_eqi
+        let (st_bal, _, bal_json) = call_router(
+            &mut app,
+            Method::POST,
+            "/rpc",
+            Some(json!({
+                "jsonrpc": "2.0",
+                "method": "eqx_getBalance",
+                "params": ["teqx1demo"],
+                "id": 99
+            })),
+        )
+        .await;
+        assert_eq!(st_bal, StatusCode::OK);
+        assert_eq!(bal_json["result"]["atomic_unit"], "teqi");
+        assert_eq!(bal_json["result"]["balance_eqi"], "250000000000");
+
+        // 2. POST /swap/intent -> POST /swap/solve -> GET /swap/intent/{id}
+        let sk = SigningKey::from_bytes(&[12u8; 32]);
+        let amt = 1_000 * ATOMIC_UNITS_PER_EQX;
+        let start_out = 510 * ATOMIC_UNITS_PER_EQX;
+        let min_out = 450 * ATOMIC_UNITS_PER_EQX;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let deadline = now + 120;
+        let (pk_hex, sig_hex) = sign_swap_intent_ed25519(
+            &sk,
+            9333,
+            "teqx1httptest",
+            "EQX",
+            "USDT",
+            amt,
+            start_out,
+            min_out,
+            deadline,
+            1,
+        );
+        let (st_i, _, i_json) = call_router(
+            &mut app,
+            Method::POST,
+            "/swap/intent",
+            Some(json!({
+                "trader": "teqx1httptest",
+                "input_asset": "EQX",
+                "output_asset": "USDT",
+                "amount_in": amt.to_string(),
+                "start_amount_out": start_out.to_string(),
+                "min_amount_out": min_out.to_string(),
+                "deadline": deadline,
+                "nonce": 1,
+                "chain_id": 9333,
+                "user_pubkey_hex": pk_hex,
+                "user_signature_hex": sig_hex,
+                "created_at_secs": now
+            })),
+        )
+        .await;
+        assert_eq!(st_i, StatusCode::CREATED);
+        let intent_id = i_json["intent_id"].as_str().unwrap().to_string();
+
+        let (st_s, _, s_json) = call_router(
+            &mut app,
+            Method::POST,
+            "/swap/solve",
+            Some(json!({
+                "intent_id": intent_id,
+                "solver_id": "bonded-solver-1",
+                "bid_amount_out": start_out.to_string(),
+                "action": "settle",
+                "eval_timestamp_secs": now
+            })),
+        )
+        .await;
+        assert_eq!(st_s, StatusCode::OK);
+        assert_eq!(s_json["status"], "FILLED");
+
+        let (st_g, _, g_json) = call_router(
+            &mut app,
+            Method::GET,
+            &format!("/swap/intent/{intent_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_g, StatusCode::OK);
+        assert_eq!(g_json["intent"]["winner_solver_id"], "bonded-solver-1");
+
+        // 3. GET /health & GET /metrics reflect routed volume, active solvers, slash count, protocol share
+        let (st_h, _, h_json) = call_router(&mut app, Method::GET, "/health", None).await;
+        assert_eq!(st_h, StatusCode::OK);
+        assert_eq!(h_json["swap_router"]["active_solvers"], 1);
+        assert_eq!(h_json["swap_router"]["slash_count"], 0);
+        assert!(
+            h_json["swap_router"]["routed_volume_external_atomic"]
+                .as_str()
+                .unwrap()
+                .parse::<u128>()
+                .unwrap()
+                >= amt
+        );
+
+        let (st_m, _, m_val) = call_router(&mut app, Method::GET, "/metrics", None).await;
+        assert_eq!(st_m, StatusCode::OK);
+        let metrics_txt = m_val.as_str().unwrap();
+        assert!(metrics_txt.contains("equinox_gateway_routed_volume_external_atomic"));
+        assert!(metrics_txt.contains("equinox_gateway_routed_volume_community_vault_atomic"));
+        assert!(metrics_txt.contains("equinox_gateway_routed_volume_split_hybrid_atomic"));
+        assert!(metrics_txt.contains("equinox_gateway_active_solvers 1"));
+        assert!(metrics_txt.contains("equinox_gateway_solver_slash_total 0"));
+        assert!(metrics_txt.contains("equinox_gateway_algorithmic_protocol_share_bps"));
+
+        // 4. Rate limit enforcement on /swap/quote
+        let mut hit_429 = false;
+        for _ in 0..40 {
+            let (st_rl, _, _) = call_router(
+                &mut app,
+                Method::POST,
+                "/swap/quote",
+                Some(json!({
+                    "input_asset": "EQX",
+                    "output_asset": "USDT",
+                    "amount_in_atomic": (10 * ATOMIC_UNITS_PER_EQX).to_string()
+                })),
+            )
+            .await;
+            if st_rl == StatusCode::TOO_MANY_REQUESTS {
+                hit_429 = true;
+                break;
+            }
+        }
+        assert!(hit_429, "expected rate limit 429 on /swap/quote");
+    }
+
+    #[tokio::test]
+    async fn test_read_only_labels_endpoint_caching_filtering_and_no_write_routes() {
+        let mut cfg = GatewayConfig::default();
+        cfg.demo_mode = true;
+        let state = GatewayState::with_transport(cfg, Arc::new(DemoRpcTransport::new()));
+        let mut app = build_router(Arc::clone(&state));
+
+        // 1. GET /api/v1/labels returns all labels with Cache-Control and ETag
+        let (st_all, hdr_all, json_all) =
+            call_router(&mut app, Method::GET, "/api/v1/labels", None).await;
+        assert_eq!(st_all, StatusCode::OK);
+        assert_eq!(
+            hdr_all.get(header::CACHE_CONTROL).unwrap(),
+            LABELS_CACHE_CONTROL
+        );
+        let etag_all = hdr_all
+            .get(header::ETAG)
+            .expect("ETag header must be present")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(etag_all.starts_with('"') && etag_all.ends_with('"'));
+        assert_eq!(json_all["schema_version"], 1);
+        assert!(json_all["labels"].as_array().unwrap().len() >= 3);
+
+        // 2. Conditional GET with If-None-Match returns 304 Not Modified
+        let req_304 = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/labels")
+            .header(header::IF_NONE_MATCH, etag_all.as_str())
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 44444))))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        poll_fn(|cx| Service::<Request<axum::body::Body>>::poll_ready(&mut app, cx))
+            .await
+            .unwrap();
+        let resp_304 = Service::call(&mut app, req_304).await.unwrap();
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp_304.headers().get(header::ETAG).unwrap(), &etag_all);
+
+        // 3. ?network=testnet and ?network=mainnet filter accurately
+        let (st_test, hdr_test, json_test) =
+            call_router(&mut app, Method::GET, "/api/v1/labels?network=testnet", None).await;
+        assert_eq!(st_test, StatusCode::OK);
+        let test_labels = json_test["labels"].as_array().unwrap();
+        assert!(!test_labels.is_empty());
+        assert!(test_labels.iter().all(|e| e["network"] == "testnet"));
+        assert_ne!(
+            hdr_test.get(header::ETAG).unwrap().to_str().unwrap(),
+            etag_all
+        );
+
+        let (st_main, _, json_main) =
+            call_router(&mut app, Method::GET, "/api/v1/labels?network=mainnet", None).await;
+        assert_eq!(st_main, StatusCode::OK);
+        let main_labels = json_main["labels"].as_array().unwrap();
+        assert!(!main_labels.is_empty());
+        assert!(main_labels.iter().all(|e| e["network"] == "mainnet"));
+
+        // 4. Invalid ?network= returns 400 Bad Request
+        let (st_bad, _, _) =
+            call_router(&mut app, Method::GET, "/api/v1/labels?network=devnet", None).await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+
+        // 5. Strict Read-Only enforcement: POST / PUT / PATCH / DELETE must all be rejected (405)
+        for write_method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            let (st_w, _, _) = call_router(
+                &mut app,
+                write_method.clone(),
+                "/api/v1/labels",
+                Some(json!({ "address": "teqx_hack", "label": "Fake" })),
+            )
+            .await;
+            assert_eq!(
+                st_w,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method {write_method} must not be allowed on /api/v1/labels"
+            );
+        }
+    }
 }

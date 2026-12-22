@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-22T12:00:00Z",
+  "labels": [
+    {
+      "address": "teqxmpskAehwhVSGFFCcieHmDLPAyhgkE7GcaB",
+      "label": "Testnet Faucet",
+      "category": "faucet",
+      "network": "testnet",
+      "verified": true,
+      "description": "Official Equinox Testnet public faucet dispenser (50 tEQX per 24h cooldown). Public placeholder address with no embedded private key."
+    },
+    {
+      "address": "eqxEfxpiDJhdnLg5Srpf8wkHDW5W89KUbmPGw",
+      "label": "Genesis Timelock Vault",
+      "category": "timelock",
+      "network": "mainnet",
+      "verified": true,
+      "description": "5-year block-height timelocked Genesis Premine Founder & Core Protocol Vault (1,200,000 EQX). Public placeholder address."
+    },
+    {
+      "address": "eqxETGPDzqCLeEiR8LuFU3xg2ZEkv5bBrbEN8",
+      "label": "Community Liquidity Vault",
+      "category": "liquidity",
+      "network": "mainnet",
+      "verified": true,
+      "description": "Genesis Exchange & On-Chain AMM DEX Community Liquidity Vault (400,000 EQX). Public placeholder address."
+    }
+  ]
+}

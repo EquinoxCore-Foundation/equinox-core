@@ -24,6 +24,7 @@
 - `GET /bridge/status/{intent_id}` — Intent status & bridge circuit breaker state
 - `GET /ws` — Live 1s WebSocket push (`subscribe_address`, `unsubscribe_address`, `subscribe_blocks`, `ping`)
 - `GET /health` — Quorum status, quarantined/circuit-broken nodes, bridge PAUSE status, active WS clients
+- `GET /api/v1/labels` (optional `?network=testnet|mainnet`) — Strictly Read-Only GitOps public address labels from `config/labels.json` with `Cache-Control` & `ETag` (updated solely via GitHub Pull Request to `config/labels.json`)
 - `GET /metrics` — Prometheus exposition format
 
 ## Deploy

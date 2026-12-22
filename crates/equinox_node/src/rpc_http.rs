@@ -8,8 +8,8 @@ use std::thread;
 use std::time::Duration;
 
 use equinox_consensus::{
-    calculate_block_subsidy, ATOMIC_UNITS_PER_EQX, GENESIS_PREMINE_ATOMIC, MAX_SUPPLY_ATOMIC,
-    MINEABLE_SUPPLY_ATOMIC,
+    calculate_block_subsidy, ATOMIC_UNITS_PER_EQX, EQI_PER_EQX, GENESIS_PREMINE_ATOMIC,
+    MAX_SUPPLY_ATOMIC, MAX_SUPPLY_EQI, MINEABLE_SUPPLY_ATOMIC,
 };
 use equinox_crypto::pq::{verify_mldsa44, DOMAIN_X402_PAYMENT_V1};
 use equinox_crypto::session::{verify_x402_agent_payment, x402_payment_payload, SessionKeyGrant};
@@ -814,12 +814,19 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                 let standard = base_fee;
                 let fast = base_fee.saturating_mul(2);
                 let economy = base_fee;
+                let unit = st.mode.atomic_unit();
                 json!({
                     "jsonrpc": "2.0",
                     "result": {
+                        "atomic_unit": unit,
                         "fast_fee_atomic": fast.min(u64::MAX as u128) as u64,
                         "standard_fee_atomic": standard.min(u64::MAX as u128) as u64,
                         "economy_fee_atomic": economy.min(u64::MAX as u128) as u64,
+                        "fee_eqi": standard.to_string(),
+                        "standard_fee_eqi": standard.to_string(),
+                        "fast_fee_eqi": fast.to_string(),
+                        "economy_fee_eqi": economy.to_string(),
+                        "min_relay_fee_eqi": base_fee.to_string(),
                         "mempool_load_percent": load_pct,
                         "min_relay_fee_atomic": base_fee.min(u64::MAX as u128) as u64
                     },
@@ -866,6 +873,8 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                         "auto_sealer_enabled": st.auto_sealer_enabled,
                         "token_name": "Equinox",
                         "symbol": "EQX",
+                        "atomic_unit": st.mode.atomic_unit(),
+                        "eqi_per_eqx": EQI_PER_EQX.to_string(),
                         "decimals": 8,
                         "height": tip_h,
                         "tip_height": tip_h,
@@ -886,10 +895,12 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                         "anchored_proofs": st.document_proofs.len(),
                         "circulating_supply_atomic": st.circulating_supply_atomic().to_string(),
                         "max_supply_atomic": MAX_SUPPLY_ATOMIC.to_string(),
+                        "max_supply_eqi": MAX_SUPPLY_EQI.to_string(),
                         "target_block_secs": 15,
                         "miner_address": st.miner_address,
                         "dao_address": st.dao_address,
                         "balance": bal.min(u64::MAX as u128) as u64,
+                        "balance_eqi": bal.to_string(),
                         "balance_eqx": NodeState::format_eqx(bal)
                     },
                     "id": id
@@ -917,7 +928,9 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                                 "registered_height": rec.registered_height,
                                 "expires_height": rec.expires_height,
                                 "txid": rec.txid_hex,
+                                "atomic_unit": st.mode.atomic_unit(),
                                 "balance_atomic": bal.to_string(),
+                                "balance_eqi": bal.to_string(),
                                 "balance_eqx": NodeState::format_eqx(bal)
                             },
                             "id": id
@@ -996,15 +1009,20 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                             })
                         } else {
                             let formatted = NodeState::format_eqx(bal);
+                            let unit = st.mode.atomic_unit();
                             json!({
                                 "jsonrpc": "2.0",
                                 "result": {
                                     "address": addr,
+                                    "atomic_unit": unit,
                                     "balance_atomic": bal.to_string(),
+                                    "balance_eqi": bal.to_string(),
                                     "balance_eqx": formatted,
                                     "spendable_atomic": bal.min(u64::MAX as u128) as u64,
                                     "locked_atomic": 0u64,
                                     "total_atomic": bal.min(u64::MAX as u128) as u64,
+                                    "spendable_eqi": bal.to_string(),
+                                    "locked_eqi": "0",
                                     "spendable_eqx": formatted,
                                     "locked_eqx": "0.00000000",
                                     "unconfirmed_incoming": unconfirmed_incoming.to_string(),
@@ -1118,7 +1136,9 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                             "status": "PENDING_MEMPOOL",
                             "confirmations": 0,
                             "block_height": Value::Null,
+                            "atomic_unit": st.mode.atomic_unit(),
                             "fee_atomic": entry.fee_atomic as u64,
+                            "fee_eqi": entry.fee_atomic.to_string(),
                             "total_output_atomic": out_sum as u64
                         },
                         "id": id
@@ -1161,27 +1181,20 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
             "eqx_getBlockByHeight" => {
                 let height = extract_first_u64_param(&params).unwrap_or_else(|| st.storage.tip_height());
                 if height == 0 {
-                    if let Some(gen) = st.recent_blocks.first().filter(|b| b.height == 0) {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "result": {
-                                "height": 0,
-                                "hash": gen.hash_hex,
-                                "prev_block_hash": to_hex(&[0u8; 32]),
-                                "merkle_root": to_hex(&[0u8; 32]),
-                                "timestamp": gen.timestamp,
-                                "nonce": gen.nonce,
-                                "tx_count": gen.tx_count
-                            },
-                            "id": id
-                        })
-                    } else {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "error": { "code": -32004, "message": "Block #0 not found" },
-                            "id": id
-                        })
-                    }
+                    let gen = &st.genesis_summary;
+                    json!({
+                        "jsonrpc": "2.0",
+                        "result": {
+                            "height": 0,
+                            "hash": gen.hash_hex,
+                            "prev_block_hash": to_hex(&[0u8; 32]),
+                            "merkle_root": to_hex(&[0u8; 32]),
+                            "timestamp": gen.timestamp,
+                            "nonce": gen.nonce,
+                            "tx_count": gen.tx_count
+                        },
+                        "id": id
+                    })
                 } else if let Some(blk) = st.blocks_by_height.get(&height) {
                     json!({
                         "jsonrpc": "2.0",
@@ -1218,6 +1231,7 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                     "result": {
                         "token_name": "Equinox",
                         "symbol": "EQX",
+                        "atomic_unit": st.mode.atomic_unit(),
                         "decimals": 8,
                         "block_height": target_height,
                         "total_minted_atomic": total_minted as u64,
@@ -1226,6 +1240,7 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                         "current_block_reward_atomic": current_reward as u64,
                         "remaining_mineable_atomic": remaining_mineable as u64,
                         "max_supply_atomic": MAX_SUPPLY_ATOMIC as u64,
+                        "max_supply_eqi": MAX_SUPPLY_EQI.to_string(),
                         "state_merkle_root": to_hex(&st.storage.compute_state_root())
                     },
                     "id": id
@@ -1250,7 +1265,9 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                             "network": st.mode.name(),
                             "chain_id": active_chain_id,
                             "address": canonical,
+                            "atomic_unit": st.mode.atomic_unit(),
                             "amount_atomic": amount_atomic as u64,
+                            "amount_eqi": amount_atomic.to_string(),
                             "amount_eqx": NodeState::format_eqx(amount_atomic),
                             "txid": to_hex(&txid)
                         },
@@ -1297,8 +1314,11 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                         "sender_valid": sender_valid,
                         "recipient_valid": recipient_valid,
                         "amount_atomic": amount_atomic,
+                        "amount_eqi": amount_atomic.to_string(),
                         "amount_formatted": NodeState::format_eqx(amount_atomic as u128),
+                        "atomic_unit": st.mode.atomic_unit(),
                         "network_fee_atomic": est_fee,
+                        "fee_eqi": est_fee.to_string(),
                         "state_merkle_root": state_root,
                         "pre_validation_status": if recipient_valid && amount_atomic > 0 { "READY_FOR_CLIENT_SIGNATURE" } else { "REJECTED_INVALID_PARAMETERS" }
                     },
@@ -1343,7 +1363,9 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                             "jsonrpc": "2.0",
                             "result": {
                                 "txid": to_hex(&txid),
+                                "atomic_unit": st.mode.atomic_unit(),
                                 "fee_atomic": fee.to_string(),
+                                "fee_eqi": fee.to_string(),
                                 "status": "accepted_in_mempool"
                             },
                             "id": id
@@ -1588,6 +1610,15 @@ pub fn spawn_rpc_server(
         .map_err(|e| format!("RPC nonblocking error: {}", e))?;
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
 
+    struct HttpClientGuard {
+        counter: Arc<AtomicUsize>,
+    }
+    impl Drop for HttpClientGuard {
+        fn drop(&mut self) {
+            self.counter.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
     let active_http_clients = Arc::new(AtomicUsize::new(0));
     const MAX_HTTP_CLIENTS: usize = 128;
 
@@ -1604,8 +1635,8 @@ pub fn spawn_rpc_server(
                     let counter = Arc::clone(&active_http_clients);
                     counter.fetch_add(1, Ordering::Relaxed);
                     thread::spawn(move || {
+                        let _guard = HttpClientGuard { counter };
                         handle_http_client(stream, n, b);
-                        counter.fetch_sub(1, Ordering::Relaxed);
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1775,9 +1806,15 @@ mod tests {
 
         // 4. eqx_getBalance, eth_getBalance, eqx_getAddressUtxos, listunspent, eqx_getUtxos
         let bal_res = rpc(json!({"jsonrpc":"2.0","method":"getbalance","params":[wallet_e_addr],"id":10}));
+        assert_eq!(bal_res["result"]["atomic_unit"], "teqi");
         assert_eq!(bal_res["result"]["balance_atomic"], "650000000");
+        assert_eq!(bal_res["result"]["balance_eqi"], "650000000");
         assert_eq!(bal_res["result"]["spendable_atomic"], 650_000_000);
         assert_eq!(bal_res["result"]["utxo_count"], 3);
+
+        let fee_res = rpc(json!({"jsonrpc":"2.0","method":"eqx_getFeeEstimate","params":[],"id":101}));
+        assert_eq!(fee_res["result"]["atomic_unit"], "teqi");
+        assert!(fee_res["result"]["fee_eqi"].as_str().is_some());
 
         let eth_bal = rpc(json!({"jsonrpc":"2.0","method":"eth_getBalance","params":[testnet_teqx_addr],"id":11}));
         assert_eq!(eth_bal["result"], "0x26be3680");
@@ -2080,5 +2117,223 @@ mod tests {
         drop(reopened_node);
 
         cleanup(&wal);
+    }
+
+    #[test]
+    fn test_e2e_live_node_boot_tx_double_spend_reject_and_restart_recovery() {
+        use equinox_crypto::address::{encode_address_for_network, hash160, AddressNetwork};
+        use equinox_crypto::signer::SecretSeed;
+        use equinox_storage::types::OutPoint;
+        use crate::tx::{SignedTransaction, TxOutput};
+
+        // 1. Boot live Testnet node + real TCP HTTP RPC server in isolated temp directory
+        let (node, bc, wal) = test_node("a2z_smoke_live");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let rpc_addr = spawn_rpc_server(
+            "127.0.0.1:0",
+            Arc::clone(&node),
+            Arc::clone(&bc),
+            Arc::clone(&shutdown),
+        )
+        .expect("spawn live TCP RPC server");
+
+        let http_call = |method_line: &str, body_bytes: &[u8]| -> (String, String) {
+            let mut stream = TcpStream::connect(rpc_addr).expect("connect to live RPC");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let req_head = format!(
+                "{}\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                method_line,
+                rpc_addr,
+                body_bytes.len()
+            );
+            stream.write_all(req_head.as_bytes()).unwrap();
+            stream.write_all(body_bytes).unwrap();
+            stream.flush().unwrap();
+            let mut raw_resp = String::new();
+            stream.read_to_string(&mut raw_resp).unwrap();
+            let (head, body) = raw_resp
+                .split_once("\r\n\r\n")
+                .unwrap_or((raw_resp.as_str(), ""));
+            let status_line = head.lines().next().unwrap_or("").to_string();
+            (status_line, body.to_string())
+        };
+        let post_rpc = |payload: Value| -> Value {
+            let body = payload.to_string();
+            let (status, resp_body) = http_call("POST / HTTP/1.1", body.as_bytes());
+            assert!(
+                status.contains("200"),
+                "Unexpected HTTP status {} body={}",
+                status,
+                resp_body
+            );
+            serde_json::from_str(&resp_body).expect("valid JSON-RPC response")
+        };
+
+        // 2. Verify genesis state, atomic unit ("teqi"), and MAX_SUPPLY_EQI over live HTTP
+        let (health_status, health_body) = http_call("GET /health HTTP/1.1", b"");
+        assert!(health_status.contains("200"));
+        let health_json: Value = serde_json::from_str(&health_body).unwrap();
+        assert_eq!(health_json["status"], "ok");
+        assert_eq!(health_json["network"], "equinox-testnet");
+        assert_eq!(health_json["chain_id"], 9333);
+
+        let chain_info = post_rpc(json!({"jsonrpc":"2.0","method":"eqx_getChainInfo","params":[],"id":1}));
+        assert_eq!(chain_info["result"]["atomic_unit"], "teqi");
+        assert_eq!(chain_info["result"]["eqi_per_eqx"], EQI_PER_EQX.to_string());
+        assert_eq!(chain_info["result"]["max_supply_eqi"], MAX_SUPPLY_EQI.to_string());
+        assert_eq!(chain_info["result"]["height"], 0);
+
+        // 3. Faucet fund Alice (500,000,000 teqi = 5.0 tEQX) and sign valid tx to Bob with 10,000 teqi fee
+        let alice_seed = SecretSeed::generate();
+        let alice_h160 = hash160(&alice_seed.public_key_bytes());
+        let alice_addr =
+            encode_address_for_network(&alice_seed.public_key_bytes(), AddressNetwork::Testnet);
+
+        let bob_seed = SecretSeed::generate();
+        let bob_h160 = hash160(&bob_seed.public_key_bytes());
+        let bob_addr =
+            encode_address_for_network(&bob_seed.public_key_bytes(), AddressNetwork::Testnet);
+
+        let faucet_res = post_rpc(json!({
+            "jsonrpc": "2.0",
+            "method": "eqx_faucet",
+            "params": [&alice_addr, 500_000_000u64],
+            "id": 2
+        }));
+        assert_eq!(faucet_res["result"]["ok"], true);
+
+        let utxos = post_rpc(json!({
+            "jsonrpc": "2.0",
+            "method": "eqx_getAddressUtxos",
+            "params": [&alice_addr],
+            "id": 3
+        }));
+        let utxo_txid: [u8; 32] = from_hex(utxos["result"]["utxos"][0]["txid"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let utxo_vout = utxos["result"]["utxos"][0]["vout"].as_u64().unwrap() as u32;
+
+        // Send 300,000,000 teqi to Bob + 199,990,000 teqi change to Alice -> 10,000 teqi fee
+        let send_tx = SignedTransaction::sign_transfer(
+            &alice_seed,
+            9333,
+            vec![OutPoint { txid: utxo_txid, vout: utxo_vout }],
+            vec![
+                TxOutput::p2pkh(300_000_000, bob_h160),
+                TxOutput::p2pkh(199_990_000, alice_h160),
+            ],
+        )
+        .unwrap();
+        let tx_hex = to_hex(&send_tx.encode_bytes());
+
+        let send_resp = post_rpc(json!({
+            "jsonrpc": "2.0",
+            "method": "eqx_sendRawTransaction",
+            "params": [&tx_hex],
+            "id": 4
+        }));
+        assert!(
+            send_resp["result"]["txid"].is_string(),
+            "Valid signed tx must enter mempool: {:?}",
+            send_resp
+        );
+        assert_eq!(send_resp["result"]["atomic_unit"], "teqi");
+        assert_eq!(send_resp["result"]["fee_eqi"], "10000");
+
+        // 4. Mine/seal Block #1 and verify confirmed balances in eqi
+        let sealed = crate::miner::seal_one_testnet_block(&node, &shutdown)
+            .unwrap()
+            .expect("seal block #1");
+        assert_eq!(sealed.0.height, 1);
+
+        let alice_bal = post_rpc(json!({"jsonrpc":"2.0","method":"eqx_getBalance","params":[&alice_addr],"id":5}));
+        let bob_bal = post_rpc(json!({"jsonrpc":"2.0","method":"eqx_getBalance","params":[&bob_addr],"id":6}));
+        assert_eq!(alice_bal["result"]["balance_eqi"], "199990000");
+        assert_eq!(alice_bal["result"]["atomic_unit"], "teqi");
+        assert_eq!(bob_bal["result"]["balance_eqi"], "300000000");
+        assert_eq!(bob_bal["result"]["atomic_unit"], "teqi");
+
+        // 5. Adversarial Double-Spend & Malformed/Smuggled HTTP+RPC Attacks against live server
+        let double_spend_tx = SignedTransaction::sign_transfer(
+            &alice_seed,
+            9333,
+            vec![OutPoint { txid: utxo_txid, vout: utxo_vout }],
+            vec![TxOutput::p2pkh(400_000_000, bob_h160)],
+        )
+        .unwrap();
+        let ds_hex = to_hex(&double_spend_tx.encode_bytes());
+        let ds_resp = post_rpc(json!({
+            "jsonrpc": "2.0",
+            "method": "eqx_sendRawTransaction",
+            "params": [&ds_hex],
+            "id": 7
+        }));
+        assert!(
+            ds_resp["error"].is_object(),
+            "Double-spend of confirmed UTXO must be rejected: {:?}",
+            ds_resp
+        );
+
+        let bad_hex_resp = post_rpc(json!({
+            "jsonrpc": "2.0",
+            "method": "eqx_sendRawTransaction",
+            "params": ["deadbeefcafebabe"],
+            "id": 8
+        }));
+        assert!(bad_hex_resp["error"].is_object());
+
+        let (bad_json_status, bad_json_body) = http_call("POST / HTTP/1.1", b"{not-valid-json");
+        assert!(bad_json_status.contains("200") || bad_json_status.contains("400"));
+        let bad_json_val: Value = serde_json::from_str(&bad_json_body).unwrap();
+        assert!(bad_json_val["error"].is_object());
+
+        // HTTP Request Smuggling probe: duplicate conflicting Content-Length headers -> 400 Bad Request
+        {
+            let mut stream = TcpStream::connect(rpc_addr).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let smuggle_req = format!(
+                "POST / HTTP/1.1\r\nHost: {}\r\nContent-Length: 2\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{{}}",
+                rpc_addr
+            );
+            stream.write_all(smuggle_req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 400"), "Smuggled request must get 400: {}", resp);
+        }
+
+        // Oversized Content-Length probe -> 413 Payload Too Large
+        {
+            let mut stream = TcpStream::connect(rpc_addr).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let big_req = format!(
+                "POST / HTTP/1.1\r\nHost: {}\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n",
+                rpc_addr
+            );
+            stream.write_all(big_req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 413"), "Oversized payload must get 413: {}", resp);
+        }
+
+        // 6. Clean shutdown + Restart from temp data dir -> verify balances and UTXOs match 100%
+        shutdown.store(true, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(80));
+        drop(node);
+
+        let restarted = NodeState::bootstrap(NetworkMode::Testnet, &wal, None)
+            .expect("restart node from persisted WAL/blocks");
+        assert_eq!(restarted.storage.tip_height(), 1);
+        assert_eq!(restarted.balance_for_hash160(&alice_h160), 199_990_000);
+        assert_eq!(restarted.balance_for_hash160(&bob_h160), 300_000_000);
+        assert!(!restarted.utxos_for_hash160(&alice_h160).is_empty());
+        assert!(!restarted.utxos_for_hash160(&bob_h160).is_empty());
+        drop(restarted);
+
+        // 7. Cleanup temporary data directory
+        cleanup(&wal);
+        assert!(!std::path::Path::new(&wal).exists());
     }
 }

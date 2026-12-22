@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use equinox_consensus::MAX_SUPPLY_ATOMIC;
 use equinox_crypto::address::hash160;
 use equinox_crypto::pq::{
     compute_hybrid_hash160, verify_hybrid_signatures, verify_mldsa44, HybridKeyPair,
@@ -779,11 +780,21 @@ impl SignedTransaction {
         }
 
         let mut anchor_count = 0usize;
+        let mut total_out: u128 = 0;
         for out in &self.outputs {
             match &out.payload {
                 OutputPayload::Lock(cond) => {
                     if out.value_atomic == 0 {
                         return Err("Zero-value spendable output rejected".to_string());
+                    }
+                    if out.value_atomic > MAX_SUPPLY_ATOMIC {
+                        return Err("Output value exceeds 21,000,000 EQX hard supply cap".to_string());
+                    }
+                    total_out = total_out
+                        .checked_add(out.value_atomic)
+                        .ok_or_else(|| "Transaction output sum overflow".to_string())?;
+                    if total_out > MAX_SUPPLY_ATOMIC {
+                        return Err("Total transaction output exceeds 21,000,000 EQX hard supply cap".to_string());
                     }
                     cond.validate()?;
                 }
@@ -1143,5 +1154,95 @@ impl SignedTransaction {
         };
         tx.verify_structure_and_outputs()?;
         Ok(tx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_adversarial_supply_cap_overflow_and_zero_value_spam_rejected() {
+        let seed = SecretSeed::generate();
+        let owner_h160 = hash160(&seed.public_key_bytes());
+        let dummy_op = OutPoint {
+            txid: [0x11u8; 32],
+            vout: 0,
+        };
+
+        // 1. Single output exceeding MAX_SUPPLY_ATOMIC must fail structure & decode checks
+        let over_max_tx = SignedTransaction {
+            version: TX_VERSION_V2,
+            chain_id: 9333,
+            inputs: vec![TxInput {
+                prev_txid: dummy_op.txid,
+                prev_vout: dummy_op.vout,
+                proof: UnlockProof::P2PKH {
+                    pubkey: seed.public_key_bytes(),
+                    signature: [0u8; 64],
+                },
+            }],
+            outputs: vec![TxOutput::p2pkh(MAX_SUPPLY_ATOMIC + 1, owner_h160)],
+        };
+        assert!(over_max_tx.verify_structure_and_outputs().is_err());
+        let raw_over = over_max_tx.encode_bytes();
+        assert!(SignedTransaction::decode_bytes(&raw_over).is_err());
+
+        // 2. Two individually valid outputs whose sum exceeds MAX_SUPPLY_ATOMIC must be rejected
+        let half_plus = (MAX_SUPPLY_ATOMIC / 2) + 1;
+        let sum_overflow_tx = SignedTransaction {
+            version: TX_VERSION_V2,
+            chain_id: 9333,
+            inputs: vec![TxInput {
+                prev_txid: dummy_op.txid,
+                prev_vout: dummy_op.vout,
+                proof: UnlockProof::P2PKH {
+                    pubkey: seed.public_key_bytes(),
+                    signature: [0u8; 64],
+                },
+            }],
+            outputs: vec![
+                TxOutput::p2pkh(half_plus, owner_h160),
+                TxOutput::p2pkh(half_plus, owner_h160),
+            ],
+        };
+        assert!(sum_overflow_tx.verify_structure_and_outputs().is_err());
+        let raw_sum = sum_overflow_tx.encode_bytes();
+        assert!(SignedTransaction::decode_bytes(&raw_sum).is_err());
+
+        // 3. u128::MAX addition overflow attack must fail cleanly without panicking
+        let u128_overflow_tx = SignedTransaction {
+            version: TX_VERSION_V2,
+            chain_id: 9333,
+            inputs: vec![TxInput {
+                prev_txid: dummy_op.txid,
+                prev_vout: dummy_op.vout,
+                proof: UnlockProof::P2PKH {
+                    pubkey: seed.public_key_bytes(),
+                    signature: [0u8; 64],
+                },
+            }],
+            outputs: vec![
+                TxOutput::p2pkh(u128::MAX, owner_h160),
+                TxOutput::p2pkh(1, owner_h160),
+            ],
+        };
+        assert!(u128_overflow_tx.verify_structure_and_outputs().is_err());
+
+        // 4. Zero-value spendable Lock output spam must be rejected
+        let zero_lock_tx = SignedTransaction {
+            version: TX_VERSION_V2,
+            chain_id: 9333,
+            inputs: vec![TxInput {
+                prev_txid: dummy_op.txid,
+                prev_vout: dummy_op.vout,
+                proof: UnlockProof::P2PKH {
+                    pubkey: seed.public_key_bytes(),
+                    signature: [0u8; 64],
+                },
+            }],
+            outputs: vec![TxOutput::p2pkh(0, owner_h160)],
+        };
+        assert!(zero_lock_tx.verify_structure_and_outputs().is_err());
     }
 }

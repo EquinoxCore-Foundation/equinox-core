@@ -130,6 +130,8 @@ pub struct BridgeQuote {
     pub bridge_fee_atomic: String,
     pub gas_abstraction_fee_atomic: String,
     pub total_fee_atomic: String,
+    pub atomic_unit: &'static str,
+    pub fee_eqi: String,
     pub net_source_atomic: String,
     pub dest_amount_atomic: String,
     pub required_source_confirmations: u64,
@@ -359,6 +361,8 @@ impl BridgeHub {
             bridge_fee_atomic: bridge_fee.to_string(),
             gas_abstraction_fee_atomic: gas_fee.to_string(),
             total_fee_atomic: total_fee.to_string(),
+            atomic_unit: "eqi",
+            fee_eqi: total_fee.to_string(),
             net_source_atomic: net_source.to_string(),
             dest_amount_atomic: dest_amount.to_string(),
             required_source_confirmations: route.required_source_confirmations,
@@ -425,8 +429,11 @@ impl BridgeHub {
         };
 
         let replay_key = format!(
-            "{}:{}:{}",
-            src_profile.chain_numeric_id, dst_profile.chain_numeric_id, req.nonce
+            "{}:{}:{}:{}",
+            src_profile.chain_numeric_id,
+            dst_profile.chain_numeric_id,
+            req.source_address.trim().to_ascii_lowercase(),
+            req.nonce
         );
 
         let intent = {
@@ -585,21 +592,24 @@ impl BridgeHub {
                 ));
             }
 
-            // Enforce chain-specific strict finality policy
+            // Enforce chain-specific strict finality policy: never allow unsigned finality_tag
+            // alone to bypass required source confirmations.
             let profile = chain_bridge_profile(source_chain);
             let finality_ok = if profile.requires_finalized_commitment {
-                let tag_finalized = req
-                    .finality_tag
-                    .as_deref()
-                    .map(|t| t.eq_ignore_ascii_case("finalized"))
-                    .unwrap_or(false);
-                tag_finalized || req.confirmations >= required_confs
+                let tag_ok = match req.finality_tag.as_deref() {
+                    Some(t) => t.eq_ignore_ascii_case("finalized"),
+                    None => true,
+                };
+                tag_ok && req.confirmations >= required_confs
             } else {
                 req.confirmations >= required_confs
             };
 
             if !finality_ok {
-                let i = st.intents.get_mut(&req.intent_id).unwrap();
+                let i = st
+                    .intents
+                    .get_mut(&req.intent_id)
+                    .ok_or_else(|| "Bridge intent not found during pending update".to_string())?;
                 i.source_tx_hash = Some(tx_clean);
                 i.observed_confirmations = req.confirmations;
                 i.finality_tag = req.finality_tag.clone();
@@ -715,7 +725,10 @@ impl BridgeHub {
                 });
                 st.settled_intents = st.settled_intents.saturating_add(1);
 
-                let i = st.intents.get_mut(&req.intent_id).unwrap();
+                let i = st
+                    .intents
+                    .get_mut(&req.intent_id)
+                    .ok_or_else(|| "Bridge intent not found during settlement".to_string())?;
                 i.source_tx_hash = Some(tx_clean);
                 i.observed_confirmations = req.confirmations;
                 i.finality_tag = req.finality_tag.clone();

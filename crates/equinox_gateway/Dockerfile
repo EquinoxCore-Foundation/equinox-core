@@ -7,6 +7,7 @@ FROM rust:1.84-bookworm AS builder
 WORKDIR /build
 
 # Copy path dependency + gateway crate
+COPY config ./config
 COPY crates/equinox_consensus ./crates/equinox_consensus
 COPY crates/equinox_gateway ./crates/equinox_gateway
 
@@ -23,6 +24,7 @@ RUN apt-get update \
     && chown -R equinox:equinox /app
 
 COPY --from=builder /build/crates/equinox_gateway/target/release/equinox_gateway /usr/local/bin/equinox_gateway
+COPY --from=builder /build/config /app/config
 
 WORKDIR /app
 USER equinox

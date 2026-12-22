@@ -838,7 +838,18 @@ class _EqxV2UtilitySheetState extends State<EqxV2UtilitySheet> {
           _infoCard({
             'Status': '${_txResult!['status']}',
             'TXID': '${_txResult!['txid']}',
-            'Fee (atomic)': '${_txResult!['fee_atomic']}',
+            'Fee': () {
+              final rawFee = _txResult!['fee_eqi'] ?? _txResult!['fee_atomic'];
+              final parsed = BigInt.tryParse('${rawFee ?? ''}');
+              if (parsed != null) {
+                return EquinoxRpcService.formatDualEqxEqi(
+                  parsed,
+                  isTestnet: netConfig.isTestnet,
+                  coinSymbol: netConfig.symbol,
+                );
+              }
+              return '${rawFee ?? '—'}';
+            }(),
           }),
         ],
       ],

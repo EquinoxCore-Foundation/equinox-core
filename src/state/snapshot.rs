@@ -10,6 +10,7 @@ use crate::primitives::transaction::TxOutput;
 use crate::state::outpoint::OutPoint;
 use crate::state::utxo_set::UtxoSet;
 use crate::wallet::address::is_valid_address;
+use bincode::Options;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -272,7 +273,13 @@ impl ChainstateSnapshot {
 
         let bytes = fs::read(path).map_err(|e| format!("স্ন্যাপশট ফাইল রিড ব্যর্থ: {}", e))?;
 
-        let envelope: SnapshotEnvelope = bincode::deserialize(&bytes)
+        let bincode_opts = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .with_limit(MAX_SNAPSHOT_FILE_BYTES);
+
+        let envelope: SnapshotEnvelope = bincode_opts
+            .deserialize(&bytes)
             .map_err(|e| format!("স্ন্যাপশট এনভেলপ ডিসিরিয়ালাইজেশন ব্যর্থ: {}", e))?;
 
         if !constant_time_eq(&envelope.magic, &SNAPSHOT_MAGIC) {
@@ -295,7 +302,8 @@ impl ChainstateSnapshot {
             return Err("স্ন্যাপশট চেকসাম মেলেনি! ফাইলটি ক্ষতিগ্রস্ত বা টেম্পারড হয়েছে".to_string());
         }
 
-        let inner: SnapshotInnerPayload = bincode::deserialize(&envelope.payload_bytes)
+        let inner: SnapshotInnerPayload = bincode_opts
+            .deserialize(&envelope.payload_bytes)
             .map_err(|e| format!("স্ন্যাপশট পেলোড ডিকোড ব্যর্থ: {}", e))?;
 
         if (inner.sorted_utxos.len() as u64) != envelope.utxo_count

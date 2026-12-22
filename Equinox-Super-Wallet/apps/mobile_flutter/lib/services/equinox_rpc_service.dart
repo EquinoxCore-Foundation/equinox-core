@@ -105,13 +105,66 @@ class EquinoxRpcService {
   static const String _txIdDomain = 'EQX_TXID_V2';
   static const int txVersionV2 = 2;
   static const int atomicUnitsPerEqx = 100000000;
+  static const int eqiPerEqx = atomicUnitsPerEqx;
+  static final BigInt maxSupplyEqi =
+      BigInt.from(21000000) * BigInt.from(eqiPerEqx);
   static final BigInt defaultMinFeeAtomic = BigInt.from(1000);
+
+  static String atomicUnitSymbol({bool? isTestnet}) {
+    final testnet = isTestnet ?? NetworkController.instance.isTestnet;
+    return testnet ? 'teqi' : 'eqi';
+  }
 
   static String formatAtomicToEqx(BigInt atomic) {
     final divisor = BigInt.from(atomicUnitsPerEqx);
     final whole = atomic ~/ divisor;
     final fraction = (atomic % divisor).toString().padLeft(8, '0');
     return '$whole.$fraction';
+  }
+
+  static String formatBigIntWithCommas(BigInt value) {
+    final isNeg = value.isNegative;
+    final digits = (isNeg ? -value : value).toString();
+    final buf = StringBuffer();
+    if (isNeg) buf.write('-');
+    for (var i = 0; i < digits.length; i++) {
+      if (i > 0 && (digits.length - i) % 3 == 0) {
+        buf.write(',');
+      }
+      buf.write(digits[i]);
+    }
+    return buf.toString();
+  }
+
+  static String formatEqiWithUnit(BigInt eqi, {bool? isTestnet}) {
+    return '${formatBigIntWithCommas(eqi)} ${atomicUnitSymbol(isTestnet: isTestnet)}';
+  }
+
+  /// Dual-unit formatter for fees and micro-transactions:
+  /// e.g. `0.00001000 tEQX (1,000 teqi)` on Testnet or `0.00001000 EQX (1,000 eqi)` on Mainnet.
+  static String formatDualEqxEqi(
+    BigInt eqi, {
+    bool? isTestnet,
+    String? coinSymbol,
+  }) {
+    final testnet = isTestnet ?? NetworkController.instance.isTestnet;
+    final ticker = coinSymbol ?? (testnet ? 'tEQX' : 'EQX');
+    return '${formatAtomicToEqx(eqi)} $ticker (${formatEqiWithUnit(eqi, isTestnet: testnet)})';
+  }
+
+  /// Uses dual `EQX (eqi/teqi)` formatting for fees and small amounts (< 1 EQX),
+  /// and standard 8-decimal `EQX/tEQX` formatting for larger amounts.
+  static String formatSmallOrFeeAmount(
+    BigInt eqi, {
+    bool? isTestnet,
+    String? coinSymbol,
+  }) {
+    final testnet = isTestnet ?? NetworkController.instance.isTestnet;
+    final ticker = coinSymbol ?? (testnet ? 'tEQX' : 'EQX');
+    if (eqi < BigInt.from(eqiPerEqx)) {
+      return formatDualEqxEqi(eqi, isTestnet: testnet, coinSymbol: ticker);
+    }
+    return '${formatAtomicToEqx(eqi)} $ticker';
   }
 
   /// Parses a human-readable decimal EQX/tEQX amount (up to 8 decimals) into atomic units.

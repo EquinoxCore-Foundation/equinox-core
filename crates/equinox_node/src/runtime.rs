@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use equinox_consensus::{
-    calculate_block_subsidy, compute_median_time_past, validate_block_timestamp, AsertConfig,
-    BftFinalityGuard, U256, ATOMIC_UNITS_PER_EQX, CHAIN_ID_MAINNET,
+    atomic_unit_symbol, calculate_block_subsidy, compute_median_time_past, format_dual_eqx_eqi,
+    format_eqi_as_eqx, format_eqi_with_unit, validate_block_timestamp, AsertConfig,
+    BftFinalityGuard, U256, CHAIN_ID_MAINNET,
     CHAIN_ID_TESTNET as CONSENSUS_CHAIN_ID_TESTNET, GENESIS_PREMINE_ATOMIC, MAX_SUPPLY_ATOMIC,
     MEDIAN_TIME_PAST_WINDOW,
 };
@@ -82,6 +83,14 @@ impl NetworkMode {
             NetworkMode::Testnet => TESTNET_NOISE_PROLOGUE,
             NetworkMode::Mainnet => MAINNET_PROLOGUE,
         }
+    }
+
+    pub const fn atomic_unit(self) -> &'static str {
+        atomic_unit_symbol(matches!(self, NetworkMode::Testnet))
+    }
+
+    pub const fn is_testnet(self) -> bool {
+        matches!(self, NetworkMode::Testnet)
     }
 }
 
@@ -271,6 +280,7 @@ pub struct NodeState {
     pub x402_sessions_path: PathBuf,
     pub x402_nonces_path: PathBuf,
     pub faucet_path: PathBuf,
+    pub genesis_summary: BlockSummary,
     pub recent_blocks: Vec<BlockSummary>,
     pub faucet_nonce: u64,
     pub faucet_minted_atomic: u128,
@@ -302,7 +312,7 @@ pub fn now_millis() -> u64 {
 const SAVED_BLOCK_MAGIC: [u8; 4] = *b"EQXB";
 const MAX_SAVED_BLOCK_BYTES: usize = 32 * 1024 * 1024;
 
-fn load_saved_blocks(path: &Path) -> Vec<FullBlock> {
+fn load_and_heal_saved_blocks(path: &Path, max_height: u64) -> Vec<FullBlock> {
     let mut file = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(f) => f,
         Err(_) => return Vec::new(),
@@ -313,8 +323,11 @@ fn load_saved_blocks(path: &Path) -> Vec<FullBlock> {
     }
     let mut out = Vec::new();
     let mut offset = 0usize;
+    let mut committed_end_offset = 0usize;
     while offset + 4 <= raw.len() {
-        if raw.len() >= offset + 12 && &raw[offset..offset + 4] == &SAVED_BLOCK_MAGIC {
+        let (blk, next_offset) = if raw.len() >= offset + 12
+            && &raw[offset..offset + 4] == &SAVED_BLOCK_MAGIC
+        {
             let len = u32::from_le_bytes(raw[offset + 4..offset + 8].try_into().unwrap()) as usize;
             let stored_crc = u32::from_le_bytes(raw[offset + 8..offset + 12].try_into().unwrap());
             if len == 0 || len > MAX_SAVED_BLOCK_BYTES || offset + 12 + len > raw.len() {
@@ -325,10 +338,7 @@ fn load_saved_blocks(path: &Path) -> Vec<FullBlock> {
                 break;
             }
             match FullBlock::decode_bytes(payload) {
-                Ok(blk) => {
-                    out.push(blk);
-                    offset += 12 + len;
-                }
+                Ok(blk) => (blk, offset + 12 + len),
                 Err(_) => break,
             }
         } else {
@@ -338,22 +348,25 @@ fn load_saved_blocks(path: &Path) -> Vec<FullBlock> {
                 break;
             }
             match FullBlock::decode_bytes(&raw[offset + 4..offset + 4 + len]) {
-                Ok(blk) => {
-                    out.push(blk);
-                    offset += 4 + len;
-                }
+                Ok(blk) => (blk, offset + 4 + len),
                 Err(_) => break,
             }
+        };
+        if blk.height > max_height {
+            break;
         }
+        out.push(blk);
+        offset = next_offset;
+        committed_end_offset = offset;
     }
-    if offset < raw.len() {
-        let _ = file.set_len(offset as u64);
+    if committed_end_offset < raw.len() {
+        let _ = file.set_len(committed_end_offset as u64);
         let _ = file.sync_data();
     }
     out
 }
 
-fn append_saved_block(path: &Path, blk: &FullBlock) -> Result<(), String> {
+fn append_saved_block(path: &Path, blk: &FullBlock) -> Result<u64, String> {
     let encoded = blk.encode_bytes();
     if encoded.len() > MAX_SAVED_BLOCK_BYTES {
         return Err("Encoded block exceeds maximum saved block size".to_string());
@@ -378,7 +391,14 @@ fn append_saved_block(path: &Path, blk: &FullBlock) -> Result<(), String> {
         let _ = file.sync_data();
         return Err(e.to_string());
     }
-    Ok(())
+    Ok(start_len)
+}
+
+fn truncate_saved_blocks_to(path: &Path, len: u64) {
+    if let Ok(file) = OpenOptions::new().read(true).write(true).open(path) {
+        let _ = file.set_len(len);
+        let _ = file.sync_data();
+    }
 }
 
 /// Atomically writes `data` to `path` via write-temp + fsync + rename so crash/power loss never leaves partial state.
@@ -624,6 +644,7 @@ impl NodeState {
             x402_sessions_path,
             x402_nonces_path,
             faucet_path,
+            genesis_summary: genesis_summary.clone(),
             recent_blocks: vec![genesis_summary],
             faucet_nonce: saved_faucet.len() as u64,
             faucet_minted_atomic: 0,
@@ -643,9 +664,10 @@ impl NodeState {
             auto_sealer_enabled: false,
         };
 
+        let healed_blocks = load_and_heal_saved_blocks(&blocks_path, tip_h);
         if tip_h > 0 {
             let mut replayed_h = 0u64;
-            for blk in load_saved_blocks(&blocks_path) {
+            for blk in healed_blocks {
                 if blk.height > 0 && blk.height <= tip_h {
                     if blk.height != replayed_h + 1 {
                         return Err(format!(
@@ -1044,7 +1066,9 @@ impl NodeState {
             if let Some((grant, net_spend)) = tx.session_spend_request(&tx_input_values) {
                 staged_sessions.record_spend(&grant, net_spend, block.height, chain_id)?;
             }
-            total_fees = total_fees.saturating_add(fee);
+            total_fees = total_fees
+                .checked_add(fee)
+                .ok_or_else(|| "Block fee sum overflow".to_string())?;
             confirmed_txids.push(txid);
         }
 
@@ -1064,7 +1088,10 @@ impl NodeState {
         tx_h.update(&block_hash);
         let coinbase_txid: [u8; 32] = tx_h.finalize().into();
 
-        let miner_total = split.miner_reward.saturating_add(total_fees);
+        let miner_total = split
+            .miner_reward
+            .checked_add(total_fees)
+            .ok_or_else(|| "Miner coinbase reward overflow".to_string())?;
         let mut creates = Vec::with_capacity(2 + tx_creates.len());
         if miner_total > 0 {
             creates.push((
@@ -1096,15 +1123,19 @@ impl NodeState {
         }
         creates.extend(tx_creates);
 
+        // Persist block frame first, then commit WAL batch atomically; if WAL fails,
+        // roll back the appended frame so .blocks never drifts ahead of .wal.
+        let prev_blocks_len = append_saved_block(&self.blocks_path, &block)?;
         let batch = WriteBatch {
             height: block.height,
             block_hash,
             spends: spends.clone(),
             creates: creates.clone(),
         };
-        self.storage
-            .apply_block_batch(&batch)
-            .map_err(|e| format!("WAL commit failed: {:?}", e))?;
+        if let Err(e) = self.storage.apply_block_batch(&batch) {
+            truncate_saved_blocks_to(&self.blocks_path, prev_blocks_len);
+            return Err(format!("WAL commit failed: {:?}", e));
+        }
 
         for (op, spent_entry) in spent_details {
             let owner_addr = self.format_address(&spent_entry.script_hash160);
@@ -1158,7 +1189,6 @@ impl NodeState {
             }
         }
 
-        append_saved_block(&self.blocks_path, &block)?;
         self.blocks_by_height.insert(block.height, block.clone());
         if !self.session_tracker.grants.is_empty() {
             atomic_write_file(&self.sessions_path, &self.session_tracker.encode_bytes())?;
@@ -1296,15 +1326,34 @@ impl NodeState {
     }
 
     pub fn format_eqx(atomic: u128) -> String {
-        let whole = atomic / ATOMIC_UNITS_PER_EQX;
-        let frac = atomic % ATOMIC_UNITS_PER_EQX;
-        format!("{}.{:08}", whole, frac)
+        format_eqi_as_eqx(atomic)
+    }
+
+    pub fn format_eqi_unit(eqi: u128, is_testnet: bool) -> String {
+        format_eqi_with_unit(eqi, is_testnet)
+    }
+
+    pub fn format_dual_eqx(eqi: u128, is_testnet: bool) -> String {
+        format_dual_eqx_eqi(eqi, is_testnet)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_runtime_eqi_formatting_helpers() {
+        assert!(!NetworkMode::Mainnet.is_testnet());
+        assert!(NetworkMode::Testnet.is_testnet());
+        assert_eq!(NetworkMode::Mainnet.atomic_unit(), "eqi");
+        assert_eq!(NetworkMode::Testnet.atomic_unit(), "teqi");
+        assert_eq!(NodeState::format_eqi_unit(1_000, true), "1,000 teqi");
+        assert_eq!(
+            NodeState::format_dual_eqx(1_000, true),
+            "0.00001000 tEQX (1,000 teqi)"
+        );
+    }
 
     #[test]
     fn test_saved_blocks_crc32_and_corrupt_tail_healing() {
@@ -1340,7 +1389,7 @@ mod tests {
         append_saved_block(&path, &b2).expect("append b2");
         let valid_after_b2 = std::fs::metadata(&path).unwrap().len();
 
-        let loaded = load_saved_blocks(&path);
+        let loaded = load_and_heal_saved_blocks(&path, u64::MAX);
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].height, 1);
         assert_eq!(loaded[1].height, 2);
@@ -1353,7 +1402,7 @@ mod tests {
         }
         assert!(std::fs::metadata(&path).unwrap().len() > valid_after_b2);
 
-        let healed = load_saved_blocks(&path);
+        let healed = load_and_heal_saved_blocks(&path, u64::MAX);
         assert_eq!(healed.len(), 2);
         assert_eq!(
             std::fs::metadata(&path).unwrap().len(),
@@ -1368,7 +1417,7 @@ mod tests {
             bytes[last_idx] ^= 0xFF;
             std::fs::write(&path, &bytes).unwrap();
         }
-        let healed_crc = load_saved_blocks(&path);
+        let healed_crc = load_and_heal_saved_blocks(&path, u64::MAX);
         assert_eq!(healed_crc.len(), 1);
         assert_eq!(healed_crc[0].height, 1);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), valid_after_b1);
@@ -1674,5 +1723,195 @@ mod tests {
         assert!(decoded.contains(&k2));
         assert!(decoded.contains(&k3));
         assert!(decoded.contains(&k4));
+    }
+
+    #[test]
+    fn test_adversarial_crash_recovery_blocks_ahead_of_wal_heals_cleanly() {
+        let ts = now_millis();
+        let wal = std::env::temp_dir().join(format!("eqx_crash_ahead_{}.wal", ts));
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(wal.with_extension("blocks"));
+
+        // 1. Bootstrap and mine Block #1 cleanly (both .wal and .blocks reach height 1)
+        let b1 = {
+            let mut state = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+            let ts1 = state.next_valid_block_timestamp();
+            let mut blk1 = FullBlock {
+                height: 1,
+                prev_hash: state.storage.tip_hash(),
+                state_root: state.storage.compute_state_root(),
+                merkle_root: compute_tx_merkle_root(&[]),
+                miner_h160: state.miner_h160,
+                timestamp: ts1,
+                nonce: 0,
+                txs: vec![],
+            };
+            while !U256::meets_target(blk1.pow_hash(), state.current_target) {
+                blk1.nonce = blk1.nonce.wrapping_add(1);
+            }
+            state.apply_verified_block(blk1.clone()).unwrap();
+            blk1
+        };
+
+        // 2. Simulate crash between writing uncommitted Block #2 (+ partial tail) to .blocks
+        // BEFORE committing Block #2 to .wal.
+        let orphan_b2 = FullBlock {
+            height: 2,
+            prev_hash: b1.pow_hash(),
+            state_root: [0xEEu8; 32],
+            merkle_root: compute_tx_merkle_root(&[]),
+            miner_h160: [0x22u8; 20],
+            timestamp: b1.timestamp + 30,
+            nonce: 123,
+            txs: vec![],
+        };
+        let valid_len_b1 = std::fs::metadata(wal.with_extension("blocks")).unwrap().len();
+        append_saved_block(&wal.with_extension("blocks"), &orphan_b2).unwrap();
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(wal.with_extension("blocks"))
+                .unwrap();
+            f.write_all(b"EQXB\x10\x00\x00\x00partial_unflushed").unwrap();
+            f.sync_data().unwrap();
+        }
+        assert!(std::fs::metadata(wal.with_extension("blocks")).unwrap().len() > valid_len_b1);
+
+        // 3. Reboot MUST truncate uncommitted Block #2 & tail back to WAL tip (#1), not fail startup
+        let rebooted = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        assert_eq!(rebooted.storage.tip_height(), 1);
+        assert_eq!(
+            std::fs::metadata(wal.with_extension("blocks")).unwrap().len(),
+            valid_len_b1
+        );
+        assert!(!rebooted.blocks_by_height.contains_key(&2));
+        assert!(rebooted.blocks_by_height.contains_key(&1));
+
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(wal.with_extension("blocks"));
+    }
+
+    #[test]
+    fn test_adversarial_double_spend_same_tx_and_across_blocks_rejected() {
+        use crate::tx::TxOutput;
+        use equinox_crypto::address::hash160;
+        let ts = now_millis();
+        let wal = std::env::temp_dir().join(format!("eqx_doublespend_{}.wal", ts));
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(wal.with_extension("blocks"));
+
+        let alice = SecretSeed::generate();
+        let bob = SecretSeed::generate();
+        let alice_addr = encode_mainnet_address(&alice.public_key_bytes());
+        let bob_h160 = hash160(&bob.public_key_bytes());
+
+        let mut state = NodeState::bootstrap(NetworkMode::Testnet, &wal, Some(alice_addr)).unwrap();
+        // Mine Block #1 so Alice owns a real UTXO
+        let mut blk1 = FullBlock {
+            height: 1,
+            prev_hash: state.storage.tip_hash(),
+            state_root: state.storage.compute_state_root(),
+            merkle_root: compute_tx_merkle_root(&[]),
+            miner_h160: state.miner_h160,
+            timestamp: state.next_valid_block_timestamp(),
+            nonce: 0,
+            txs: vec![],
+        };
+        while !U256::meets_target(blk1.pow_hash(), state.current_target) {
+            blk1.nonce = blk1.nonce.wrapping_add(1);
+        }
+        state.apply_verified_block(blk1).unwrap();
+        let (alice_op, alice_val) = state.utxo_index.get(&state.miner_h160).unwrap()[0];
+
+        // 1. Same-tx duplicate input double-spend rejected at mempool & block level
+        let dup_tx = SignedTransaction::sign_transfer(
+            &alice,
+            NetworkMode::Testnet.chain_id(),
+            vec![alice_op, alice_op],
+            vec![TxOutput::p2pkh(alice_val - 2_000, bob_h160)],
+        )
+        .unwrap();
+        assert!(state.submit_transaction(dup_tx).is_err());
+
+        // 2. Spend once legitimately in Block #2
+        let valid_tx = SignedTransaction::sign_transfer(
+            &alice,
+            NetworkMode::Testnet.chain_id(),
+            vec![alice_op],
+            vec![TxOutput::p2pkh(alice_val - 2_000, bob_h160)],
+        )
+        .unwrap();
+        let mut blk2 = FullBlock {
+            height: 2,
+            prev_hash: state.storage.tip_hash(),
+            state_root: state.storage.compute_state_root(),
+            merkle_root: compute_tx_merkle_root(&[valid_tx.clone()]),
+            miner_h160: state.miner_h160,
+            timestamp: state.next_valid_block_timestamp(),
+            nonce: 0,
+            txs: vec![valid_tx.clone()],
+        };
+        while !U256::meets_target(blk2.pow_hash(), state.current_target) {
+            blk2.nonce = blk2.nonce.wrapping_add(1);
+        }
+        state.apply_verified_block(blk2).unwrap();
+
+        // 3. Attempting to re-spend the spent OutPoint in Block #3 must fail
+        let mut blk3_replay = FullBlock {
+            height: 3,
+            prev_hash: state.storage.tip_hash(),
+            state_root: state.storage.compute_state_root(),
+            merkle_root: compute_tx_merkle_root(&[valid_tx.clone()]),
+            miner_h160: state.miner_h160,
+            timestamp: state.next_valid_block_timestamp(),
+            nonce: 0,
+            txs: vec![valid_tx],
+        };
+        while !U256::meets_target(blk3_replay.pow_hash(), state.current_target) {
+            blk3_replay.nonce = blk3_replay.nonce.wrapping_add(1);
+        }
+        let replay_err = state.apply_verified_block(blk3_replay).unwrap_err();
+        assert!(
+            replay_err.contains("missing or spent"),
+            "unexpected replay error: {}",
+            replay_err
+        );
+
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(wal.with_extension("blocks"));
+    }
+
+    #[test]
+    fn test_adversarial_genesis_summary_retained_past_50_blocks() {
+        let ts = now_millis();
+        let wal = std::env::temp_dir().join(format!("eqx_gen_retain_{}.wal", ts));
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(wal.with_extension("blocks"));
+
+        let mut state = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        let initial_gen_hash = state.genesis_summary.hash_hex.clone();
+
+        for h in 1..=55u64 {
+            let mut blk = FullBlock {
+                height: h,
+                prev_hash: state.storage.tip_hash(),
+                state_root: state.storage.compute_state_root(),
+                merkle_root: compute_tx_merkle_root(&[]),
+                miner_h160: state.miner_h160,
+                timestamp: state.next_valid_block_timestamp(),
+                nonce: 0,
+                txs: vec![],
+            };
+            while !U256::meets_target(blk.pow_hash(), state.current_target) {
+                blk.nonce = blk.nonce.wrapping_add(1);
+            }
+            state.apply_verified_block(blk).unwrap();
+        }
+        assert!(state.recent_blocks.first().unwrap().height > 0);
+        assert_eq!(state.genesis_summary.height, 0);
+        assert_eq!(state.genesis_summary.hash_hex, initial_gen_hash);
+
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(wal.with_extension("blocks"));
     }
 }

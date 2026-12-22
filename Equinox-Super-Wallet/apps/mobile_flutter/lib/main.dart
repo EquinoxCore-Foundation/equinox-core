@@ -22,6 +22,7 @@ import 'services/eqx_web_helper.dart';
 import 'services/network_controller.dart';
 import 'services/social_auth_service.dart';
 import 'services/theme_controller.dart';
+import 'theme/equinox_design_tokens.dart';
 import 'widgets/network_switcher_pill.dart';
 
 const _dappChainNames = <String, String>{
@@ -94,25 +95,31 @@ class EquinoxSuperWalletApp extends StatelessWidget {
       valueListenable: ThemeController.skin,
       builder: (context, skin, _) {
         final palette = ThemeController.paletteFor(skin);
+        final eqxTokens = ThemeController.designTokensFor(skin);
         final theme = ThemeData.dark().copyWith(
-          primaryColor: palette.primary,
-          scaffoldBackgroundColor: palette.background,
-          canvasColor: palette.background,
-          cardColor: palette.surface,
-          dividerColor: palette.border,
+          primaryColor: eqxTokens.accentPrimary,
+          scaffoldBackgroundColor: eqxTokens.bgCanvas,
+          canvasColor: eqxTokens.bgCanvas,
+          cardColor: eqxTokens.bgSurfaceElevated,
+          dividerColor: eqxTokens.borderHairline,
           appBarTheme: AppBarTheme(
-            backgroundColor: palette.background,
-            foregroundColor: Colors.white,
+            backgroundColor: eqxTokens.bgCanvas,
+            foregroundColor: eqxTokens.textPrimary,
             surfaceTintColor: Colors.transparent,
             elevation: 0,
           ),
           cardTheme: CardThemeData(
-            color: palette.surface,
+            color: eqxTokens.bgSurfaceElevated,
             surfaceTintColor: Colors.transparent,
             margin: EdgeInsets.zero,
             shape: RoundedRectangleBorder(
-              borderRadius: const BorderRadius.all(Radius.circular(16)),
-              side: BorderSide(color: palette.border),
+              borderRadius: const BorderRadius.all(
+                Radius.circular(EquinoxRadii.bentoSm),
+              ),
+              side: BorderSide(
+                color: eqxTokens.borderHairline,
+                width: eqxTokens.borderWidthHairline,
+              ),
             ),
           ),
           filledButtonTheme: FilledButtonThemeData(
@@ -123,9 +130,9 @@ class EquinoxSuperWalletApp extends StatelessWidget {
           ),
           outlinedButtonTheme: OutlinedButtonThemeData(
             style: OutlinedButton.styleFrom(
-              foregroundColor: Colors.white,
-              backgroundColor: palette.surface,
-              side: BorderSide(color: palette.border),
+              foregroundColor: eqxTokens.textPrimary,
+              backgroundColor: eqxTokens.bgSurfaceElevated,
+              side: BorderSide(color: eqxTokens.borderInteractive),
               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
               shape: const RoundedRectangleBorder(
                 borderRadius: BorderRadius.all(Radius.circular(10)),
@@ -134,39 +141,51 @@ class EquinoxSuperWalletApp extends StatelessWidget {
           ),
           inputDecorationTheme: InputDecorationTheme(
             filled: true,
-            fillColor: palette.surface,
-            hintStyle: const TextStyle(color: Color(0xFF71717A), fontSize: 13),
+            fillColor: eqxTokens.bgInputWell,
+            hintStyle: TextStyle(color: eqxTokens.textMuted, fontSize: 13),
             contentPadding:
                 const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
             border: OutlineInputBorder(
-              borderRadius: const BorderRadius.all(Radius.circular(10)),
-              borderSide: BorderSide(color: palette.border),
+              borderRadius: const BorderRadius.all(
+                Radius.circular(EquinoxRadii.sm),
+              ),
+              borderSide: BorderSide(color: eqxTokens.borderInteractive),
             ),
             enabledBorder: OutlineInputBorder(
-              borderRadius: const BorderRadius.all(Radius.circular(10)),
-              borderSide: BorderSide(color: palette.border),
+              borderRadius: const BorderRadius.all(
+                Radius.circular(EquinoxRadii.sm),
+              ),
+              borderSide: BorderSide(color: eqxTokens.borderInteractive),
             ),
             focusedBorder: OutlineInputBorder(
-              borderRadius: const BorderRadius.all(Radius.circular(10)),
-              borderSide: BorderSide(color: palette.primary, width: 1.4),
+              borderRadius: const BorderRadius.all(
+                Radius.circular(EquinoxRadii.sm),
+              ),
+              borderSide: BorderSide(color: eqxTokens.borderFocus, width: 1.5),
             ),
           ),
           colorScheme: ColorScheme.dark(
-            surface: palette.surface,
-            primary: palette.primary,
-            secondary: palette.accent,
-            tertiary: palette.accent,
-            onPrimary: palette.onPrimary,
+            surface: eqxTokens.bgSurfaceElevated,
+            primary: eqxTokens.accentPrimary,
+            secondary: eqxTokens.accentSecondary,
+            tertiary: eqxTokens.accentSecondary,
+            onPrimary: eqxTokens.onAccentPrimary,
+            onSecondary: eqxTokens.onAccentSecondary,
+            error: eqxTokens.statusDangerText,
+            outline: eqxTokens.borderInteractive,
+            outlineVariant: eqxTokens.borderHairline,
           ),
           progressIndicatorTheme: ProgressIndicatorThemeData(
-            color: palette.primary,
+            color: eqxTokens.accentPrimary,
           ),
           switchTheme: SwitchThemeData(
-            thumbColor: WidgetStatePropertyAll(palette.primary),
-            trackColor:
-                WidgetStatePropertyAll(palette.primary.withValues(alpha: 0.35)),
+            thumbColor: WidgetStatePropertyAll(eqxTokens.accentPrimary),
+            trackColor: WidgetStatePropertyAll(
+              eqxTokens.accentPrimary.withValues(alpha: 0.35),
+            ),
           ),
           splashFactory: InkSparkle.splashFactory,
+          extensions: <ThemeExtension<dynamic>>[eqxTokens],
         );
         return MaterialApp(
           title: 'Equinox Wallet',
@@ -945,13 +964,19 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
           builder: (context, skin, _) {
             final theme = Theme.of(context);
             final palette = ThemeController.paletteFor(skin);
+            final eqxTokens = ThemeController.designTokensFor(skin);
             final isDesktop = MediaQuery.of(context).size.width >= 900;
 
-            return FTheme(
-              data: buildEqxForuiTheme(palette, touch: !isDesktop),
-              child: isDesktop
-                  ? _buildDesktopSlideShell(palette)
-                  : _buildMobileShell(theme, palette),
+            return Theme(
+              data: theme.copyWith(
+                extensions: <ThemeExtension<dynamic>>[eqxTokens],
+              ),
+              child: FTheme(
+                data: buildEqxForuiTheme(palette, touch: !isDesktop),
+                child: isDesktop
+                    ? _buildDesktopSlideShell(palette)
+                    : _buildMobileShell(theme, palette),
+              ),
             );
           },
         );

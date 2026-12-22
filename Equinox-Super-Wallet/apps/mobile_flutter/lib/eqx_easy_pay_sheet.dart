@@ -250,7 +250,7 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
           (await rpc.getFeeEstimate()).standardFeeAtomic;
       if (!await BiometricService.authenticateIfEnabled(
         reason:
-            'Authenticate to send ${EquinoxRpcService.formatAtomicToEqx(amountAtomic)} ${config.symbol} to $resolvedRecipient (fee ${EquinoxRpcService.formatAtomicToEqx(feeToUse)} ${config.symbol}).',
+            'Authenticate to send ${EquinoxRpcService.formatSmallOrFeeAmount(amountAtomic, isTestnet: config.isTestnet, coinSymbol: config.symbol)} to $resolvedRecipient (fee ${EquinoxRpcService.formatDualEqxEqi(feeToUse, isTestnet: config.isTestnet, coinSymbol: config.symbol)}).',
       )) {
         throw StateError('Transaction signing was not authorized.');
       }
@@ -268,7 +268,7 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
       });
       NetworkController.instance.notifyBalanceUpdated();
       _toast(
-        'Sent ${EquinoxRpcService.formatAtomicToEqx(result.sentAtomic)} ${config.symbol} • TXID ${result.txid}',
+        'Sent ${EquinoxRpcService.formatSmallOrFeeAmount(result.sentAtomic, isTestnet: config.isTestnet, coinSymbol: config.symbol)} • TXID ${result.txid}',
       );
       if (NetworkController.instance.backgroundPollingEnabled) {
         unawaited(_loadLiveTestnetData());
@@ -557,7 +557,11 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
     final liveTestnet = _isLiveTestnetSend;
     final feeAtomic =
         _feeEstimate?.standardFeeAtomic ?? EquinoxRpcService.defaultMinFeeAtomic;
-    final feeEqx = EquinoxRpcService.formatAtomicToEqx(feeAtomic);
+    final feeDualDisplay = EquinoxRpcService.formatDualEqxEqi(
+      feeAtomic,
+      isTestnet: netConfig.isTestnet,
+      coinSymbol: netConfig.symbol,
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -708,7 +712,7 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
                         ),
                       ),
                       Text(
-                        '$feeEqx ${netConfig.symbol} ($feeAtomic atomic)',
+                        feeDualDisplay,
                         style: const TextStyle(
                           color: Color(0xFF00E5A0),
                           fontSize: 11.5,
@@ -788,7 +792,7 @@ class _EqxEasyPaySheetState extends State<EqxEasyPaySheet> {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  'Fee: ${EquinoxRpcService.formatAtomicToEqx(_lastSendResult!.feeAtomic)} ${netConfig.symbol} • Change: ${EquinoxRpcService.formatAtomicToEqx(_lastSendResult!.changeAtomic)} ${netConfig.symbol}',
+                  'Fee: ${EquinoxRpcService.formatDualEqxEqi(_lastSendResult!.feeAtomic, isTestnet: netConfig.isTestnet, coinSymbol: netConfig.symbol)} • Change: ${EquinoxRpcService.formatSmallOrFeeAmount(_lastSendResult!.changeAtomic, isTestnet: netConfig.isTestnet, coinSymbol: netConfig.symbol)}',
                   style: const TextStyle(color: Colors.white70, fontSize: 10.5),
                 ),
               ],

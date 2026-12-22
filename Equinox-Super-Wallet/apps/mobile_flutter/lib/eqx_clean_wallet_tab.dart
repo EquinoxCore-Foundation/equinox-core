@@ -25,8 +25,10 @@ import 'services/equinox_ws_service.dart';
 import 'services/market_feed_service.dart';
 import 'services/network_controller.dart';
 import 'services/theme_controller.dart';
+import 'theme/equinox_design_tokens.dart';
 import 'widgets/ai_intent_command_bar.dart';
 import 'widgets/buy_crypto_sheet.dart';
+import 'widgets/equinox_3d_surface.dart';
 import 'widgets/network_switcher_pill.dart';
 import 'widgets/pro_candlestick_chart.dart';
 import 'widgets/spend_gift_cards_sheet.dart';
@@ -762,6 +764,9 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final registeredTokens = theme.extension<EquinoxDesignTokens>();
+    final tokens = registeredTokens ??
+        ThemeController.designTokensFor(ThemeController.currentSkin);
     final palette = ThemeController.paletteFor(ThemeController.currentSkin);
     final netConfig = NetworkController.instance.config;
     final netColor = NetworkColors.forNetwork(netConfig.network);
@@ -778,17 +783,23 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
         ? '${eqxAddr.substring(0, 6)}...${eqxAddr.substring(eqxAddr.length - 4)}'
         : 'Syncing...';
 
-    return RefreshIndicator(
-      color: theme.colorScheme.primary,
-      backgroundColor: palette.surface,
+    final body = RefreshIndicator(
+      color: tokens.accentPrimary,
+      backgroundColor: tokens.bgSurfaceElevated,
       onRefresh: () async {
         await Future.wait([_loadRealVault(), _loadMarketSpots()]);
       },
       child: LayoutBuilder(
         builder: (context, constraints) {
+          final layout = EquinoxPlatformLayout.fromWidth(
+            constraints.maxWidth,
+            components: tokens.components,
+          );
           final isWide = constraints.maxWidth >= 860;
           if (isWide) {
             return _buildDesktopHybridDashboard(
+              tokens: tokens,
+              layout: layout,
               palette: palette,
               netConfig: netConfig,
               netColor: netColor,
@@ -800,6 +811,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
           }
           return _buildMobileDashboard(
             theme: theme,
+            tokens: tokens,
+            layout: layout,
             palette: palette,
             netConfig: netConfig,
             netColor: netColor,
@@ -811,10 +824,89 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
         },
       ),
     );
+
+    if (registeredTokens != null) {
+      return body;
+    }
+    return Theme(
+      data: theme.copyWith(
+        extensions: <ThemeExtension<dynamic>>[tokens],
+      ),
+      child: body,
+    );
+  }
+
+  /// Ambient architectural backdrop with 2 ultra-subtle radial light orbs
+  /// harmonized to the active Obsidian / Gold / OLED skin.
+  Widget _buildAmbientBackdrop(
+    EquinoxDesignTokens tokens, {
+    required Widget child,
+  }) {
+    final isOled = tokens.skin == EquinoxSkin.oled;
+    final topOrbAlpha = isOled ? 0.035 : 0.075;
+    final bottomOrbAlpha = isOled ? 0.025 : 0.06;
+
+    return ColoredBox(
+      color: tokens.bgCanvas,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Positioned(
+            top: -130,
+            right: -95,
+            child: IgnorePointer(
+              child: Container(
+                key: const ValueKey('dashboard-ambient-orb-top'),
+                width: 340,
+                height: 340,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(
+                    colors: [
+                      tokens.accentPrimary.withValues(alpha: topOrbAlpha),
+                      tokens.accentPrimary
+                          .withValues(alpha: topOrbAlpha * 0.25),
+                      Colors.transparent,
+                    ],
+                    stops: const [0.0, 0.5, 1.0],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            bottom: -150,
+            left: -110,
+            child: IgnorePointer(
+              child: Container(
+                key: const ValueKey('dashboard-ambient-orb-bottom'),
+                width: 380,
+                height: 380,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(
+                    colors: [
+                      tokens.accentSecondary.withValues(alpha: bottomOrbAlpha),
+                      tokens.shadowAmbient
+                          .withValues(alpha: bottomOrbAlpha * 0.4),
+                      Colors.transparent,
+                    ],
+                    stops: const [0.0, 0.52, 1.0],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          child,
+        ],
+      ),
+    );
   }
 
   // Hybrid VeeWallet + Coinbase Desktop Dashboard (>= 860px content width)
   Widget _buildDesktopHybridDashboard({
+    required EquinoxDesignTokens tokens,
+    required EquinoxPlatformLayout layout,
     required ThemePalette palette,
     required EquinoxNetworkConfig netConfig,
     required Color netColor,
@@ -823,10 +915,15 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     required String eqxAddr,
     required String shortAddr,
   }) {
-    return ColoredBox(
-      color: palette.background,
+    return _buildAmbientBackdrop(
+      tokens,
       child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(24, 18, 24, 28),
+        padding: EdgeInsets.fromLTRB(
+          layout.screenGutter,
+          18,
+          layout.screenGutter,
+          28,
+        ),
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 1420),
@@ -834,13 +931,13 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 const TestnetModeBanner(),
-                if (netConfig.isTestnet) const SizedBox(height: 14),
+                if (netConfig.isTestnet) SizedBox(height: layout.bentoGap),
                 AiIntentCommandBar(
                   palette: palette,
                   onExecuteIntent: (intent) =>
                       unawaited(_executeParsedIntent(intent)),
                 ),
-                const SizedBox(height: 14),
+                SizedBox(height: layout.bentoGap),
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -850,6 +947,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           _buildHorizonBalanceCard(
+                            tokens: tokens,
+                            layout: layout,
                             palette: palette,
                             netConfig: netConfig,
                             netColor: netColor,
@@ -859,46 +958,52 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                             shortAddr: shortAddr,
                             isDesktop: true,
                           ),
-                          const SizedBox(height: 14),
-                          _buildQuickActionsRow(palette),
-                          const SizedBox(height: 16),
-                          _buildDesktopSparklineRow(palette),
-                          const SizedBox(height: 16),
-                          // Embedded Live Candlestick Chart (VeeWallet Signature)
-                          Container(
-                            height: 320,
-                            decoration: eqxElevatedCardDecoration(
-                              palette,
-                              radius: 18,
-                            ),
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(18),
-                              child: ProCandlestickChart(
-                                key: const ValueKey(
-                                  'dashboard-pro-candlestick-chart',
+                          SizedBox(height: layout.bentoGap),
+                          _buildQuickActionsRow(tokens, palette),
+                          SizedBox(height: layout.bentoGap),
+                          _buildDesktopSparklineRow(tokens, layout, palette),
+                          SizedBox(height: layout.bentoGap),
+                          // Embedded Live Candlestick Chart
+                          ArchitecturalGlassCard(
+                            radius: layout.cardRadius,
+                            padding: EdgeInsets.zero,
+                            child: SizedBox(
+                              height: 320,
+                              child: ClipRRect(
+                                borderRadius:
+                                    BorderRadius.circular(layout.cardRadius),
+                                child: ProCandlestickChart(
+                                  key: const ValueKey(
+                                    'dashboard-pro-candlestick-chart',
+                                  ),
+                                  symbol: _chartSymbol,
+                                  initialInterval: '15m',
                                 ),
-                                symbol: _chartSymbol,
-                                initialInterval: '15m',
                               ),
                             ),
                           ),
-                          const SizedBox(height: 18),
-                          _buildAssetsSection(palette, visibleBalances),
+                          SizedBox(height: layout.bentoGap + 2),
+                          _buildAssetsSection(
+                            tokens,
+                            layout,
+                            palette,
+                            visibleBalances,
+                          ),
                         ],
                       ),
                     ),
-                    const SizedBox(width: 18),
+                    SizedBox(width: layout.bentoGap + 2),
                     // Right Sidebar Column (Quick Operations + Top Movers + Super-App)
                     SizedBox(
-                      width: 316,
+                      width: 320,
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          _buildQuickOperationsCard(palette),
-                          const SizedBox(height: 14),
-                          _buildTopMoversCard(palette),
-                          const SizedBox(height: 14),
-                          _buildSuperAppGridCard(palette),
+                          _buildQuickOperationsCard(tokens, layout, palette),
+                          SizedBox(height: layout.bentoGap),
+                          _buildTopMoversCard(tokens, layout, palette),
+                          SizedBox(height: layout.bentoGap),
+                          _buildSuperAppGridCard(tokens, layout, palette),
                         ],
                       ),
                     ),
@@ -915,6 +1020,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   // Mobile & Extension Popup Dashboard (< 860px)
   Widget _buildMobileDashboard({
     required ThemeData theme,
+    required EquinoxDesignTokens tokens,
+    required EquinoxPlatformLayout layout,
     required ThemePalette palette,
     required EquinoxNetworkConfig netConfig,
     required Color netColor,
@@ -923,24 +1030,33 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     required String eqxAddr,
     required String shortAddr,
   }) {
-    return ColoredBox(
-      color: palette.background,
+    final isExtension =
+        layout.platformClass == EquinoxPlatformClass.extensionPopup;
+    return _buildAmbientBackdrop(
+      tokens,
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 680),
           child: ListView(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
+            padding: EdgeInsets.fromLTRB(
+              layout.screenGutter,
+              isExtension ? 10 : 12,
+              layout.screenGutter,
+              32,
+            ),
             children: [
               const TestnetModeBanner(),
-              if (netConfig.isTestnet) const SizedBox(height: 10),
+              if (netConfig.isTestnet) SizedBox(height: layout.bentoGap),
               AiIntentCommandBar(
                 palette: palette,
                 compact: true,
                 onExecuteIntent: (intent) =>
                     unawaited(_executeParsedIntent(intent)),
               ),
-              const SizedBox(height: 12),
+              SizedBox(height: layout.bentoGap + 2),
               _buildHorizonBalanceCard(
+                tokens: tokens,
+                layout: layout,
                 palette: palette,
                 netConfig: netConfig,
                 netColor: netColor,
@@ -950,23 +1066,29 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                 shortAddr: shortAddr,
                 isDesktop: false,
               ),
-              const SizedBox(height: 14),
-              _buildQuickActionsRow(palette),
-              const SizedBox(height: 14),
+              SizedBox(height: layout.bentoGap + 2),
+              _buildQuickActionsRow(tokens, palette),
+              SizedBox(height: layout.bentoGap + 2),
               // Horizontal Sparkline Strip
               SizedBox(
                 height: 132,
                 child: ListView.separated(
                   scrollDirection: Axis.horizontal,
                   itemCount: min(3, _spots.length),
-                  separatorBuilder: (_, __) => const SizedBox(width: 10),
+                  separatorBuilder: (_, __) =>
+                      SizedBox(width: layout.bentoGap),
                   itemBuilder: (context, idx) => SizedBox(
                     width: 168,
-                    child: _buildSparklineCard(palette, _spots[idx]),
+                    child: _buildSparklineCard(
+                      tokens,
+                      layout,
+                      palette,
+                      _spots[idx],
+                    ),
                   ),
                 ),
               ),
-              const SizedBox(height: 14),
+              SizedBox(height: layout.bentoGap + 2),
               // Super-App Modules Strip
               SizedBox(
                 height: 82,
@@ -978,33 +1100,33 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                       icon: Icons.savings_outlined,
                       title: 'Auto-Earn',
                       subtitle: '6% APY Yield',
-                      accent: const Color(0xFF10B981),
+                      accent: tokens.statusSuccessText,
                       onTap: () => Navigator.of(context).push(
                         MaterialPageRoute<void>(
                           builder: (_) => const AutoEarnScreen(),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 10),
+                    SizedBox(width: layout.bentoGap),
                     _SuperAppHighlightCard(
                       palette: palette,
                       icon: Icons.autorenew_rounded,
                       title: 'Crypto SIP',
                       subtitle: 'Scheduled DCA',
-                      accent: const Color(0xFF38BDF8),
+                      accent: tokens.statusInfoText,
                       onTap: () => Navigator.of(context).push(
                         MaterialPageRoute<void>(
                           builder: (_) => const CryptoSipScreen(),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 10),
+                    SizedBox(width: layout.bentoGap),
                     _SuperAppHighlightCard(
                       palette: palette,
                       icon: Icons.card_giftcard_rounded,
                       title: 'Spend',
                       subtitle: 'Gift Cards',
-                      accent: const Color(0xFFF59E0B),
+                      accent: tokens.statusWarningText,
                       onTap: () => showModalBottomSheet<void>(
                         context: context,
                         isScrollControlled: true,
@@ -1012,7 +1134,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                         builder: (_) => const SpendGiftCardsSheet(),
                       ),
                     ),
-                    const SizedBox(width: 10),
+                    SizedBox(width: layout.bentoGap),
                     _SuperAppHighlightCard(
                       palette: palette,
                       icon: Icons.casino_outlined,
@@ -1028,8 +1150,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                   ],
                 ),
               ),
-              const SizedBox(height: 20),
-              _buildAssetsSection(palette, visibleBalances),
+              SizedBox(height: layout.bentoGap + 6),
+              _buildAssetsSection(tokens, layout, palette, visibleBalances),
             ],
           ),
         ),
@@ -1037,7 +1159,33 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     );
   }
 
+  Widget _buildReceiveFab(EquinoxDesignTokens tokens, {double size = 38}) {
+    return Tooltip(
+      message: 'Receive / Deposit',
+      child: InkWell(
+        onTap: _openReceiveSheet,
+        borderRadius: BorderRadius.circular(size / 2),
+        child: Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            gradient: tokens.gradientPrimaryCta,
+            shape: BoxShape.circle,
+            boxShadow: tokens.elevationCtaGlow,
+          ),
+          child: Icon(
+            Icons.add_rounded,
+            color: tokens.onAccentPrimary,
+            size: size * 0.56,
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildHorizonBalanceCard({
+    required EquinoxDesignTokens tokens,
+    required EquinoxPlatformLayout layout,
     required ThemePalette palette,
     required EquinoxNetworkConfig netConfig,
     required Color netColor,
@@ -1047,578 +1195,534 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     required String shortAddr,
     required bool isDesktop,
   }) {
+    final isExtension =
+        layout.platformClass == EquinoxPlatformClass.extensionPopup;
     final leadSpot = _spots.isNotEmpty ? _spots.first : null;
     final changePct = leadSpot?.changePct ?? 0.0;
     final changeUp = changePct >= 0;
     final changeColor =
-        changeUp ? const Color(0xFF00E599) : const Color(0xFFF43F5E);
+        changeUp ? tokens.statusSuccessText : tokens.statusDangerText;
 
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(20),
-      child: Container(
-        decoration: eqxElevatedCardDecoration(palette, radius: 20),
-        child: Stack(
-          children: [
-            // Primary Ambient Corner Glow
-            Positioned(
-              top: -85,
-              right: -55,
-              child: IgnorePointer(
-                child: Container(
-                  width: 240,
-                  height: 240,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: RadialGradient(
-                      colors: [
-                        palette.primary.withValues(alpha: 0.14),
-                        palette.primary.withValues(alpha: 0.03),
-                        Colors.transparent,
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            // Secondary Deep Corner Glow
-            Positioned(
-              bottom: -115,
-              left: -30,
-              child: IgnorePointer(
-                child: Container(
-                  width: 320,
-                  height: 190,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: RadialGradient(
-                      colors: [
-                        palette.accent.withValues(alpha: 0.12),
-                        palette.primary.withValues(alpha: 0.06),
-                        Colors.transparent,
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            Padding(
-              padding: EdgeInsets.all(isDesktop ? 22 : 17),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(
-                    width: double.infinity,
-                    child: Wrap(
-                      alignment: WrapAlignment.spaceBetween,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: [
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 7,
-                              height: 7,
-                              decoration: BoxDecoration(
-                                color: netColor,
-                                shape: BoxShape.circle,
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: netColor.withValues(alpha: 0.6),
-                                    blurRadius: 6,
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 7),
-                            Text(
-                              '${netConfig.symbol} Portfolio Vault',
-                              style: const TextStyle(
-                                color: Color(0xFF94A3B8),
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            GestureDetector(
-                              onTap: () =>
-                                  setState(() => _hideBalance = !_hideBalance),
-                              child: Icon(
-                                _hideBalance
-                                    ? Icons.visibility_off_outlined
-                                    : Icons.visibility_outlined,
-                                color: const Color(0xFF71717A),
-                                size: 16,
-                              ),
-                            ),
-                          ],
-                        ),
-                        Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            if (!isDesktop)
-                              const NetworkSwitcherPill(compact: true),
-                            _ShieldSafePill(
-                              onTap: () => Navigator.of(context).push(
-                                MaterialPageRoute<void>(
-                                  builder: (_) => const ScamShieldScreen(),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          alignment: Alignment.centerLeft,
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.baseline,
-                            textBaseline: TextBaseline.alphabetic,
-                            children: [
-                              Text(
-                                _loading
-                                    ? '••••••'
-                                    : _hideBalance
-                                        ? '••••••'
-                                        : eqxBal,
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize: isDesktop ? 38 : 34,
-                                  fontWeight: FontWeight.w800,
-                                  letterSpacing: -1.2,
-                                  fontFamily: 'monospace',
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                netConfig.symbol,
-                                style: TextStyle(
-                                  color: palette.primary,
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w800,
-                                ),
-                              ),
-                              if (!_loading &&
-                                  !_hideBalance &&
-                                  eqxBal == '—') ...[
-                                const SizedBox(width: 8),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 7,
-                                    vertical: 3,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: ThemePalette.disabledSurface,
-                                    borderRadius: BorderRadius.circular(999),
-                                    border: Border.all(
-                                      color: ThemePalette.disabledBorder,
-                                    ),
-                                  ),
-                                  child: const Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(
-                                        Icons.cloud_off_rounded,
-                                        size: 10.5,
-                                        color: ThemePalette.disabledText,
-                                      ),
-                                      SizedBox(width: 4),
-                                      Text(
-                                        'Offline',
-                                        style: TextStyle(
-                                          color: ThemePalette.disabledText,
-                                          fontSize: 10,
-                                          fontWeight: FontWeight.w600,
-                                          letterSpacing: 0.2,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                              const SizedBox(width: 10),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 4,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: changeColor.withValues(alpha: 0.13),
-                                  borderRadius: BorderRadius.circular(999),
-                                  border: Border.all(
-                                    color: changeColor.withValues(alpha: 0.34),
-                                  ),
-                                ),
-                                child: Text(
-                                  '${changeUp ? '+' : ''}${changePct.toStringAsFixed(2)}% 24h',
-                                  style: TextStyle(
-                                    color: changeColor,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                    fontFamily: 'monospace',
-                                    fontFeatures: const [
-                                      FontFeature.tabularFigures(),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Tooltip(
-                        message: 'Receive / Deposit',
-                        child: InkWell(
-                          onTap: _openReceiveSheet,
-                          borderRadius: BorderRadius.circular(20),
-                          child: Container(
-                            width: 38,
-                            height: 38,
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.topLeft,
-                                end: Alignment.bottomRight,
-                                colors: [palette.primary, palette.primaryEnd],
-                              ),
-                              shape: BoxShape.circle,
-                              boxShadow: [
-                                BoxShadow(
-                                  color:
-                                      palette.primary.withValues(alpha: 0.32),
-                                  blurRadius: 12,
-                                ),
-                              ],
-                            ),
-                            child: Icon(
-                              Icons.add_rounded,
-                              color: palette.onPrimary,
-                              size: 22,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (!_hideBalance && _liveSync.hasPendingIncoming) ...[
-                    const SizedBox(height: 8),
+    return Interactive3DTiltCard(
+      key: const ValueKey('dashboard-portfolio-vault-card'),
+      radius: layout.heroRadius,
+      padding: EdgeInsets.all(isDesktop ? 24 : (isExtension ? 14 : 18)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
                     Container(
-                      key: const ValueKey('dashboard-pending-badge'),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 5,
-                      ),
+                      width: 6.5,
+                      height: 6.5,
                       decoration: BoxDecoration(
-                        color: const Color(0xFF10B981).withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(
-                          color: const Color(0xFF10B981).withValues(alpha: 0.35),
+                        color: netColor,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 7),
+                    Flexible(
+                      child: Text(
+                        '${netConfig.symbol} Portfolio Vault',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: tokens.typography.label.copyWith(
+                          color: tokens.textSecondary,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
+                    ),
+                    const SizedBox(width: 6),
+                    GestureDetector(
+                      onTap: () => setState(() => _hideBalance = !_hideBalance),
+                      child: Icon(
+                        _hideBalance
+                            ? Icons.visibility_off_outlined
+                            : Icons.visibility_outlined,
+                        color: tokens.textMuted,
+                        size: 16,
+                      ),
+                    ),
+                  ],
+                ),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (!isDesktop) const NetworkSwitcherPill(compact: true),
+                    _ShieldSafePill(
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const ScamShieldScreen(),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          SizedBox(height: isExtension ? 10 : 14),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
                       child: Row(
-                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.baseline,
+                        textBaseline: TextBaseline.alphabetic,
                         children: [
-                          const Icon(
-                            Icons.bolt_rounded,
-                            size: 13,
-                            color: Color(0xFF34D399),
+                          Text(
+                            _loading
+                                ? '••••••'
+                                : _hideBalance
+                                    ? '••••••'
+                                    : eqxBal,
+                            style: tokens.typography.displayHero.copyWith(
+                              fontSize: isDesktop
+                                  ? 38
+                                  : (isExtension ? 30 : 34),
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: -1.1,
+                              color: tokens.textPrimary,
+                            ),
                           ),
-                          const SizedBox(width: 5),
-                          Flexible(
-                            child: Text(
-                              _liveSync.pendingBadgeText(netConfig.symbol),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: Color(0xFF34D399),
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                                fontFamily: 'monospace',
-                              ),
+                          const SizedBox(width: 8),
+                          Text(
+                            netConfig.symbol,
+                            style: tokens.typography.titleSmall.copyWith(
+                              color: tokens.accentPrimary,
+                              fontSize: isExtension ? 14 : 16,
+                              fontWeight: FontWeight.w800,
                             ),
                           ),
                         ],
                       ),
                     ),
-                  ],
-                  const SizedBox(height: 14),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      InkWell(
-                        onTap: () {
-                          showModalBottomSheet<void>(
-                            context: context,
-                            isScrollControlled: true,
-                            backgroundColor: const Color(0xFF09090B),
-                            shape: const RoundedRectangleBorder(
-                              borderRadius: BorderRadius.vertical(
-                                top: Radius.circular(20),
-                              ),
-                            ),
-                            builder: (_) => EqxV2UtilitySheet(
-                              initialEndpoint: netConfig.rpcUrl,
-                              initialTab: 2,
-                            ),
-                          );
-                        },
-                        borderRadius: BorderRadius.circular(999),
-                        child: Container(
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
+                            horizontal: 8,
+                            vertical: 3.5,
                           ),
                           decoration: BoxDecoration(
-                            color: palette.inputWell,
-                            borderRadius: BorderRadius.circular(999),
+                            color: tokens.bgInputWell.withValues(alpha: 0.72),
+                            borderRadius: EquinoxRadii.borderPill,
                             border: Border.all(
-                              color: (NetworkController.instance.nodeOnline
-                                      ? const Color(0xFF10B981)
-                                      : netColor)
-                                  .withValues(alpha: 0.42),
+                              color: tokens.borderHairline,
+                              width: tokens.borderWidthHairline,
                             ),
                           ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                width: 6.5,
-                                height: 6.5,
-                                decoration: BoxDecoration(
-                                  color: NetworkController.instance.nodeOnline
-                                      ? const Color(0xFF10B981)
-                                      : netColor,
-                                  shape: BoxShape.circle,
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Flexible(
-                                child: Text(
-                                  () {
-                                    final netCtrl = NetworkController.instance;
-                                    final chain = netCtrl.liveChainId ??
-                                        netConfig.chainId;
-                                    if (netCtrl.nodeOnline) {
-                                      final height = netCtrl.liveTipHeight;
-                                      return height != null
-                                          ? 'Online • Chain $chain • #$height'
-                                          : 'Online • Chain $chain • ${netConfig.rpcEndpointLabel}';
-                                    }
-                                    return 'Chain $chain • ${netConfig.rpcEndpointLabel}';
-                                  }(),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: NetworkController.instance.nodeOnline
-                                        ? const Color(0xFF10B981)
-                                        : netColor,
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w700,
-                                    fontFamily: 'monospace',
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      if (eqxAddr.isNotEmpty)
-                        InkWell(
-                          onTap: () =>
-                              _copy('${netConfig.symbol} Address', eqxAddr),
-                          borderRadius: BorderRadius.circular(999),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 6,
-                            ),
-                            decoration: BoxDecoration(
-                              color: palette.inputWell,
-                              borderRadius: BorderRadius.circular(999),
-                              border: Border.all(color: palette.border),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  shortAddr,
-                                  style: const TextStyle(
-                                    color: Color(0xFFD4D4D8),
-                                    fontSize: 10.5,
-                                    fontFamily: 'monospace',
-                                  ),
-                                ),
-                                const SizedBox(width: 6),
-                                const Icon(
-                                  Icons.copy_rounded,
-                                  size: 12,
-                                  color: Color(0xFF94A3B8),
-                                ),
-                              ],
+                          child: Text(
+                            '${changeUp ? '+' : ''}${changePct.toStringAsFixed(2)}% 24h',
+                            style: tokens.typography.caption.copyWith(
+                              color: changeColor,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                         ),
-                      if (netConfig.faucetEnabled)
-                        InkWell(
-                          key: const ValueKey('wallet-testnet-faucet-btn'),
-                          onTap: _claimingFaucet ? null : _claimTestnetFaucet,
-                          borderRadius: BorderRadius.circular(999),
-                          child: Container(
+                        if (!_loading && !_hideBalance && eqxBal == '—')
+                          Container(
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 6,
+                              horizontal: 7,
+                              vertical: 3.5,
                             ),
                             decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                colors: [
-                                  NetworkColors.testnetCyberCyan
-                                      .withValues(alpha: 0.22),
-                                  NetworkColors.testnetCyberCyan
-                                      .withValues(alpha: 0.08),
-                                ],
-                              ),
-                              borderRadius: BorderRadius.circular(999),
+                              color: tokens.bgInputWell.withValues(alpha: 0.72),
+                              borderRadius: EquinoxRadii.borderPill,
                               border: Border.all(
-                                color: NetworkColors.testnetCyberCyan
-                                    .withValues(alpha: 0.65),
+                                color: tokens.borderHairline,
+                                width: tokens.borderWidthHairline,
                               ),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: NetworkColors.testnetCyberCyan
-                                      .withValues(alpha: 0.22),
-                                  blurRadius: 12,
-                                ),
-                              ],
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                const Icon(
-                                  Icons.water_drop_outlined,
-                                  size: 13,
-                                  color: NetworkColors.testnetCyberCyan,
+                                Icon(
+                                  Icons.cloud_off_rounded,
+                                  size: 10.5,
+                                  color: tokens.textMuted,
                                 ),
-                                const SizedBox(width: 5),
-                                Flexible(
-                                  child: Text(
-                                    _claimingFaucet
-                                        ? 'Requesting tEQX...'
-                                        : 'Testnet Faucet (Claim tEQX)',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: NetworkColors.testnetCyberCyan,
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.w700,
-                                    ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  'Offline',
+                                  style: tokens.typography.caption.copyWith(
+                                    color: tokens.textMuted,
+                                    fontSize: 10,
                                   ),
                                 ),
                               ],
                             ),
                           ),
-                        ),
-                    ],
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              SizedBox(width: isExtension ? 8 : 14),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Isometric3DVaultSculpture(
+                    key: const ValueKey('dashboard-3d-vault-sculpture'),
+                    size: isDesktop ? 108 : (isExtension ? 62 : 76),
+                  ),
+                  SizedBox(width: isDesktop ? 12 : 6),
+                  _buildReceiveFab(
+                    tokens,
+                    size: isDesktop ? 38 : (isExtension ? 32 : 36),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          if (!_hideBalance && _liveSync.hasPendingIncoming) ...[
+            const SizedBox(height: 10),
+            Container(
+              key: const ValueKey('dashboard-pending-badge'),
+              padding: const EdgeInsets.symmetric(
+                horizontal: 10,
+                vertical: 4.5,
+              ),
+              decoration: BoxDecoration(
+                color: tokens.bgInputWell.withValues(alpha: 0.78),
+                borderRadius: EquinoxRadii.borderPill,
+                border: Border.all(
+                  color: tokens.statusSuccessText.withValues(alpha: 0.28),
+                  width: tokens.borderWidthHairline,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.bolt_rounded,
+                    size: 13,
+                    color: tokens.statusSuccessText,
+                  ),
+                  const SizedBox(width: 5),
+                  Flexible(
+                    child: Text(
+                      _liveSync.pendingBadgeText(netConfig.symbol),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: tokens.typography.numericSmall.copyWith(
+                        color: tokens.statusSuccessText,
+                        fontSize: 11,
+                      ),
+                    ),
                   ),
                 ],
               ),
             ),
           ],
-        ),
+          SizedBox(height: isExtension ? 10 : 14),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              InkWell(
+                onTap: () {
+                  showModalBottomSheet<void>(
+                    context: context,
+                    isScrollControlled: true,
+                    backgroundColor: tokens.bgCanvas,
+                    shape: const RoundedRectangleBorder(
+                      borderRadius: BorderRadius.vertical(
+                        top: Radius.circular(EquinoxRadii.bentoMd),
+                      ),
+                    ),
+                    builder: (_) => EqxV2UtilitySheet(
+                      initialEndpoint: netConfig.rpcUrl,
+                      initialTab: 2,
+                    ),
+                  );
+                },
+                borderRadius: EquinoxRadii.borderPill,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: tokens.bgInputWell.withValues(alpha: 0.78),
+                    borderRadius: EquinoxRadii.borderPill,
+                    border: Border.all(
+                      color: tokens.borderHairline,
+                      width: tokens.borderWidthHairline,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 6,
+                        height: 6,
+                        decoration: BoxDecoration(
+                          color: NetworkController.instance.nodeOnline
+                              ? tokens.statusSuccessText
+                              : netColor,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          () {
+                            final netCtrl = NetworkController.instance;
+                            final chain =
+                                netCtrl.liveChainId ?? netConfig.chainId;
+                            if (netCtrl.nodeOnline) {
+                              final height = netCtrl.liveTipHeight;
+                              return height != null
+                                  ? 'Online • Chain $chain • #$height'
+                                  : 'Online • Chain $chain • ${netConfig.rpcEndpointLabel}';
+                            }
+                            return 'Chain $chain • ${netConfig.rpcEndpointLabel}';
+                          }(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: tokens.typography.caption.copyWith(
+                            color: NetworkController.instance.nodeOnline
+                                ? tokens.statusSuccessText
+                                : tokens.textSecondary,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (eqxAddr.isNotEmpty)
+                InkWell(
+                  onTap: () => _copy('${netConfig.symbol} Address', eqxAddr),
+                  borderRadius: EquinoxRadii.borderPill,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: tokens.bgInputWell.withValues(alpha: 0.78),
+                      borderRadius: EquinoxRadii.borderPill,
+                      border: Border.all(
+                        color: tokens.borderHairline,
+                        width: tokens.borderWidthHairline,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            shortAddr,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: tokens.typography.monoHash.copyWith(
+                              color: tokens.textSecondary,
+                              fontSize: 10.5,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Icon(
+                          Icons.copy_rounded,
+                          size: 12,
+                          color: tokens.textMuted,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              if (netConfig.faucetEnabled)
+                InkWell(
+                  key: const ValueKey('wallet-testnet-faucet-btn'),
+                  onTap: _claimingFaucet ? null : _claimTestnetFaucet,
+                  borderRadius: EquinoxRadii.borderPill,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: tokens.bgInputWell.withValues(alpha: 0.78),
+                      borderRadius: EquinoxRadii.borderPill,
+                      border: Border.all(
+                        color: NetworkColors.testnetCyberCyan
+                            .withValues(alpha: 0.28),
+                        width: tokens.borderWidthHairline,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.water_drop_outlined,
+                          size: 12.5,
+                          color: NetworkColors.testnetCyberCyan,
+                        ),
+                        const SizedBox(width: 5),
+                        Flexible(
+                          child: Text(
+                            _claimingFaucet
+                                ? 'Requesting tEQX...'
+                                : 'Testnet Faucet (Claim tEQX)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: tokens.typography.caption.copyWith(
+                              color: NetworkColors.testnetCyberCyan,
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ],
       ),
     );
   }
 
-  Widget _buildQuickActionsRow(ThemePalette palette) {
+  Widget _buildQuickActionsRow(
+    EquinoxDesignTokens tokens,
+    ThemePalette palette,
+  ) {
     return Row(
       children: [
-        _quickAction(
-          palette: palette,
-          icon: Icons.arrow_upward_rounded,
-          label: 'Send',
-          accent: const Color(0xFFCBD5E1),
-          onTap: _openSendSheet,
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 3),
+            child: Spatial3DActionTile(
+              icon: Icons.arrow_upward_rounded,
+              label: 'Send',
+              accent: tokens.accentSecondary,
+              onTap: _openSendSheet,
+            ),
+          ),
         ),
-        _quickAction(
-          palette: palette,
-          icon: Icons.add_rounded,
-          label: 'Buy',
-          highlight: true,
-          accent: palette.primary,
-          onTap: _openBuySheet,
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 3),
+            child: Spatial3DActionTile(
+              icon: Icons.add_rounded,
+              label: 'Buy',
+              highlight: true,
+              accent: tokens.accentPrimary,
+              onTap: _openBuySheet,
+            ),
+          ),
         ),
-        _quickAction(
-          palette: palette,
-          icon: Icons.arrow_downward_rounded,
-          label: 'Receive',
-          accent: const Color(0xFF22D3EE),
-          onTap: _openReceiveSheet,
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 3),
+            child: Spatial3DActionTile(
+              icon: Icons.arrow_downward_rounded,
+              label: 'Receive',
+              accent: tokens.statusInfoText,
+              onTap: _openReceiveSheet,
+            ),
+          ),
         ),
-        _quickAction(
-          palette: palette,
-          icon: Icons.shopping_cart_outlined,
-          label: 'Pay',
-          accent: const Color(0xFFF59E0B),
-          onTap: () {
-            showModalBottomSheet<void>(
-              context: context,
-              isScrollControlled: true,
-              backgroundColor: Colors.transparent,
-              builder: (_) => const EqxPosPayEntrySheet(),
-            );
-          },
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 3),
+            child: Spatial3DActionTile(
+              icon: Icons.shopping_cart_outlined,
+              label: 'Pay',
+              accent: tokens.statusWarningText,
+              onTap: () {
+                showModalBottomSheet<void>(
+                  context: context,
+                  isScrollControlled: true,
+                  backgroundColor: Colors.transparent,
+                  builder: (_) => const EqxPosPayEntrySheet(),
+                );
+              },
+            ),
+          ),
         ),
-        _quickAction(
-          palette: palette,
-          icon: Icons.bolt_rounded,
-          label: 'Gasless',
-          accent: const Color(0xFF8B5CF6),
-          onTap: () {
-            showModalBottomSheet<void>(
-              context: context,
-              isScrollControlled: true,
-              backgroundColor: Colors.transparent,
-              builder: (_) => const EqxGaslessUsdcSheet(),
-            );
-          },
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 3),
+            child: Spatial3DActionTile(
+              icon: Icons.bolt_rounded,
+              label: 'Gasless',
+              accent: const Color(0xFFA78BFA),
+              onTap: () {
+                showModalBottomSheet<void>(
+                  context: context,
+                  isScrollControlled: true,
+                  backgroundColor: Colors.transparent,
+                  builder: (_) => const EqxGaslessUsdcSheet(),
+                );
+              },
+            ),
+          ),
         ),
       ],
     );
   }
 
-  Widget _buildDesktopSparklineRow(ThemePalette palette) {
+  Widget _buildDesktopSparklineRow(
+    EquinoxDesignTokens tokens,
+    EquinoxPlatformLayout layout,
+    ThemePalette palette,
+  ) {
     final topThree = _spots.take(3).toList();
     return Row(
       children: [
         for (var i = 0; i < topThree.length; i++) ...[
-          Expanded(child: _buildSparklineCard(palette, topThree[i])),
-          if (i < topThree.length - 1) const SizedBox(width: 12),
+          Expanded(
+            child: _buildSparklineCard(tokens, layout, palette, topThree[i]),
+          ),
+          if (i < topThree.length - 1) SizedBox(width: layout.bentoGap),
         ],
       ],
     );
   }
 
-  Widget _buildSparklineCard(ThemePalette palette, _MarketSpot spot) {
+  Widget _buildSparklineCard(
+    EquinoxDesignTokens tokens,
+    EquinoxPlatformLayout layout,
+    ThemePalette palette,
+    _MarketSpot spot,
+  ) {
     final active = _chartSymbol == spot.symbol;
     final up = spot.changePct >= 0;
-    final trendCol = up ? const Color(0xFF00E599) : const Color(0xFFF43F5E);
+    final trendCol = up ? tokens.statusSuccessText : tokens.statusDangerText;
     final coinCol = _coinColor(spot.symbol);
 
-    return EqxHoverSurface(
-      borderRadius: BorderRadius.circular(16),
+    return ArchitecturalGlassCard(
+      radius: EquinoxRadii.bentoSm,
+      padding: const EdgeInsets.all(13),
+      active: active,
       onTap: () {
         setState(() {
           _chartSymbol = spot.symbol;
@@ -1629,7 +1733,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
             context: context,
             useSafeArea: false,
             builder: (_) => Dialog.fullscreen(
-              backgroundColor: const Color(0xFF09090B),
+              backgroundColor: tokens.bgCanvas,
               child: ProCandlestickChart(
                 symbol: spot.symbol,
                 initialInterval: '15m',
@@ -1639,138 +1743,134 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
           );
         }
       },
-      builder: (context, hovered) => Container(
-        padding: const EdgeInsets.all(13),
-        decoration: eqxElevatedCardDecoration(
-          palette,
-          radius: 16,
-          hovered: hovered,
-          active: active,
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 26,
-                        height: 26,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          gradient: LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: [
-                              coinCol.withValues(alpha: 0.28),
-                              coinCol.withValues(alpha: 0.10),
-                            ],
-                          ),
-                          border: Border.all(
-                            color: coinCol.withValues(alpha: 0.45),
-                          ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Row(
+                  children: [
+                    Container(
+                      width: 26,
+                      height: 26,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [
+                            coinCol.withValues(alpha: 0.24),
+                            coinCol.withValues(alpha: 0.08),
+                          ],
                         ),
-                        alignment: Alignment.center,
-                        child: Text(
-                          spot.symbol.substring(0, min(3, spot.symbol.length)),
-                          style: TextStyle(
-                            color: coinCol,
-                            fontSize: 8.5,
-                            fontWeight: FontWeight.w900,
-                          ),
+                        border: Border.all(
+                          color: coinCol.withValues(alpha: 0.35),
                         ),
                       ),
-                      const SizedBox(width: 7),
-                      Flexible(
-                        child: Text(
-                          spot.pair,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                          ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        spot.symbol.substring(0, min(3, spot.symbol.length)),
+                        style: TextStyle(
+                          color: coinCol,
+                          fontSize: 8.5,
+                          fontWeight: FontWeight.w900,
                         ),
                       ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 4),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
-                  decoration: BoxDecoration(
-                    color: trendCol.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: trendCol.withValues(alpha: 0.34)),
-                  ),
-                  child: Text(
-                    '${up ? '+' : ''}${spot.changePct.toStringAsFixed(2)}%',
-                    style: TextStyle(
-                      color: trendCol,
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.w700,
-                      fontFamily: 'monospace',
-                      fontFeatures: const [FontFeature.tabularFigures()],
                     ),
+                    const SizedBox(width: 7),
+                    Flexible(
+                      child: Text(
+                        spot.pair,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: tokens.typography.label.copyWith(
+                          color: tokens.textPrimary,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 4),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
+                decoration: BoxDecoration(
+                  color: tokens.bgInputWell.withValues(alpha: 0.72),
+                  borderRadius: EquinoxRadii.borderPill,
+                  border: Border.all(
+                    color: tokens.borderHairline,
+                    width: tokens.borderWidthHairline,
                   ),
                 ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            SizedBox(
-              height: 34,
-              width: double.infinity,
-              child: CustomPaint(
-                painter: _SparklinePainter(
-                  points: spot.sparkline,
-                  color: trendCol,
+                child: Text(
+                  '${up ? '+' : ''}${spot.changePct.toStringAsFixed(2)}%',
+                  style: tokens.typography.caption.copyWith(
+                    color: trendCol,
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              spot.price > 0
-                  ? '\$${spot.price.toStringAsFixed(spot.price < 10 ? 3 : 2)}'
-                  : 'Live Feed',
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 13,
-                fontWeight: FontWeight.w700,
-                fontFamily: 'monospace',
-                fontFeatures: [FontFeature.tabularFigures()],
+            ],
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 34,
+            width: double.infinity,
+            child: CustomPaint(
+              painter: _SparklinePainter(
+                points: spot.sparkline,
+                color: trendCol,
               ),
             ),
-          ],
-        ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            spot.price > 0
+                ? '\$${spot.price.toStringAsFixed(spot.price < 10 ? 3 : 2)}'
+                : 'Live Feed',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: tokens.typography.numericMedium.copyWith(
+              color: tokens.textPrimary,
+              fontSize: 13,
+            ),
+          ),
+        ],
       ),
     );
   }
 
   // Right Column Card 1: Pro Exchange Quick Operations Panel
-  Widget _buildQuickOperationsCard(ThemePalette palette) {
+  Widget _buildQuickOperationsCard(
+    EquinoxDesignTokens tokens,
+    EquinoxPlatformLayout layout,
+    ThemePalette palette,
+  ) {
     final activeSpot = _spots.where((s) => s.symbol == _opAsset).firstOrNull;
     final price = activeSpot?.price ?? 0;
     final usdAmount = double.tryParse(_opAmountCtrl.text.trim()) ?? 0;
     final estCrypto = (price > 0 && usdAmount > 0) ? (usdAmount / price) : 0.0;
 
-    return Container(
-      padding: const EdgeInsets.all(17),
-      decoration: eqxElevatedCardDecoration(palette, radius: 18),
+    return ArchitecturalGlassCard(
+      key: const ValueKey('dashboard-operations-card'),
+      radius: layout.cardRadius,
+      padding: EdgeInsets.all(layout.cardPadding),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
-              const Expanded(
+              Expanded(
                 child: Text(
                   'Operations',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 15,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: tokens.typography.titleSmall.copyWith(
+                    color: tokens.textPrimary,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
@@ -1778,16 +1878,19 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               Container(
                 padding: const EdgeInsets.all(3),
                 decoration: BoxDecoration(
-                  color: palette.inputWell,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: palette.border),
+                  color: tokens.bgInputWell,
+                  borderRadius: const BorderRadius.all(Radius.circular(10)),
+                  border: Border.all(
+                    color: tokens.borderHairline,
+                    width: tokens.borderWidthHairline,
+                  ),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    _opModePill(palette, 'Buy', _opIsBuy,
+                    _opModePill(tokens, 'Buy', _opIsBuy,
                         () => setState(() => _opIsBuy = true)),
-                    _opModePill(palette, 'Send', !_opIsBuy,
+                    _opModePill(tokens, 'Send', !_opIsBuy,
                         () => setState(() => _opIsBuy = false)),
                   ],
                 ),
@@ -1795,11 +1898,10 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
             ],
           ),
           const SizedBox(height: 14),
-          const Text(
+          Text(
             'Amount (USD)',
-            style: TextStyle(
-              color: Color(0xFF94A3B8),
-              fontSize: 11,
+            style: tokens.typography.caption.copyWith(
+              color: tokens.textSecondary,
               fontWeight: FontWeight.w600,
             ),
           ),
@@ -1808,66 +1910,60 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
             controller: _opAmountCtrl,
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             onChanged: (_) => setState(() {}),
-            style: const TextStyle(
-              color: Colors.white,
+            style: tokens.typography.numericMedium.copyWith(
+              color: tokens.textPrimary,
               fontSize: 15,
-              fontWeight: FontWeight.w700,
-              fontFamily: 'monospace',
-              fontFeatures: [FontFeature.tabularFigures()],
             ),
             decoration: InputDecoration(
               isDense: true,
               filled: true,
-              fillColor: palette.inputWell,
+              fillColor: tokens.bgInputWell,
               contentPadding:
                   const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
               prefixText: '\$ ',
               prefixStyle: TextStyle(
-                color: palette.primary,
+                color: tokens.accentPrimary,
                 fontWeight: FontWeight.w700,
               ),
               suffixText: 'USD',
-              suffixStyle: const TextStyle(
-                color: Color(0xFF64748B),
-                fontSize: 11,
+              suffixStyle: tokens.typography.caption.copyWith(
+                color: tokens.textMuted,
                 fontWeight: FontWeight.w700,
               ),
               enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(11),
-                borderSide: BorderSide(color: palette.border),
+                borderRadius: BorderRadius.circular(tokens.components.inputRadius),
+                borderSide: BorderSide(color: tokens.borderInteractive),
               ),
               focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(11),
-                borderSide: BorderSide(color: palette.primary, width: 1.5),
+                borderRadius: BorderRadius.circular(tokens.components.inputRadius),
+                borderSide: BorderSide(
+                  color: tokens.borderFocus,
+                  width: tokens.components.inputFocusWidth,
+                ),
               ),
             ),
           ),
           const SizedBox(height: 12),
-          const Text(
+          Text(
             'Asset (Estimated)',
-            style: TextStyle(
-              color: Color(0xFF94A3B8),
-              fontSize: 11,
+            style: tokens.typography.caption.copyWith(
+              color: tokens.textSecondary,
               fontWeight: FontWeight.w600,
             ),
           ),
           const SizedBox(height: 6),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
-            decoration: BoxDecoration(
-              color: palette.inputWell,
-              borderRadius: BorderRadius.circular(11),
-              border: Border.all(color: palette.border),
-            ),
+            decoration: tokens.inputWellDecoration(),
             child: Row(
               children: [
                 DropdownButtonHideUnderline(
                   child: DropdownButton<String>(
                     value: _opAsset,
-                    dropdownColor: palette.surface,
+                    dropdownColor: tokens.bgSurfaceElevated,
                     isDense: true,
-                    style: const TextStyle(
-                      color: Colors.white,
+                    style: tokens.typography.label.copyWith(
+                      color: tokens.textPrimary,
                       fontSize: 12.5,
                       fontWeight: FontWeight.w700,
                     ),
@@ -1884,15 +1980,19 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                     },
                   ),
                 ),
-                const Spacer(),
-                Text(
-                  estCrypto > 0 ? estCrypto.toStringAsFixed(5) : '0.00000',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w700,
-                    fontFamily: 'monospace',
-                    fontFeatures: [FontFeature.tabularFigures()],
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: Text(
+                      estCrypto > 0 ? estCrypto.toStringAsFixed(5) : '0.00000',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: tokens.typography.numericMedium.copyWith(
+                        color: tokens.textPrimary,
+                        fontSize: 13.5,
+                      ),
+                    ),
                   ),
                 ),
               ],
@@ -1903,28 +2003,27 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
             price > 0
                 ? '1 $_opAsset ≈ \$${price.toStringAsFixed(price < 10 ? 3 : 2)}'
                 : 'Select asset to preview live quote',
-            style: const TextStyle(
-              color: Color(0xFF64748B),
+            style: tokens.typography.caption.copyWith(
+              color: tokens.textMuted,
               fontSize: 10.5,
-              fontFamily: 'monospace',
             ),
           ),
           const SizedBox(height: 14),
           EqxHoverSurface(
-            borderRadius: BorderRadius.circular(12),
+            borderRadius: BorderRadius.circular(tokens.components.ctaRadius),
             onTap: _opIsBuy ? _openBuySheet : _openSendSheet,
             builder: (context, hovered) => Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-              decoration: eqxPrimaryGradientDecoration(
-                palette,
-                borderRadius: BorderRadius.circular(12),
-                hovered: hovered,
-              ),
+              constraints: BoxConstraints(minHeight: layout.ctaMinHeight),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              decoration: tokens.primaryCtaDecoration(hovered: hovered),
               alignment: Alignment.center,
               child: Text(
                 _opIsBuy ? 'Continue to Buy $_opAsset' : 'Continue to Send',
-                style: TextStyle(
-                  color: palette.onPrimary,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: tokens.typography.numericMedium.copyWith(
+                  color: tokens.onAccentPrimary,
                   fontWeight: FontWeight.w800,
                   fontSize: 13.5,
                   letterSpacing: -0.1,
@@ -1938,7 +2037,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   }
 
   Widget _opModePill(
-    ThemePalette palette,
+    EquinoxDesignTokens tokens,
     String label,
     bool active,
     VoidCallback onTap,
@@ -1947,22 +2046,16 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
       onTap: onTap,
       borderRadius: BorderRadius.circular(8),
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 160),
+        duration: EquinoxMotion.fast,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5.5),
         decoration: BoxDecoration(
-          gradient: active
-              ? LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [palette.primary, palette.primaryEnd],
-                )
-              : null,
+          gradient: active ? tokens.gradientPrimaryCta : null,
           borderRadius: BorderRadius.circular(8),
         ),
         child: Text(
           label,
           style: TextStyle(
-            color: active ? palette.onPrimary : const Color(0xFF94A3B8),
+            color: active ? tokens.onAccentPrimary : tokens.textSecondary,
             fontSize: 11,
             fontWeight: FontWeight.w800,
           ),
@@ -1971,59 +2064,72 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     );
   }
 
-  // Right Column Card 2: Coinbase-Style Top Movers
-  Widget _buildTopMoversCard(ThemePalette palette) {
+  // Right Column Card 2: Top Movers Architectural Bento Card
+  Widget _buildTopMoversCard(
+    EquinoxDesignTokens tokens,
+    EquinoxPlatformLayout layout,
+    ThemePalette palette,
+  ) {
     final movers = List<_MarketSpot>.from(_spots)
       ..sort((a, b) => b.changePct.abs().compareTo(a.changePct.abs()));
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: eqxElevatedCardDecoration(palette, radius: 18),
+    return ArchitecturalGlassCard(
+      key: const ValueKey('dashboard-top-movers-card'),
+      radius: layout.cardRadius,
+      padding: EdgeInsets.all(layout.cardPadding),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Text(
-                'Top Movers',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 14.5,
-                  fontWeight: FontWeight.w700,
+              Expanded(
+                child: Text(
+                  'Top Movers',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: tokens.typography.titleSmall.copyWith(
+                    color: tokens.textPrimary,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
               ),
+              const SizedBox(width: 8),
               Container(
                 padding:
-                    const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                 decoration: BoxDecoration(
-                  color: palette.primary.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(999),
+                  color: tokens.bgInputWell.withValues(alpha: 0.72),
+                  borderRadius: EquinoxRadii.borderPill,
+                  border: Border.all(
+                    color: tokens.borderHairline,
+                    width: tokens.borderWidthHairline,
+                  ),
                 ),
                 child: Text(
                   '24h Live',
-                  style: TextStyle(
-                    color: palette.primary,
+                  style: tokens.typography.caption.copyWith(
+                    color: tokens.accentPrimary,
                     fontSize: 10,
-                    fontWeight: FontWeight.w700,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
           for (var i = 0; i < min(5, movers.length); i++) ...[
-            _moverRow(palette, movers[i]),
+            _moverRow(tokens, movers[i]),
             if (i < min(5, movers.length) - 1)
-              Divider(height: 12, color: palette.border),
+              Divider(height: 12, color: tokens.borderHairline),
           ],
         ],
       ),
     );
   }
 
-  Widget _moverRow(ThemePalette palette, _MarketSpot spot) {
+  Widget _moverRow(EquinoxDesignTokens tokens, _MarketSpot spot) {
     final up = spot.changePct >= 0;
-    final col = up ? const Color(0xFF00E599) : const Color(0xFFF43F5E);
+    final col = up ? tokens.statusSuccessText : tokens.statusDangerText;
     final coinCol = _coinColor(spot.symbol);
     return EqxHoverSurface(
       borderRadius: BorderRadius.circular(10),
@@ -2032,7 +2138,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
         decoration: BoxDecoration(
           color: hovered
-              ? Colors.white.withValues(alpha: 0.04)
+              ? tokens.bgSurfaceRaised.withValues(alpha: 0.5)
               : Colors.transparent,
           borderRadius: BorderRadius.circular(10),
         ),
@@ -2043,8 +2149,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               height: 30,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: coinCol.withValues(alpha: 0.16),
-                border: Border.all(color: coinCol.withValues(alpha: 0.35)),
+                color: coinCol.withValues(alpha: 0.14),
+                border: Border.all(color: coinCol.withValues(alpha: 0.30)),
               ),
               alignment: Alignment.center,
               child: Text(
@@ -2063,16 +2169,16 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                 children: [
                   Text(
                     spot.symbol,
-                    style: const TextStyle(
-                      color: Colors.white,
+                    style: tokens.typography.label.copyWith(
+                      color: tokens.textPrimary,
                       fontSize: 12.5,
                       fontWeight: FontWeight.w700,
                     ),
                   ),
                   Text(
                     spot.pair,
-                    style: const TextStyle(
-                      color: Color(0xFF71717A),
+                    style: tokens.typography.caption.copyWith(
+                      color: tokens.textMuted,
                       fontSize: 10,
                     ),
                   ),
@@ -2086,12 +2192,9 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                   spot.price > 0
                       ? '\$${spot.price.toStringAsFixed(spot.price < 10 ? 3 : 2)}'
                       : '—',
-                  style: const TextStyle(
-                    color: Colors.white,
+                  style: tokens.typography.numericSmall.copyWith(
+                    color: tokens.textPrimary,
                     fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    fontFamily: 'monospace',
-                    fontFeatures: [FontFeature.tabularFigures()],
                   ),
                 ),
                 const SizedBox(height: 2),
@@ -2099,17 +2202,15 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                   padding:
                       const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
                   decoration: BoxDecoration(
-                    color: col.withValues(alpha: 0.13),
-                    borderRadius: BorderRadius.circular(999),
+                    color: tokens.bgInputWell.withValues(alpha: 0.72),
+                    borderRadius: EquinoxRadii.borderPill,
                   ),
                   child: Text(
                     '${up ? '+' : ''}${spot.changePct.toStringAsFixed(2)}%',
-                    style: TextStyle(
+                    style: tokens.typography.caption.copyWith(
                       color: col,
                       fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                      fontFamily: 'monospace',
-                      fontFeatures: const [FontFeature.tabularFigures()],
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
                 ),
@@ -2122,17 +2223,21 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   }
 
   // Right Column Card 3: 2x2 Super-App Modules
-  Widget _buildSuperAppGridCard(ThemePalette palette) {
-    return Container(
-      padding: const EdgeInsets.all(15),
-      decoration: eqxElevatedCardDecoration(palette, radius: 18),
+  Widget _buildSuperAppGridCard(
+    EquinoxDesignTokens tokens,
+    EquinoxPlatformLayout layout,
+    ThemePalette palette,
+  ) {
+    return ArchitecturalGlassCard(
+      radius: layout.cardRadius,
+      padding: EdgeInsets.all(layout.cardPadding),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
+          Text(
             'Explore & Earn',
-            style: TextStyle(
-              color: Colors.white,
+            style: tokens.typography.titleSmall.copyWith(
+              color: tokens.textPrimary,
               fontSize: 14,
               fontWeight: FontWeight.w700,
             ),
@@ -2142,11 +2247,11 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
             children: [
               Expanded(
                 child: _compactModuleTile(
-                  palette: palette,
+                  tokens: tokens,
                   icon: Icons.savings_outlined,
                   title: 'Auto-Earn',
                   subtitle: '6% APY',
-                  accent: const Color(0xFF00E599),
+                  accent: tokens.statusSuccessText,
                   onTap: () => Navigator.of(context).push(
                     MaterialPageRoute<void>(
                       builder: (_) => const AutoEarnScreen(),
@@ -2157,11 +2262,11 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               const SizedBox(width: 8),
               Expanded(
                 child: _compactModuleTile(
-                  palette: palette,
+                  tokens: tokens,
                   icon: Icons.autorenew_rounded,
                   title: 'Crypto SIP',
                   subtitle: 'DCA Plan',
-                  accent: const Color(0xFF38BDF8),
+                  accent: tokens.statusInfoText,
                   onTap: () => Navigator.of(context).push(
                     MaterialPageRoute<void>(
                       builder: (_) => const CryptoSipScreen(),
@@ -2176,11 +2281,11 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
             children: [
               Expanded(
                 child: _compactModuleTile(
-                  palette: palette,
+                  tokens: tokens,
                   icon: Icons.card_giftcard_rounded,
                   title: 'Spend',
                   subtitle: 'Gift Cards',
-                  accent: const Color(0xFFF59E0B),
+                  accent: tokens.statusWarningText,
                   onTap: () => showModalBottomSheet<void>(
                     context: context,
                     isScrollControlled: true,
@@ -2192,7 +2297,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               const SizedBox(width: 8),
               Expanded(
                 child: _compactModuleTile(
-                  palette: palette,
+                  tokens: tokens,
                   icon: Icons.casino_outlined,
                   title: 'Daily Spin',
                   subtitle: '& Rewards',
@@ -2212,7 +2317,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   }
 
   Widget _compactModuleTile({
-    required ThemePalette palette,
+    required EquinoxDesignTokens tokens,
     required IconData icon,
     required String title,
     required String subtitle,
@@ -2220,15 +2325,18 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     required VoidCallback onTap,
   }) {
     return EqxHoverSurface(
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: EquinoxRadii.borderSm,
       onTap: onTap,
       builder: (context, hovered) => Container(
         padding: const EdgeInsets.all(10),
         decoration: BoxDecoration(
-          color: palette.inputWell,
-          borderRadius: BorderRadius.circular(12),
+          color: tokens.bgInputWell,
+          borderRadius: EquinoxRadii.borderSm,
           border: Border.all(
-            color: hovered ? accent.withValues(alpha: 0.45) : palette.border,
+            color: hovered
+                ? accent.withValues(alpha: 0.42)
+                : tokens.borderHairline,
+            width: tokens.borderWidthHairline,
           ),
         ),
         child: Column(
@@ -2239,7 +2347,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               height: 28,
               decoration: BoxDecoration(
                 color: accent.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(8),
+                borderRadius: EquinoxRadii.borderXs,
               ),
               child: Icon(icon, color: accent, size: 16),
             ),
@@ -2248,9 +2356,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 12,
+              style: tokens.typography.label.copyWith(
+                color: tokens.textPrimary,
                 fontWeight: FontWeight.w700,
               ),
             ),
@@ -2258,8 +2365,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               subtitle,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Color(0xFF71717A),
+              style: tokens.typography.caption.copyWith(
+                color: tokens.textMuted,
                 fontSize: 10,
               ),
             ),
@@ -2322,6 +2429,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   }
 
   Widget _buildAssetsSection(
+    EquinoxDesignTokens tokens,
+    EquinoxPlatformLayout layout,
     ThemePalette palette,
     List<ChainBalance> visibleBalances,
   ) {
@@ -2340,11 +2449,10 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Text(
+                Text(
                   'Crypto',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 15,
+                  style: tokens.typography.titleSmall.copyWith(
+                    color: tokens.textPrimary,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
@@ -2353,14 +2461,17 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                   padding:
                       const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                   decoration: BoxDecoration(
-                    color: palette.raisedSurface,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: palette.border),
+                    color: tokens.bgInputWell.withValues(alpha: 0.72),
+                    borderRadius: EquinoxRadii.borderPill,
+                    border: Border.all(
+                      color: tokens.borderHairline,
+                      width: tokens.borderWidthHairline,
+                    ),
                   ),
                   child: Text(
                     '${filteredBalances.length} Networks',
-                    style: const TextStyle(
-                      color: Color(0xFFA1A1AA),
+                    style: tokens.typography.caption.copyWith(
+                      color: tokens.textMuted,
                       fontSize: 10,
                       fontWeight: FontWeight.w600,
                     ),
@@ -2375,9 +2486,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
                 child: Text(
                   'Manage Crypto',
-                  style: TextStyle(
-                    color: palette.primary,
-                    fontSize: 12,
+                  style: tokens.typography.label.copyWith(
+                    color: tokens.accentPrimary,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
@@ -2396,17 +2506,18 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               label: Text(
                 label,
                 style: TextStyle(
-                  color: selected ? palette.onPrimary : const Color(0xFFD4D4D8),
+                  color: selected ? tokens.onAccentPrimary : tokens.textSecondary,
                   fontSize: 11.5,
                   fontWeight: FontWeight.w700,
                 ),
               ),
               selected: selected,
               showCheckmark: false,
-              selectedColor: palette.primary,
-              backgroundColor: palette.raisedSurface,
+              selectedColor: tokens.accentPrimary,
+              backgroundColor: tokens.bgSurfaceRaised,
               side: BorderSide(
-                color: selected ? palette.primary : palette.border,
+                color: selected ? tokens.accentPrimary : tokens.borderHairline,
+                width: tokens.borderWidthHairline,
               ),
               materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 0),
@@ -2422,14 +2533,15 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
             padding: const EdgeInsets.symmetric(vertical: 42),
             child: Center(
               child: CircularProgressIndicator(
-                color: palette.primary,
+                color: tokens.accentPrimary,
                 strokeWidth: 2.5,
               ),
             ),
           )
         else
-          Container(
-            decoration: eqxElevatedCardDecoration(palette, radius: 18),
+          ArchitecturalGlassCard(
+            radius: layout.cardRadius,
+            padding: EdgeInsets.zero,
             child: Column(
               children: filteredBalances.isEmpty
                   ? [
@@ -2440,7 +2552,9 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                               ? 'No assets selected. Manage Crypto to show assets.'
                               : 'No assets match $_selectedChainFilter.',
                           textAlign: TextAlign.center,
-                          style: const TextStyle(color: Color(0xFF9CA3AF)),
+                          style: tokens.typography.body.copyWith(
+                            color: tokens.textMuted,
+                          ),
                         ),
                       ),
                     ]
@@ -2456,7 +2570,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                             onTap: item.address.isEmpty
                                 ? null
                                 : () => _openReceiveSheet(receiveCode),
-                            borderRadius: BorderRadius.circular(18),
+                            borderRadius: BorderRadius.circular(layout.cardRadius),
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
                                   horizontal: 15, vertical: 13),
@@ -2469,7 +2583,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                                       shape: BoxShape.circle,
                                       color: col.withValues(alpha: 0.14),
                                       border: Border.all(
-                                        color: col.withValues(alpha: 0.35),
+                                        color: col.withValues(alpha: 0.30),
                                       ),
                                     ),
                                     alignment: Alignment.center,
@@ -2492,8 +2606,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                                           item.chainName,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            color: Colors.white,
+                                          style: tokens.typography.label.copyWith(
+                                            color: tokens.textPrimary,
                                             fontSize: 13.5,
                                             fontWeight: FontWeight.w600,
                                           ),
@@ -2503,49 +2617,52 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                                           item.status,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            color: Color(0xFF71717A),
+                                          style: tokens.typography.caption.copyWith(
+                                            color: tokens.textMuted,
                                             fontSize: 11,
                                           ),
                                         ),
                                       ],
                                     ),
                                   ),
-                                  Column(
-                                    crossAxisAlignment: CrossAxisAlignment.end,
-                                    children: [
-                                      Text(
-                                        _hideBalance
-                                            ? '••••'
-                                            : '${item.balance} ${item.symbol}',
-                                        style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 13.5,
-                                          fontWeight: FontWeight.w600,
-                                          fontFamily: 'monospace',
-                                          fontFeatures: [
-                                            FontFeature.tabularFigures(),
-                                          ],
+                                  const SizedBox(width: 8),
+                                  Flexible(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.end,
+                                      children: [
+                                        Text(
+                                          _hideBalance
+                                              ? '••••'
+                                              : '${item.balance} ${item.symbol}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: tokens.typography.numericMedium
+                                              .copyWith(
+                                            color: tokens.textPrimary,
+                                            fontSize: 13.5,
+                                          ),
                                         ),
-                                      ),
-                                      const SizedBox(height: 3),
-                                      Text(
-                                        _hideBalance
-                                            ? '••••'
-                                            : (usdLabel ??
-                                                (item.address.isEmpty
-                                                    ? 'Not configured'
-                                                    : 'Tap for QR')),
-                                        style: TextStyle(
-                                          color: usdLabel != null
-                                              ? const Color(0xFF10B981)
-                                              : const Color(0xFF71717A),
-                                          fontSize: 10,
-                                          fontFamily:
-                                              usdLabel != null ? 'monospace' : null,
+                                        const SizedBox(height: 3),
+                                        Text(
+                                          _hideBalance
+                                              ? '••••'
+                                              : (usdLabel ??
+                                                  (item.address.isEmpty
+                                                      ? 'Not configured'
+                                                      : 'Tap for QR')),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: tokens.typography.caption
+                                              .copyWith(
+                                            color: usdLabel != null
+                                                ? tokens.statusSuccessText
+                                                : tokens.textMuted,
+                                            fontSize: 10,
+                                          ),
                                         ),
-                                      ),
-                                    ],
+                                      ],
+                                    ),
                                   ),
                                   if (item.address.isNotEmpty) ...[
                                     const SizedBox(width: 8),
@@ -2562,7 +2679,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                                       icon: Icon(
                                         Icons.qr_code_2_rounded,
                                         size: 18,
-                                        color: palette.primary,
+                                        color: tokens.accentPrimary,
                                       ),
                                     ),
                                     IconButton(
@@ -2578,10 +2695,10 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                                         '${item.chainName} Address',
                                         item.address,
                                       ),
-                                      icon: const Icon(
+                                      icon: Icon(
                                         Icons.copy_rounded,
                                         size: 15,
-                                        color: Color(0xFF94A3B8),
+                                        color: tokens.textMuted,
                                       ),
                                     ),
                                   ],
@@ -2594,7 +2711,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                               height: 1,
                               indent: 64,
                               endIndent: 15,
-                              color: palette.border,
+                              color: tokens.borderHairline,
                             ),
                         ],
                       );
@@ -2602,82 +2719,6 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
             ),
           ),
       ],
-    );
-  }
-
-  Widget _quickAction({
-    required ThemePalette palette,
-    required IconData icon,
-    required String label,
-    required Color accent,
-    VoidCallback? onTap,
-    bool highlight = false,
-  }) {
-    return Expanded(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 3),
-        child: EqxHoverSurface(
-          borderRadius: BorderRadius.circular(16),
-          onTap: onTap,
-          builder: (context, hovered) => Container(
-            padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 6),
-            decoration: eqxElevatedCardDecoration(
-              palette,
-              radius: 16,
-              hovered: hovered,
-              active: highlight,
-              borderColor: hovered
-                  ? accent.withValues(alpha: 0.45)
-                  : highlight
-                      ? palette.primary.withValues(alpha: 0.45)
-                      : palette.border,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: [
-                        accent.withValues(alpha: highlight ? 0.28 : 0.20),
-                        accent.withValues(alpha: 0.06),
-                      ],
-                    ),
-                    borderRadius: BorderRadius.circular(11),
-                    border: Border.all(
-                      color: accent.withValues(alpha: 0.32),
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: accent.withValues(alpha: hovered ? 0.28 : 0.16),
-                        blurRadius: 10,
-                      ),
-                    ],
-                  ),
-                  child: Icon(icon, color: accent, size: 18),
-                ),
-                const SizedBox(height: 7),
-                Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: highlight || hovered
-                        ? Colors.white
-                        : const Color(0xFFE2E8F0),
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
     );
   }
 }
@@ -2690,7 +2731,7 @@ class _SparklinePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (points.length < 2 || size.width <= 0 || size.height <= 0) return;
+    if (points.length < 2 || size.width <= 0 || size.height <= 6) return;
     final minV = points.reduce(min);
     final maxV = points.reduce(max);
     final range = max(maxV - minV, 0.000001);
@@ -2765,35 +2806,41 @@ class _ShieldSafePill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final tokens = context.eqxTokens;
     return Semantics(
       button: true,
       label: 'Scam Shield: demo only; no safety check performed',
       child: Material(
         color: Colors.transparent,
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: EquinoxRadii.borderPill,
         child: InkWell(
           onTap: onTap,
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: EquinoxRadii.borderPill,
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4.5),
             decoration: BoxDecoration(
-              color: const Color(0xFFF59E0B).withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(20),
+              color: tokens.bgInputWell.withValues(alpha: 0.72),
+              borderRadius: EquinoxRadii.borderPill,
               border: Border.all(
-                color: const Color(0xFFF59E0B).withValues(alpha: 0.35),
+                color: tokens.borderHairline,
+                width: tokens.borderWidthHairline,
               ),
             ),
-            child: const Row(
+            child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(Icons.shield_outlined, color: Color(0xFFF59E0B), size: 13),
-                SizedBox(width: 4),
+                Icon(
+                  Icons.shield_outlined,
+                  color: tokens.statusWarningText,
+                  size: 12.5,
+                ),
+                const SizedBox(width: 4),
                 Text(
                   'Shield: Demo',
-                  style: TextStyle(
-                    color: Color(0xFFF59E0B),
+                  style: tokens.typography.caption.copyWith(
+                    color: tokens.textSecondary,
                     fontSize: 10,
-                    fontWeight: FontWeight.w700,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ],
@@ -2824,27 +2871,22 @@ class _SuperAppHighlightCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return EqxHoverSurface(
-      borderRadius: BorderRadius.circular(16),
+    final tokens = context.eqxTokens;
+    return ArchitecturalGlassCard(
+      radius: EquinoxRadii.bentoSm,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       onTap: onTap,
-      builder: (context, hovered) => Container(
-        width: 168,
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: eqxElevatedCardDecoration(
-          palette,
-          radius: 16,
-          hovered: hovered,
-          borderColor: hovered ? accent.withValues(alpha: 0.45) : palette.border,
-        ),
+      child: SizedBox(
+        width: 144,
         child: Row(
           children: [
             Container(
               width: 34,
               height: 34,
               decoration: BoxDecoration(
-                color: accent.withValues(alpha: 0.16),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: accent.withValues(alpha: 0.35)),
+                color: accent.withValues(alpha: 0.14),
+                borderRadius: EquinoxRadii.borderXs,
+                border: Border.all(color: accent.withValues(alpha: 0.30)),
               ),
               child: Icon(icon, color: accent, size: 18),
             ),
@@ -2858,9 +2900,8 @@ class _SuperAppHighlightCard extends StatelessWidget {
                     title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
+                    style: tokens.typography.label.copyWith(
+                      color: tokens.textPrimary,
                       fontWeight: FontWeight.w700,
                     ),
                   ),
@@ -2869,8 +2910,8 @@ class _SuperAppHighlightCard extends StatelessWidget {
                     subtitle,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Color(0xFF94A3B8),
+                    style: tokens.typography.caption.copyWith(
+                      color: tokens.textMuted,
                       fontSize: 10.5,
                     ),
                   ),

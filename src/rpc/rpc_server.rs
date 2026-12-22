@@ -2,7 +2,8 @@
 #![forbid(unsafe_code)]
 
 use crate::config::{
-    NetworkConfig, COIN, MAX_SUPPLY, MIN_RELAY_TX_FEE, SYMBOL, TOKEN_DECIMALS, TOKEN_NAME,
+    atomic_unit_symbol, Network, NetworkConfig, COIN, EQI_PER_EQX, MAX_SUPPLY, MAX_SUPPLY_EQI,
+    MIN_RELAY_TX_FEE, SYMBOL, TOKEN_DECIMALS, TOKEN_NAME,
 };
 use crate::consensus::tokenomics::TokenomicsEngine;
 use crate::consensus::validator::BlockUndoData;
@@ -19,7 +20,8 @@ use crate::state::utxo_set::UtxoSet;
 use crate::storage::flatfile::FlatFileStorage;
 use crate::token_registry::NativeTokenRegistry;
 use crate::wallet::address::is_valid_address_for_network;
-use serde::{Deserialize, Serialize};
+use bincode::Options;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
@@ -32,6 +34,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const MAX_RPC_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_RPC_REQUESTS_PER_MINUTE: u32 = 120;
+
+fn deserialize_bincode_bounded<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize) -> Result<T, String> {
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "Bincode payload exceeds {} byte limit",
+            max_bytes
+        ));
+    }
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+        .with_limit(max_bytes as u64)
+        .deserialize(bytes)
+        .map_err(|e| format!("Bincode decode failed: {}", e))
+}
 pub const MAX_CONCURRENT_RPC_CONNECTIONS: usize = 64;
 pub const MAX_TRACKED_RATE_LIMIT_IPS: usize = 4_096;
 pub const RPC_SOCKET_TIMEOUT_SECS: u64 = 5;
@@ -760,15 +777,22 @@ impl RpcServer {
                 "text/plain; charset=utf-8",
             )),
             "/api/v1/tickers" => {
-                let eqx_res = (state.dex_pool.reserve_a as f64) / (COIN as f64);
-                let usdt_res = (state.dex_pool.reserve_b as f64) / (COIN as f64);
-                let price = if eqx_res > 0.0 { usdt_res / eqx_res } else { 0.0 };
+                let eqx_raw = state.dex_pool.reserve_a as u128;
+                let usdt_raw = state.dex_pool.reserve_b as u128;
+                let price_micro = if eqx_raw > 0 {
+                    let whole = (usdt_raw / eqx_raw).saturating_mul(1_000_000);
+                    let rem = ((usdt_raw % eqx_raw).saturating_mul(1_000_000)) / eqx_raw;
+                    whole.saturating_add(rem)
+                } else {
+                    0
+                };
+                let liquidity_cents = usdt_raw.saturating_mul(200) / (COIN as u128);
                 let tickers = json!([{
                     "ticker_id": "EQX_USDT",
                     "base_currency": SYMBOL,
                     "target_currency": "USDT",
-                    "last_price": format!("{:.6}", price),
-                    "liquidity_in_usd": format!("{:.2}", usdt_res * 2.0)
+                    "last_price": format!("{}.{:06}", price_micro / 1_000_000, price_micro % 1_000_000),
+                    "liquidity_in_usd": format!("{}.{:02}", liquidity_cents / 100, liquidity_cents % 100)
                 }])
                 .to_string();
                 Some((tickers, "application/json; charset=utf-8"))
@@ -898,6 +922,7 @@ Connection: close\r\n\r\n{}",
 
         let active_chain_id = state.network_config.chain_id;
         let active_network = state.network_config.network;
+        let atomic_unit = atomic_unit_symbol(active_network == Network::Testnet);
 
         match normalized_method {
             "eqx_faucet" | "eqx_testMint" | "eqx_faucetMint" => {
@@ -952,7 +977,9 @@ Connection: close\r\n\r\n{}",
                         "network": active_network.as_str(),
                         "chain_id": active_chain_id,
                         "address": trimmed,
+                        "atomic_unit": atomic_unit,
                         "amount_atomic": amount_atomic,
+                        "amount_eqi": amount_atomic.to_string(),
                         "amount_eqx": Self::format_atomic_to_eqx(amount_atomic),
                         "txid": hex::encode(txid)
                     }),
@@ -1010,8 +1037,11 @@ Connection: close\r\n\r\n{}",
                         "sender_valid": sender_valid,
                         "recipient_valid": recipient_valid,
                         "amount_atomic": amount_atomic,
+                        "amount_eqi": amount_atomic.to_string(),
                         "amount_formatted": Self::format_atomic_to_eqx(amount_atomic),
+                        "atomic_unit": atomic_unit,
                         "network_fee_atomic": est_fee,
+                        "fee_eqi": est_fee.to_string(),
                         "state_merkle_root": state_root,
                         "pre_validation_status": if recipient_valid && amount_atomic > 0 { "READY_FOR_CLIENT_SIGNATURE" } else { "REJECTED_INVALID_PARAMETERS" }
                     }),
@@ -1038,11 +1068,17 @@ Connection: close\r\n\r\n{}",
                 JsonRpcResponse::success(
                     req_id,
                     json!({
+                        "atomic_unit": atomic_unit,
                         "fast_fee_atomic": est.fast_fee_atomic,
                         "standard_fee_atomic": est.standard_fee_atomic,
                         "economy_fee_atomic": est.economy_fee_atomic,
+                        "fee_eqi": est.standard_fee_atomic.to_string(),
+                        "standard_fee_eqi": est.standard_fee_atomic.to_string(),
+                        "fast_fee_eqi": est.fast_fee_atomic.to_string(),
+                        "economy_fee_eqi": est.economy_fee_atomic.to_string(),
                         "mempool_load_percent": est.mempool_load_percent,
-                        "min_relay_fee_atomic": MIN_RELAY_TX_FEE
+                        "min_relay_fee_atomic": MIN_RELAY_TX_FEE,
+                        "min_relay_fee_eqi": MIN_RELAY_TX_FEE.to_string()
                     }),
                 )
             }
@@ -1072,9 +1108,13 @@ Connection: close\r\n\r\n{}",
                         req_id,
                         json!({
                             "address": trimmed,
+                            "atomic_unit": atomic_unit,
+                            "balance_eqi": total_atomic.to_string(),
                             "spendable_atomic": spendable,
                             "locked_atomic": locked,
                             "total_atomic": total_atomic,
+                            "spendable_eqi": spendable.to_string(),
+                            "locked_eqi": locked.to_string(),
                             "spendable_eqx": Self::format_atomic_to_eqx(spendable),
                             "locked_eqx": Self::format_atomic_to_eqx(locked),
                             "utxo_count": note_count,
@@ -1137,6 +1177,8 @@ Connection: close\r\n\r\n{}",
                     json!({
                         "token_name": TOKEN_NAME,
                         "symbol": SYMBOL,
+                        "atomic_unit": atomic_unit,
+                        "eqi_per_eqx": EQI_PER_EQX.to_string(),
                         "decimals": TOKEN_DECIMALS,
                         "block_height": report.block_height,
                         "total_minted_atomic": report.total_minted_supply,
@@ -1146,6 +1188,7 @@ Connection: close\r\n\r\n{}",
                         "current_block_reward_atomic": report.current_block_reward,
                         "remaining_mineable_atomic": report.remaining_mineable_supply,
                         "live_utxo_ledger_supply_atomic": live_utxo_supply,
+                        "max_supply_eqi": MAX_SUPPLY_EQI.to_string(),
                         "state_merkle_root": hex::encode(state.utxo_set.compute_state_root())
                     }),
                 )
@@ -1294,7 +1337,7 @@ Connection: close\r\n\r\n{}",
                 let Ok(tx_bytes) = hex::decode(clean_hex) else {
                     return JsonRpcResponse::error(req_id, -32602, "Invalid hex encoding");
                 };
-                let Ok(tx) = bincode::deserialize::<Transaction>(&tx_bytes) else {
+                let Ok(tx) = deserialize_bincode_bounded::<Transaction>(&tx_bytes, MAX_RPC_BODY_BYTES) else {
                     return JsonRpcResponse::error(req_id, -32602, "Bincode Transaction decode failed");
                 };
 
@@ -1328,8 +1371,11 @@ Connection: close\r\n\r\n{}",
                         "faucet_enabled": state.network_config.is_faucet_enabled(),
                         "token_name": TOKEN_NAME,
                         "symbol": SYMBOL,
+                        "atomic_unit": atomic_unit,
+                        "eqi_per_eqx": EQI_PER_EQX.to_string(),
                         "decimals": TOKEN_DECIMALS,
                         "max_supply_atomic": MAX_SUPPLY,
+                        "max_supply_eqi": MAX_SUPPLY_EQI.to_string(),
                         "tip_height": state.best_height,
                         "best_height": state.best_height,
                         "finalized_height": state.finalized_height,
@@ -1423,7 +1469,7 @@ Connection: close\r\n\r\n{}",
                     let Ok(bytes) = hex::decode(raw_hex.trim().trim_start_matches("0x")) else {
                         return JsonRpcResponse::error(req_id, -32602, "Invalid raw_tx hex");
                     };
-                    let Ok(v3_tx) = bincode::deserialize::<HybridTransactionV3>(&bytes) else {
+                    let Ok(v3_tx) = deserialize_bincode_bounded::<HybridTransactionV3>(&bytes, MAX_RPC_BODY_BYTES) else {
                         return JsonRpcResponse::error(req_id, -32602, "Invalid HybridTransactionV3 payload");
                     };
                     if let Err(e) = v3_tx.verify_signatures_for_chain(active_chain_id) {
@@ -2099,7 +2145,58 @@ mod tests {
         // Replaying "n1" must now fail
         let replay_resp = RpcServer::process_json_rpc_payload(&ok_req, &shared);
         assert!(replay_resp.error.is_some());
+
+        // Security audit regression: crafted bincode payload claiming u64::MAX Vec length must be
+        // rejected cleanly without OOM/panic on both eqx_sendRawTransaction and eqx_verifyX402Payment.
+        let mut oom_bomb = vec![0x00u8; 4]; // version: u32 = 0
+        oom_bomb.extend_from_slice(&u64::MAX.to_le_bytes()); // inputs vec len = u64::MAX
+        let oom_hex = hex::encode(&oom_bomb);
+        let raw_tx_bomb = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "eqx_sendRawTransaction",
+            "params": [&oom_hex]
+        })
+        .to_string();
+        let bomb_resp = RpcServer::process_json_rpc_payload(&raw_tx_bomb, &shared);
+        assert!(bomb_resp.error.is_some(), "OOM bincode bomb must return JSON-RPC error");
+
+        let x402_bomb = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "eqx_verifyX402Payment",
+            "params": { "raw_tx": &oom_hex }
+        })
+        .to_string();
+        let x402_resp = RpcServer::process_json_rpc_payload(&x402_bomb, &shared);
+        assert!(x402_resp.error.is_some(), "OOM x402 bincode bomb must return JSON-RPC error");
+
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_adversarial_tickers_fixed_point_determinism() {
+        let dir = std::env::temp_dir().join("eqx_rpc_tickers_fp");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = NetworkConfig::testnet();
+        let shared = Arc::new(Mutex::new(RpcSharedState::new_with_network(
+            UtxoSet::new(),
+            Mempool::with_network(&cfg),
+            None,
+            0,
+            0,
+            1,
+            cfg,
+            dir.clone(),
+        )));
+        let (body, ct) = RpcServer::handle_rest_get_query("/api/v1/tickers", &shared)
+            .expect("/api/v1/tickers must respond");
+        assert!(ct.contains("application/json"));
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed[0]["last_price"], "5.000000");
+        assert_eq!(parsed[0]["liquidity_in_usd"], "1000000.00");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

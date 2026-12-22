@@ -165,10 +165,65 @@ impl RpcTransport for DemoRpcTransport {
                 }
                 (ChainId::Equinox, "eqx_getBalance") => {
                     let addr = params.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                    let unit = if addr.trim().starts_with("teqx") {
+                        "teqi"
+                    } else {
+                        "eqi"
+                    };
                     json!({
                         "address": addr,
+                        "atomic_unit": unit,
                         "balance_atomic": "250000000000",
+                        "balance_eqi": "250000000000",
                         "unconfirmed_incoming": "0",
+                        "demo": true
+                    })
+                }
+                (ChainId::Equinox, "eqx_getVaultStats") => {
+                    json!({
+                        "chain_id": equinox_consensus::CHAIN_ID_MAINNET,
+                        "network": "equinox-mainnet",
+                        "asset_symbol": "EQX",
+                        "tvl_atomic": "10000000000000",
+                        "total_shares_atomic": "10000000000000000000",
+                        "nav_fp8": "100000000",
+                        "rolling_24h_volume_atomic": "0",
+                        "protocol_share_bps": 100,
+                        "lp_share_bps": 9900,
+                        "paused": false,
+                        "demo": true
+                    })
+                }
+                (ChainId::Equinox, "eqx_quoteVaultSwap") => {
+                    let input_asset = params
+                        .get("input_asset")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("EQX")
+                        .to_ascii_uppercase();
+                    let amount_in = params
+                        .get("amount_in_atomic")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u128>().ok())
+                        .unwrap_or(100_000_000);
+                    let fee = amount_in.saturating_mul(30) / 10_000;
+                    let net_out = if input_asset == "EQX" {
+                        amount_in.saturating_sub(fee) / 2
+                    } else {
+                        amount_in.saturating_sub(fee).saturating_mul(2)
+                    };
+                    json!({
+                        "input_asset": input_asset,
+                        "output_asset": if input_asset == "EQX" { "USDT" } else { "EQX" },
+                        "amount_in_atomic": amount_in.to_string(),
+                        "net_amount_out": net_out.to_string(),
+                        "net_amount_out_atomic": net_out.to_string(),
+                        "price_impact_bps": 10,
+                        "total_swap_fee": fee.to_string(),
+                        "total_swap_fee_atomic": fee.to_string(),
+                        "fee_eqi": fee.to_string(),
+                        "atomic_unit": "eqi",
+                        "protocol_share_bps": 100,
+                        "lp_share_bps": 9900,
                         "demo": true
                     })
                 }

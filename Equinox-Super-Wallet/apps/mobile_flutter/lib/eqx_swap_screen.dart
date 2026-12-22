@@ -1965,9 +1965,11 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
                   : (q.platformFeePct > 0
                       ? 'Configured fee estimate'
                       : 'Provider fee'),
-              q.platformFeePct > 0
-                  ? '${q.platformFeePct.toStringAsFixed(2)}% (${q.platformFeeAmount.toStringAsFixed(6)} ${q.fromSymbol})'
-                  : 'Not available in this quote',
+              dexQ != null && (q.fromSymbol == 'EQX' || q.fromSymbol == 'tEQX')
+                  ? '${q.platformFeePct.toStringAsFixed(2)}% (${EquinoxRpcService.formatDualEqxEqi(dexQ.totalFeeAtomic, isTestnet: q.fromSymbol == 'tEQX' || NetworkController.instance.isTestnet, coinSymbol: q.fromSymbol)})'
+                  : (q.platformFeePct > 0
+                      ? '${q.platformFeePct.toStringAsFixed(2)}% (${q.platformFeeAmount.toStringAsFixed(6)} ${q.fromSymbol})'
+                      : 'Not available in this quote'),
             ),
             if (dexQ != null || q.platformFeeAmount > 0) ...[
               const SizedBox(height: 8),
@@ -2022,7 +2024,7 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
               const SizedBox(height: 8),
               _quoteRow(
                 'Protocol Cashback Rebate',
-                '+${EquinoxDexService.formatAtomic(dexQ.rebateAtomic)} ${dexQ.inputToken}',
+                '+${EquinoxRpcService.formatSmallOrFeeAmount(dexQ.rebateAtomic, isTestnet: dexQ.inputToken == 'tEQX' || NetworkController.instance.isTestnet, coinSymbol: dexQ.inputToken)}',
               ),
             ],
             if (dexQ.emittedEvents.isNotEmpty) ...[

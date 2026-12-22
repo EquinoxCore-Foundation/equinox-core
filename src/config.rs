@@ -10,9 +10,80 @@ pub const SYMBOL: &str = "EQX";
 pub const TOKEN_DECIMALS: u8 = 8;
 
 pub const COIN: u64 = 100_000_000;
+pub const EQI_PER_EQX: u128 = 100_000_000;
 pub const MAX_SUPPLY: u64 = 21_000_000 * COIN;
+pub const MAX_SUPPLY_EQI: u128 = 21_000_000 * EQI_PER_EQX;
 pub const PREMINE_SUPPLY: u64 = 2_000_000 * COIN;
 pub const MINEABLE_SUPPLY: u64 = MAX_SUPPLY - PREMINE_SUPPLY;
+
+pub const fn atomic_unit_symbol(is_testnet: bool) -> &'static str {
+    if is_testnet {
+        "teqi"
+    } else {
+        "eqi"
+    }
+}
+
+pub fn format_eqi_as_eqx(eqi: u128) -> String {
+    let whole = eqi / EQI_PER_EQX;
+    let frac = eqi % EQI_PER_EQX;
+    format!("{whole}.{frac:08}")
+}
+
+pub fn format_u128_with_commas(value: u128) -> String {
+    let digits = value.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn format_dual_eqx_eqi(eqi: u128, is_testnet: bool) -> String {
+    let coin_sym = if is_testnet { "tEQX" } else { "EQX" };
+    let unit_sym = atomic_unit_symbol(is_testnet);
+    format!(
+        "{} {} ({} {})",
+        format_eqi_as_eqx(eqi),
+        coin_sym,
+        format_u128_with_commas(eqi),
+        unit_sym
+    )
+}
+
+pub fn parse_eqx_to_eqi(input: &str) -> Result<u128, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.starts_with('+') {
+        return Err("Amount must be an unsigned decimal".to_string());
+    }
+    let mut parts = trimmed.split('.');
+    let whole_str = parts.next().unwrap_or("");
+    let frac_str = parts.next();
+    if parts.next().is_some() || whole_str.is_empty() || !whole_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Invalid EQX decimal format".to_string());
+    }
+    let whole: u128 = whole_str.parse().map_err(|_| "Whole EQX overflow".to_string())?;
+    let frac: u128 = match frac_str {
+        None => 0,
+        Some(f) => {
+            if f.is_empty() || f.len() > 8 || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("Fractional EQX part must have 1..=8 digits".to_string());
+            }
+            let mut padded = [b'0'; 8];
+            padded[..f.len()].copy_from_slice(f.as_bytes());
+            let s = std::str::from_utf8(&padded).map_err(|_| "Invalid UTF-8".to_string())?;
+            s.parse::<u128>().map_err(|_| "Fractional parse error".to_string())?
+        }
+    };
+    whole
+        .checked_mul(EQI_PER_EQX)
+        .and_then(|w| w.checked_add(frac))
+        .ok_or_else(|| "Total eqi amount overflows u128".to_string())
+}
 
 pub const PREMINE_EXCHANGE_LIQUIDITY: u64 = 300_000 * COIN;
 pub const PREMINE_MARKETING_AND_DEV: u64 = 300_000 * COIN;
@@ -401,5 +472,23 @@ mod tests {
             "devnet".to_string(),
         ];
         assert!(Network::from_cli_args(&invalid).is_err());
+    }
+
+    #[test]
+    fn test_eqi_constants_and_dual_formatting() {
+        assert_eq!(EQI_PER_EQX, 100_000_000);
+        assert_eq!(MAX_SUPPLY_EQI, 2_100_000_000_000_000);
+        assert_eq!(atomic_unit_symbol(false), "eqi");
+        assert_eq!(atomic_unit_symbol(true), "teqi");
+        assert_eq!(
+            format_dual_eqx_eqi(1_000, true),
+            "0.00001000 tEQX (1,000 teqi)"
+        );
+        assert_eq!(
+            format_dual_eqx_eqi(EQI_PER_EQX, false),
+            "1.00000000 EQX (100,000,000 eqi)"
+        );
+        assert_eq!(parse_eqx_to_eqi("0.00001000").unwrap(), 1_000);
+        assert_eq!(parse_eqx_to_eqi("21000000").unwrap(), MAX_SUPPLY_EQI);
     }
 }

@@ -26,6 +26,7 @@ struct MockNodeState {
     height: Arc<AtomicU64>,
     tip_hash: Arc<RwLock<String>>,
     balances: Arc<RwLock<HashMap<String, (String, String)>>>,
+    vault_tvl_atomic: Arc<RwLock<u128>>,
     write_calls: Arc<AtomicUsize>,
     read_calls: Arc<AtomicUsize>,
 }
@@ -36,6 +37,7 @@ impl MockNodeState {
             height: Arc::new(AtomicU64::new(height)),
             tip_hash: Arc::new(RwLock::new(tip_hash.to_string())),
             balances: Arc::new(RwLock::new(HashMap::new())),
+            vault_tvl_atomic: Arc::new(RwLock::new(0)),
             write_calls: Arc::new(AtomicUsize::new(0)),
             read_calls: Arc::new(AtomicUsize::new(0)),
         }
@@ -109,6 +111,71 @@ async fn handle_mock_rpc(
             let raw = params.to_string();
             let txid = format!("0x{}", blake3::hash(raw.as_bytes()).to_hex());
             Json(json!({ "jsonrpc": "2.0", "result": txid, "id": id }))
+        }
+        "eqx_getVaultStats" => {
+            st.read_calls.fetch_add(1, Ordering::Relaxed);
+            let tvl = *st.vault_tvl_atomic.read().await;
+            Json(json!({
+                "jsonrpc": "2.0",
+                "result": {
+                    "asset_symbol": "EQX",
+                    "tvl_atomic": tvl.to_string(),
+                    "total_shares_atomic": tvl.saturating_mul(1_000_000).to_string(),
+                    "nav_fp8": "100000000",
+                    "rolling_24h_volume_atomic": "0",
+                    "protocol_share_bps": 100,
+                    "lp_share_bps": 9900,
+                    "paused": false
+                },
+                "id": id
+            }))
+        }
+        "eqx_quoteVaultSwap" => {
+            st.read_calls.fetch_add(1, Ordering::Relaxed);
+            let tvl = *st.vault_tvl_atomic.read().await;
+            if tvl == 0 {
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32018, "message": "Vault has zero liquidity" },
+                    "id": id
+                }));
+            }
+            let input_asset = params
+                .get("input_asset")
+                .and_then(|v| v.as_str())
+                .unwrap_or("EQX")
+                .to_ascii_uppercase();
+            let amount_in = params
+                .get("amount_in_atomic")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<u128>().ok())
+                .unwrap_or(0);
+            let fee = amount_in.saturating_mul(30) / 10_000;
+            let eff_in = amount_in.saturating_sub(fee);
+            let quote_reserve = (tvl / 2).max(1);
+            let net_out = if input_asset == "EQX" {
+                equinox_gateway::aggregator::mul_div_u256(eff_in, quote_reserve, tvl + eff_in)
+                    .unwrap_or(0)
+            } else {
+                equinox_gateway::aggregator::mul_div_u256(eff_in, tvl, quote_reserve + eff_in)
+                    .unwrap_or(0)
+            };
+            Json(json!({
+                "jsonrpc": "2.0",
+                "result": {
+                    "input_asset": input_asset,
+                    "output_asset": if input_asset == "EQX" { "USDT" } else { "EQX" },
+                    "amount_in_atomic": amount_in.to_string(),
+                    "net_amount_out": net_out.to_string(),
+                    "net_amount_out_atomic": net_out.to_string(),
+                    "price_impact_bps": 25,
+                    "total_swap_fee": fee.to_string(),
+                    "total_swap_fee_atomic": fee.to_string(),
+                    "protocol_share_bps": 100,
+                    "lp_share_bps": 9900
+                },
+                "id": id
+            }))
         }
         _ => Json(json!({ "jsonrpc": "2.0", "result": { "ok": true }, "id": id })),
     }
@@ -751,4 +818,301 @@ async fn test_f_rate_limit_api_key_body_limit_and_health_metrics() {
         .unwrap();
     assert!(metrics_txt.contains("equinox_gateway_bridge_paused 0"));
     assert!(metrics_txt.contains("equinox_gateway_ws_clients"));
+}
+
+#[tokio::test]
+async fn test_g_two_phase_hybrid_sor_and_gasless_dutch_auction_solver() {
+    let eqx_node = MockNodeState::new(1_500, "0xsor_hash");
+    let eqx_url = spawn_mock_node(eqx_node.clone()).await;
+
+    let mut cfg = GatewayConfig::default();
+    cfg.swap_router.require_intent_signature = true;
+    cfg.chains.insert(
+        ChainId::Equinox,
+        ChainPoolConfig {
+            quorum_threshold: 1,
+            request_timeout_ms: 1_500,
+            circuit_breaker_failures: 2,
+            circuit_cooldown_ms: 10_000,
+            quarantine_cooldown_ms: 10_000,
+            nodes: vec![UpstreamNodeConfig {
+                id: "eqx-sor-node".to_string(),
+                url: eqx_url,
+                weight: 1,
+                auth_bearer: None,
+            }],
+        },
+    );
+
+    let (addr, state) = spawn_gateway(cfg).await;
+    state.quorum.probe_all_chains().await;
+    state
+        .auction_solver
+        .register_solver(
+            "equinox-solver-1",
+            2_000 * equinox_gateway::aggregator::ATOMIC_UNITS_PER_EQX,
+        )
+        .await
+        .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // 1. Day-1 zero Community Vault TVL -> Phase 1 ExternalAggregator + 25 bps wallet fee
+    let amount_in = 50_000u128 * equinox_gateway::aggregator::ATOMIC_UNITS_PER_EQX;
+    let q_day1: Value = client
+        .post(format!("http://{addr}/swap/quote"))
+        .json(&json!({
+            "input_asset": "EQX",
+            "output_asset": "USDT",
+            "amount_in_atomic": amount_in.to_string()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_day1["route_mode"], "ExternalAggregator");
+    assert_eq!(q_day1["fee_breakdown"]["wallet_routing_fee_bps"], 25);
+
+    // 2. Community Vault grows on-chain -> SOR automatically switches to CommunityVault / SplitHybrid
+    *eqx_node.vault_tvl_atomic.write().await =
+        10_000_000u128 * equinox_gateway::aggregator::ATOMIC_UNITS_PER_EQX;
+
+    let q_phase2: Value = client
+        .post(format!("http://{addr}/swap/quote"))
+        .json(&json!({
+            "input_asset": "EQX",
+            "output_asset": "USDT",
+            "amount_in_atomic": (1_000u128 * equinox_gateway::aggregator::ATOMIC_UNITS_PER_EQX).to_string()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_phase2["route_mode"], "CommunityVault");
+    assert_eq!(q_phase2["fee_breakdown"]["wallet_routing_fee_bps"], 0);
+    assert_eq!(
+        q_phase2["fee_breakdown"]["algorithmic_protocol_share_bps"],
+        100
+    );
+
+    // 3. Register and solve an Ed25519-signed Gasless Dutch-Auction Swap Intent
+    let out_est: u128 = q_phase2["net_amount_out"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let intent_in = 1_000u128 * equinox_gateway::aggregator::ATOMIC_UNITS_PER_EQX;
+    let start_out = out_est + 100;
+    let min_out = out_est / 2;
+    let sk = SigningKey::from_bytes(&[33u8; 32]);
+    let (pk_hex, sig_hex) = equinox_gateway::solver_auction::sign_swap_intent_ed25519(
+        &sk,
+        9333,
+        "teqx1soruser",
+        "EQX",
+        "USDT",
+        intent_in,
+        start_out,
+        min_out,
+        2_000,
+        1,
+    );
+
+    let intent_resp: Value = client
+        .post(format!("http://{addr}/swap/intent"))
+        .json(&json!({
+            "trader": "teqx1soruser",
+            "input_asset": "EQX",
+            "output_asset": "USDT",
+            "amount_in": intent_in.to_string(),
+            "start_amount_out": start_out.to_string(),
+            "min_amount_out": min_out.to_string(),
+            "deadline": 2_000,
+            "nonce": 1,
+            "chain_id": 9333,
+            "user_pubkey_hex": pk_hex,
+            "user_signature_hex": sig_hex,
+            "created_at_secs": 1_000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let intent_id = intent_resp["intent_id"].as_str().unwrap().to_string();
+    assert_eq!(intent_resp["status"], "OPEN");
+
+    let solve_resp: Value = client
+        .post(format!("http://{addr}/swap/solve"))
+        .json(&json!({
+            "intent_id": intent_id,
+            "solver_id": "equinox-solver-1",
+            "eval_timestamp_secs": 1_500
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(solve_resp["status"], "FILLED");
+    assert_eq!(solve_resp["winner_solver_id"], "equinox-solver-1");
+
+    let view_resp: Value = client
+        .get(format!("http://{addr}/swap/intent/{intent_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(view_resp["intent"]["status"], "FILLED");
+    assert!(view_resp["current_dutch_auction_price_atomic"].is_string());
+}
+
+#[tokio::test]
+async fn test_h_adversarial_bridge_finality_bypass_xff_spoofing_and_api_key_guard() {
+    let v1 = SigningKey::from_bytes(&[11u8; 32]);
+    let v2 = SigningKey::from_bytes(&[12u8; 32]);
+    let alice_sk = SigningKey::from_bytes(&[21u8; 32]);
+    let bob_sk = SigningKey::from_bytes(&[22u8; 32]);
+
+    let mut cfg = GatewayConfig::default();
+    cfg.demo_mode = true;
+    cfg.probe_interval_ms = 60_000;
+    cfg.rate_limit_per_min = 4;
+    cfg.api_keys = vec!["eqx-secret-audit-key".to_string()];
+    cfg.bridge.required_validator_quorum = 2;
+    cfg.bridge.require_user_signature = true;
+    cfg.bridge.validator_pubkeys_hex = vec![
+        hex::encode(v1.verifying_key().to_bytes()),
+        hex::encode(v2.verifying_key().to_bytes()),
+    ];
+
+    let (addr, _state) = spawn_gateway(cfg).await;
+    let client = reqwest::Client::new();
+
+    // 1. Unauthenticated /bridge/intent MUST be rejected (401) when api_keys configured
+    let unauth_bridge = client
+        .post(format!("http://{addr}/bridge/quote"))
+        .json(&json!({
+            "source_chain": "ethereum",
+            "dest_chain": "equinox",
+            "amount_atomic": "1000000000000000000"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_bridge.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Register intent for Ethereum -> Equinox (requires finality / >= 64 confirmations)
+    let src_id = chain_bridge_profile(ChainId::Ethereum).chain_numeric_id;
+    let dst_id = chain_bridge_profile(ChainId::Equinox).chain_numeric_id;
+    let expiry = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let alice_src = "0x3f5CE5FBFe3E9af3971dD833D26bA9b5C936f0bE";
+    let bob_src = "0x742d35Cc6634C0532925a3b844Bc454e4438f44e";
+    let eqx_dst = "Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx";
+    let amount = 1_000_000_000_000_000_000u128;
+
+    let alice_sig = sign_intent_ed25519(&alice_sk, src_id, dst_id, 1, expiry, alice_src, eqx_dst, amount);
+    let intent_resp = client
+        .post(format!("http://{addr}/bridge/intent"))
+        .header("x-api-key", "eqx-secret-audit-key")
+        .json(&json!({
+            "source_chain": "ethereum",
+            "dest_chain": "equinox",
+            "source_address": alice_src,
+            "dest_address": eqx_dst,
+            "amount_atomic": amount.to_string(),
+            "nonce": 1,
+            "expiry_secs": expiry,
+            "user_pubkey_hex": hex::encode(alice_sk.verifying_key().to_bytes()),
+            "user_signature_hex": alice_sig
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(intent_resp.status(), reqwest::StatusCode::CREATED);
+    let intent_val: Value = intent_resp.json().await.unwrap();
+    let intent_id = intent_val["intent_id"].as_str().unwrap().to_string();
+    let commitment = intent_val["commitment_digest"].as_str().unwrap().to_string();
+
+    // 3. Another user (Bob) with different source_address MUST NOT be blocked by Alice's nonce=1
+    let bob_sig = sign_intent_ed25519(&bob_sk, src_id, dst_id, 1, expiry, bob_src, eqx_dst, amount);
+    let bob_resp = client
+        .post(format!("http://{addr}/bridge/intent"))
+        .header("x-api-key", "eqx-secret-audit-key")
+        .json(&json!({
+            "source_chain": "ethereum",
+            "dest_chain": "equinox",
+            "source_address": bob_src,
+            "dest_address": eqx_dst,
+            "amount_atomic": amount.to_string(),
+            "nonce": 1,
+            "expiry_secs": expiry,
+            "user_pubkey_hex": hex::encode(bob_sk.verifying_key().to_bytes()),
+            "user_signature_hex": bob_sig
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_resp.status(), reqwest::StatusCode::CREATED);
+
+    // 4. Unsigned finality_tag="finalized" MUST NOT bypass confirmations < required_confirmations
+    let tx_hash = format!("0x{}", "77".repeat(32));
+    let s1 = sign_attestation_ed25519(&v1, &intent_id, &commitment, &tx_hash, 1);
+    let s2 = sign_attestation_ed25519(&v2, &intent_id, &commitment, &tx_hash, 1);
+    let bypass_resp = client
+        .post(format!("http://{addr}/bridge/attest"))
+        .header("x-api-key", "eqx-secret-audit-key")
+        .json(&json!({
+            "intent_id": intent_id,
+            "source_tx_hash": tx_hash,
+            "confirmations": 1,
+            "finality_tag": "finalized",
+            "attestations": [
+                { "validator_pubkey_hex": hex::encode(v1.verifying_key().to_bytes()), "signature_hex": s1 },
+                { "validator_pubkey_hex": hex::encode(v2.verifying_key().to_bytes()), "signature_hex": s2 }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bypass_resp.status(), reqwest::StatusCode::OK);
+    let bypass_json: Value = bypass_resp.json().await.unwrap();
+    assert_eq!(
+        bypass_json["status"], "SOURCE_PENDING",
+        "unsigned finality_tag must not settle tx with only 1 confirmation"
+    );
+
+    // 5. Spoofing rotating X-Forwarded-For headers MUST NOT evade per-IP rate limiting
+    let mut hit_429 = false;
+    for i in 0..8u8 {
+        let r = client
+            .post(format!("http://{addr}/bridge/quote"))
+            .header("x-api-key", "eqx-secret-audit-key")
+            .header("x-forwarded-for", format!("198.51.100.{}", 10 + i))
+            .json(&json!({
+                "source_chain": "ethereum",
+                "dest_chain": "equinox",
+                "amount_atomic": amount.to_string()
+            }))
+            .send()
+            .await
+            .unwrap();
+        if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            hit_429 = true;
+            break;
+        }
+    }
+    assert!(hit_429, "spoofed X-Forwarded-For must not bypass rate limit");
 }

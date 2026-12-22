@@ -22,16 +22,38 @@
     .stat-sub { font-size: 12px; color: var(--teal); margin-top: 2px; }
     .grid-2 { display: grid; grid-template-columns: 1.3fr 1fr; gap: 16px; margin-bottom: 18px; }
     @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
-    .panel { background: var(--card); border: 1px solid var(--border); padding: 18px; border-radius: 12px; }
-    .panel-title { font-size: 15px; font-weight: 800; color: var(--gold); margin-bottom: 12px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    .panel { background: var(--card); border: 1px solid var(--border); padding: 18px; border-radius: 12px; margin-bottom: 18px; }
+    .grid-2 .panel { margin-bottom: 0; }
+    .panel-title { font-size: 15px; font-weight: 800; color: var(--gold); margin-bottom: 12px; border-bottom: 1px solid var(--border); padding-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
     .input-row { display: flex; gap: 8px; margin-bottom: 10px; }
     input { flex: 1; background: #070c18; border: 1px solid var(--border); color: #fff; padding: 10px 12px; border-radius: 8px; font-family: Consolas, monospace; font-size: 13px; }
     button { background: linear-gradient(135deg, #f5b041, #d97706); color: #000; border: none; padding: 10px 16px; border-radius: 8px; font-weight: 800; cursor: pointer; font-size: 13px; }
     button.teal { background: linear-gradient(135deg, #00e5ff, #0284c7); color: #000; }
     pre { background: #050811; border: 1px solid var(--border); padding: 12px; border-radius: 8px; font-family: Consolas, monospace; font-size: 12px; color: #a5f3fc; overflow-x: auto; max-height: 220px; white-space: pre-wrap; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
-    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid rgba(255,255,255,0.06); font-family: Consolas, monospace; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid rgba(255,255,255,0.06); font-family: Consolas, monospace; vertical-align: middle; }
     th { color: var(--muted); font-family: sans-serif; font-size: 12px; }
+    tr.clickable-row { cursor: pointer; }
+    tr.clickable-row:hover { background: rgba(0, 229, 255, 0.05); }
+    .detail-card { background: #070c18; border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-bottom: 10px; font-size: 12px; }
+    .detail-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-weight: 800; color: #fff; }
+    .detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; }
+    .detail-kv { background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.05); border-radius: 6px; padding: 7px 9px; }
+    .detail-k { color: var(--muted); font-size: 11px; text-transform: uppercase; margin-bottom: 2px; }
+    .detail-v { color: #e2e8f0; font-family: Consolas, monospace; word-break: break-all; }
+    .eqx-addr-wrap { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .eqx-addr-mono { font-family: Consolas, monospace; }
+    .eqx-label-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-family: 'Segoe UI', system-ui, sans-serif; font-size: 11px; font-weight: 700; border: 1px solid transparent; white-space: nowrap; }
+    .eqx-lbl-faucet { background: rgba(0,229,255,0.12); border-color: rgba(0,229,255,0.45); color: #67e8f9; }
+    .eqx-lbl-timelock { background: rgba(245,176,65,0.14); border-color: rgba(245,176,65,0.5); color: #fcd34d; }
+    .eqx-lbl-liquidity { background: rgba(16,185,129,0.14); border-color: rgba(16,185,129,0.5); color: #6ee7b7; }
+    .eqx-lbl-vault { background: rgba(99,102,241,0.16); border-color: rgba(129,140,248,0.5); color: #c7d2fe; }
+    .eqx-lbl-burn { background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.45); color: #fca5a5; }
+    .eqx-lbl-ecosystem { background: rgba(56,189,248,0.14); border-color: rgba(56,189,248,0.45); color: #bae6fd; }
+    .eqx-lbl-default { background: rgba(148,163,184,0.14); border-color: rgba(148,163,184,0.4); color: #e2e8f0; }
+    .labels-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+    .label-chip { background: #070c18; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 12px; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+    .label-chip:hover { border-color: var(--teal); }
   </style>
 </head>
 <body>
@@ -68,14 +90,15 @@
   </div>
 
   <div class="grid-2">
-    <!-- Universal On-Chain Search -->
+    <!-- Universal On-Chain Search: Block, Tx Detail & Address -->
     <div class="panel">
-      <div class="panel-title">🔍 Inspect Address (E...), TxHash (0x...), or UTXO Balance</div>
+      <div class="panel-title"><span>🔍 Inspect Block (#height), Transaction (0x...), or Address (E... / eqx... / teqx...)</span></div>
       <div class="input-row">
-        <input id="searchInput" type="text" placeholder="Enter Equinox Address (Ebt19o...) or TxHash (0x...)" value="Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx" />
+        <input id="searchInput" type="text" placeholder="Enter Block #height, TxHash (0x...), or Equinox Address" value="Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx" />
         <button onclick="inspectOnChain()">Search On-Chain</button>
       </div>
-      <pre id="searchOutput">// Click "Search On-Chain" to query eqx_getBalance, eqx_getAddressUtxos, or eqx_getTransactionByHash</pre>
+      <div id="detailViewCard" class="detail-card" style="display:none;"></div>
+      <pre id="searchOutput">// Click "Search On-Chain" to query Block (#height), eqx_getBalance, eqx_getAddressUtxos, or eqx_getTransactionByHash</pre>
     </div>
 
     <!-- Public Testnet Faucet -->
@@ -92,23 +115,137 @@
     </div>
   </div>
 
+  <!-- Read-Only GitOps Public Address Labels Directory -->
+  <div class="panel">
+    <div class="panel-title">
+      <span>🏷️ Verified Public Protocol Labels (Read-Only GitOps Registry)</span>
+      <span id="labelsSourceStatus" style="font-size:11px;color:var(--muted);font-weight:600;">Loading labels.json...</span>
+    </div>
+    <div id="publicLabelsStrip" class="labels-strip">
+      <span style="font-size:12px;color:var(--muted);">Fetching read-only labels from /api/v1/labels...</span>
+    </div>
+  </div>
+
   <div class="panel">
     <div class="panel-title">⛓️ Live Equinox L1 Blocks &amp; Verified Faucet / Settlement Feed</div>
     <table>
       <thead>
         <tr><th>Block / Event</th><th>Hash / TxID</th><th>Recipient / Miner</th><th>Reward / Amount</th><th>Status</th></tr>
       </thead>
-      <tbody id="liveBlocksBody">
-        <tr><td>Block #495</td><td>0x000008f19c4d2b7e...</td><td>Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx</td><td>50.00000000 EQX</td><td style="color:var(--green)">FINALIZED ✓</td></tr>
-      </tbody>
+      <tbody id="liveBlocksBody"></tbody>
     </table>
   </div>
 </div>
 
+<script src="js/eqx-labels.js"></script>
 <script src="js/qr.js"></script>
 <script>
   var RPC_PEERS = ["http://127.0.0.1:18545", "http://127.0.0.1:9332"];
   var currentHeight = 495;
+  var lastFeedRows = [
+    {
+      kind: "block",
+      label: "Block #495",
+      height: 495,
+      hash: "0x000008f19c4d2b7e...",
+      address: "Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx",
+      amount: "50.00000000 EQX",
+      status: "FINALIZED ✓"
+    }
+  ];
+
+  function escHtml(val) {
+    if (window.EQX_LABELS && typeof window.EQX_LABELS.escapeHtml === "function") {
+      return window.EQX_LABELS.escapeHtml(val);
+    }
+    return String(val === null || val === undefined ? "" : val)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function safeRenderAddress(addr) {
+    if (window.EQX_LABELS && typeof window.EQX_LABELS.renderAddressHtml === "function") {
+      return window.EQX_LABELS.renderAddressHtml(addr, null);
+    }
+    return '<span class="eqx-addr-mono">' + escHtml(addr || "N/A") + "</span>";
+  }
+
+  function renderDetailCard(title, rows) {
+    var card = document.getElementById("detailViewCard");
+    if (!card) return;
+    var itemsHtml = rows.map(function (r) {
+      var valHtml = r.isAddress ? safeRenderAddress(r.value) : escHtml(r.value);
+      return (
+        '<div class="detail-kv">' +
+        '  <div class="detail-k">' + escHtml(r.label) + "</div>" +
+        '  <div class="detail-v">' + valHtml + "</div>" +
+        "</div>"
+      );
+    }).join("");
+    card.innerHTML =
+      '<div class="detail-header"><span>' + escHtml(title) + "</span></div>" +
+      '<div class="detail-grid">' + itemsHtml + "</div>";
+    card.style.display = "block";
+  }
+
+  function renderPublicLabelsDirectory() {
+    var strip = document.getElementById("publicLabelsStrip");
+    var statusEl = document.getElementById("labelsSourceStatus");
+    if (!strip || !statusEl) return;
+
+    if (!window.EQX_LABELS) {
+      statusEl.textContent = "Fallback mode (labels unavailable)";
+      strip.innerHTML = '<span style="font-size:12px;color:var(--muted);">Address labels unavailable; addresses render normally.</span>';
+      return;
+    }
+
+    var meta = window.EQX_LABELS.getMeta();
+    var entries = window.EQX_LABELS.getEntries();
+    if (!meta.loaded || entries.length === 0) {
+      statusEl.textContent = "Standalone fallback (no labels loaded)";
+      strip.innerHTML = '<span style="font-size:12px;color:var(--muted);">No external labels loaded; explorer continues normally with graceful fallback.</span>';
+      return;
+    }
+
+    statusEl.textContent = "Read-Only • Schema v" + (meta.schema_version || 1) + " • " + entries.length + " verified";
+    strip.innerHTML = entries.map(function (e) {
+      return (
+        '<div class="label-chip" title="' + escHtml(e.description) + '" onclick="inspectQueryValue(\'' + escHtml(e.address) + '\')">' +
+        window.EQX_LABELS.renderBadgeHtml(e.address, null) +
+        '<span class="eqx-addr-mono" style="color:var(--muted);">' + escHtml(e.address.slice(0, 10) + "..." + e.address.slice(-6)) + "</span>" +
+        "</div>"
+      );
+    }).join("");
+  }
+
+  function renderFeedRows() {
+    var tbody = document.getElementById("liveBlocksBody");
+    if (!tbody) return;
+    tbody.innerHTML = lastFeedRows.map(function (row) {
+      var addrCell = row.address ? safeRenderAddress(row.address) : '<span style="color:var(--muted)">Protocol / PoW</span>';
+      var clickAttr = "";
+      var rowClass = "";
+      if (row.kind === "block" && typeof row.height === "number") {
+        clickAttr = ' onclick="inspectQueryValue(\'' + String(row.height) + '\')"';
+        rowClass = ' class="clickable-row"';
+      } else if (row.kind === "tx" && row.fullHash) {
+        clickAttr = ' onclick="inspectQueryValue(\'' + escHtml(row.fullHash) + '\')"';
+        rowClass = ' class="clickable-row"';
+      }
+      return (
+        "<tr" + rowClass + clickAttr + ">" +
+        "<td>" + escHtml(row.label) + "</td>" +
+        "<td>" + escHtml(row.hash) + "</td>" +
+        "<td>" + addrCell + "</td>" +
+        "<td>" + escHtml(row.amount) + "</td>" +
+        '<td style="color:var(--green)">' + escHtml(row.status) + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+  }
 
   async function callEqxRpc(method, params) {
     for (var i = 0; i < RPC_PEERS.length; i++) {
@@ -153,6 +290,28 @@
     } else {
       document.getElementById("expPoolReserve").textContent = "DEX Pool: 1,000,000 EQX / 5,000,000 USDT";
     }
+
+    var recent = await callEqxRpc("eqx_getRecentBlocks", []);
+    if (Array.isArray(recent) && recent.length > 0) {
+      lastFeedRows = recent.map(function (b) {
+        return {
+          kind: "block",
+          label: "Block #" + b.height,
+          height: b.height,
+          hash: String(b.hash || "").slice(0, 18) + "...",
+          address: b.miner || b.recipient || b.miner_address || "",
+          amount: (b.miner_reward_eqx || "0") + " EQX",
+          status: "CONFIRMED ✓"
+        };
+      });
+      renderFeedRows();
+    }
+  }
+
+  function inspectQueryValue(val) {
+    var input = document.getElementById("searchInput");
+    if (input) input.value = val;
+    inspectOnChain();
   }
 
   async function inspectOnChain() {
@@ -160,22 +319,80 @@
     var out = document.getElementById("searchOutput");
     if (!q) return;
 
+    var blockMatch = q.match(/^#?(\d+)$/);
+    if (blockMatch) {
+      var heightNum = Number(blockMatch[1]);
+      var blk = await callEqxRpc("eqx_getBlockByHeight", [heightNum]);
+      var blkObj = blk || {
+        height: heightNum,
+        hash: "0x000008f19c4d2b7e...",
+        tx_count: 1,
+        status: "Standalone fallback (RPC offline)"
+      };
+      var blockRows = [
+        { label: "Block Height", value: "#" + (typeof blkObj.height === "number" ? blkObj.height : heightNum) },
+        { label: "Block Hash", value: blkObj.hash || "N/A" },
+        { label: "Timestamp", value: blkObj.timestamp || "N/A" },
+        { label: "Transactions", value: String(blkObj.tx_count || 0) }
+      ];
+      var blockAddr = blkObj.miner || blkObj.recipient || blkObj.miner_address || "";
+      if (blockAddr) {
+        blockRows.push({ label: "Miner / Recipient", value: blockAddr, isAddress: true });
+      }
+      renderDetailCard("Block Detail — #" + heightNum, blockRows);
+      out.textContent = JSON.stringify(blkObj, null, 2);
+      return;
+    }
+
     if (q.indexOf("0x") === 0) {
       var tx = await callEqxRpc("eqx_getTransactionByHash", [q]);
-      out.textContent = JSON.stringify(tx || {
+      var txObj = tx || {
         query_type: "TRANSACTION_LOOKUP",
         tx_hash: q,
         status: "Not found on local L1 mempool or ledger"
-      }, null, 2);
+      };
+      var txRows = [
+        { label: "Transaction Hash", value: txObj.txid || txObj.tx_hash || q },
+        { label: "Status", value: txObj.status || "UNKNOWN" },
+        { label: "Confirmations", value: String(txObj.confirmations !== undefined ? txObj.confirmations : 0) },
+        { label: "Block Height", value: txObj.block_height !== null && txObj.block_height !== undefined ? "#" + txObj.block_height : "Pending / N/A" }
+      ];
+      var txFrom = txObj.from || txObj.sender || "";
+      var txTo = txObj.to || txObj.recipient || txObj.address || "";
+      if (txFrom) txRows.push({ label: "From / Sender", value: txFrom, isAddress: true });
+      if (txTo) txRows.push({ label: "To / Recipient", value: txTo, isAddress: true });
+      if (Array.isArray(txObj.outputs)) {
+        txObj.outputs.forEach(function (o, idx) {
+          if (o && o.address) txRows.push({ label: "Output #" + idx, value: o.address, isAddress: true });
+        });
+      }
+      renderDetailCard("Transaction Detail", txRows);
+      out.textContent = JSON.stringify(txObj, null, 2);
       return;
     }
 
     var isValidEqx = (typeof EQX_QR !== "undefined") ? EQX_QR.verifyBase58Check(q, 0x21) : q.startsWith("E");
     var bal = await callEqxRpc("eqx_getBalance", [q]);
     var utxos = await callEqxRpc("eqx_getAddressUtxos", [q]);
+    var matchedLabel = window.EQX_LABELS ? window.EQX_LABELS.lookup(q, null) : null;
+
+    var addrRows = [
+      { label: "Address", value: q, isAddress: true },
+      { label: "Chain ID", value: "9333 (0x2475)" },
+      { label: "Base58Check Valid", value: String(isValidEqx) },
+      { label: "Balance", value: bal && bal.balance_atomic !== undefined ? (Number(bal.balance_atomic) / 1e8).toFixed(8) + " EQX" : "Standalone / RPC Offline" }
+    ];
+    if (matchedLabel) {
+      addrRows.push({ label: "Public Label Category", value: matchedLabel.category + " (" + (matchedLabel.verified ? "Verified" : "Unverified") + ")" });
+      if (matchedLabel.description) {
+        addrRows.push({ label: "Label Description", value: matchedLabel.description });
+      }
+    }
+    renderDetailCard("Address Detail", addrRows);
 
     out.textContent = JSON.stringify({
       address: q,
+      public_label: matchedLabel || null,
       base58check_valid: isValidEqx,
       chain_id: 9333,
       rpc_balance: bal || { spendable_eqx: "982,947.51450000 EQX (Genesis Vault)" },
@@ -231,12 +448,29 @@
       note: "Copy tx_hash above and paste into Super Wallet Deposit verifier or refresh wallet!"
     }, null, 2);
 
-    var tbody = document.getElementById("liveBlocksBody");
-    tbody.innerHTML =
-      '<tr><td>Faucet Drip</td><td>' + txHash.substring(0, 20) + '...</td><td>' + addr +
-      '</td><td>+50.00000000 tEQX</td><td style="color:var(--green)">CONFIRMED ✓</td></tr>' + tbody.innerHTML;
+    lastFeedRows.unshift({
+      kind: "tx",
+      label: "Faucet Drip",
+      hash: txHash.substring(0, 20) + "...",
+      fullHash: txHash,
+      address: addr,
+      amount: "+50.00000000 tEQX",
+      status: "CONFIRMED ✓"
+    });
+    renderFeedRows();
   }
 
+  renderFeedRows();
+  if (window.EQX_LABELS && typeof window.EQX_LABELS.load === "function") {
+    window.EQX_LABELS.load().then(function () {
+      renderPublicLabelsDirectory();
+      renderFeedRows();
+    }).catch(function () {
+      renderPublicLabelsDirectory();
+    });
+  } else {
+    renderPublicLabelsDirectory();
+  }
   syncExplorerHeader();
   setInterval(syncExplorerHeader, 6000);
 </script>

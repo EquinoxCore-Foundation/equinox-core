@@ -21,7 +21,7 @@ Out of the `21,000,000 EQX` hard-capped supply, `19,000,000 EQX` is strictly res
 - **Ticker Symbol:** `EQX`
 - **Chain ID:** `9333` (`0x2475`)
 - **Maximum Total Supply:** `21,000,000 EQX` (Hard-Capped)
-- **Atomic Decimals:** `8` (`1 EQX = 100,000,000 Atomic Units`)
+- **Atomic Decimals & Smallest Unit:** `8` (`1 EQX = 100,000,000 eqi`, Testnet: `1 tEQX = 100,000,000 teqi`)
 - **Target Block Time:** `15 Seconds` (`2,102,400 Blocks/Year`)
 - **Consensus & Finality:** PoW consensus with a 10-block confirmation depth finality checkpoint (`MAX_ALLOWED_REORG_DEPTH = 10`)
 - **Genesis Premine:** `2,000,000 EQX` (with 5-Year Cryptographic Block-Height Time-Lock on Owner Vault)
@@ -35,3 +35,7 @@ cargo test
 
 # Start the Mainnet Full Node & JSON-RPC 2.0 Server
 cargo run --release
+```
+
+## Public Address Labels (GitOps Read-Only)
+EquinoxScan and `equinox_gateway` (`GET /api/v1/labels`) serve verified public address labels in 100% Read-Only mode with no admin panel or HTTP write endpoints. The only way to add or update public address labels is by submitting a GitHub Pull Request updating [`config/labels.json`](config/labels.json).

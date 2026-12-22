@@ -341,11 +341,17 @@ fn run_peer_sync_loop_with_timeouts(
 
         match msg {
             WireMessage::Version {
+                protocol_version: peer_ver,
                 chain_id: peer_chain,
                 best_height: peer_h,
                 ..
             } => {
-                if peer_chain != chain_id {
+                if peer_ver != PROTOCOL_VERSION || peer_chain != chain_id {
+                    node.lock().unwrap().banlist.record_offense(
+                        peer_addr.ip(),
+                        Misbehavior::MalformedFrame,
+                        now_secs(),
+                    );
                     break;
                 }
                 version_received = true;
@@ -366,6 +372,16 @@ fn run_peer_sync_loop_with_timeouts(
                 if send_encrypted(&mut stream, &mut channel, &WireMessage::Pong(n)).is_err() {
                     break;
                 }
+            }
+            _ if !version_received
+                && !matches!(msg, WireMessage::VerAck | WireMessage::Pong(_)) =>
+            {
+                node.lock().unwrap().banlist.record_offense(
+                    peer_addr.ip(),
+                    Misbehavior::MalformedFrame,
+                    now_secs(),
+                );
+                break;
             }
             WireMessage::GetBlocks {
                 from_height,
@@ -640,6 +656,15 @@ pub fn spawn_p2p_listener(
         .map_err(|e| format!("P2P nonblocking error: {}", e))?;
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
 
+    struct InboundThreadGuard {
+        counter: Arc<AtomicUsize>,
+    }
+    impl Drop for InboundThreadGuard {
+        fn drop(&mut self) {
+            self.counter.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
     let active_inbound_threads = Arc::new(AtomicUsize::new(0));
     const MAX_INBOUND_THREADS: usize = 64;
 
@@ -661,8 +686,8 @@ pub fn spawn_p2p_listener(
                     let counter = Arc::clone(&active_inbound_threads);
                     counter.fetch_add(1, Ordering::Relaxed);
                     thread::spawn(move || {
+                        let _guard = InboundThreadGuard { counter };
                         handle_inbound_peer(stream, peer_addr, n, b, s);
-                        counter.fetch_sub(1, Ordering::Relaxed);
                     });
                 }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
@@ -740,10 +765,14 @@ pub fn spawn_outbound_peer(
     let ver_enc = read_framed_blocking(&mut stream)?;
     let peer_height = match decode_encrypted(&ver_enc, &mut ch, &mut rl)? {
         WireMessage::Version {
+            protocol_version: peer_ver,
             chain_id: peer_chain,
             best_height: h,
             ..
         } => {
+            if peer_ver != PROTOCOL_VERSION {
+                return Err("Remote peer has unsupported protocol_version".to_string());
+            }
             if peer_chain != chain_id {
                 return Err("Remote peer has different chain_id".to_string());
             }
@@ -951,6 +980,122 @@ mod tests {
         let _ = client.set_read_timeout(Some(Duration::from_millis(250)));
         assert_eq!(client.read(&mut buf).unwrap_or(0), 0);
 
+        shutdown.store(true, Ordering::Relaxed);
+        cleanup_wal(&wal);
+    }
+
+    #[test]
+    fn test_pre_version_sync_message_is_rejected_and_penalized() {
+        let wal = temp_wal("pre_ver_reject");
+        let state = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        let prologue = state.mode.noise_prologue();
+        let node = Arc::new(Mutex::new(state));
+        let bc = PeerBroadcaster::new();
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let n_srv = Arc::clone(&node);
+        let bc_srv = Arc::clone(&bc);
+        let sd_srv = Arc::clone(&shutdown);
+        let srv_handle = thread::spawn(move || {
+            let (stream, peer_addr) = listener.accept().unwrap();
+            handle_inbound_peer_with_timeouts(
+                stream,
+                peer_addr,
+                n_srv,
+                bc_srv,
+                sd_srv,
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+            );
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let client_key = NodeStaticKey::generate().unwrap();
+        let mut hs = NoiseHandshake::new_initiator(&client_key, prologue).unwrap();
+        let m1 = hs.write_step(b"").unwrap();
+        write_framed(&mut client, &m1).unwrap();
+        let m2 = read_framed_blocking(&mut client).unwrap();
+        hs.read_step(&m2).unwrap();
+        let m3 = hs.write_step(b"EQX_INITIATOR_V1").unwrap();
+        write_framed(&mut client, &m3).unwrap();
+        let mut ch = hs.into_transport().unwrap();
+
+        // Drain server's initial Version, then immediately send GetMempool BEFORE sending Version
+        let _srv_ver = read_framed_blocking(&mut client).unwrap();
+        send_encrypted(&mut client, &mut ch, &WireMessage::GetMempool).unwrap();
+
+        srv_handle.join().unwrap();
+        let peer_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        assert!(
+            node.lock().unwrap().banlist.score_of(peer_ip) > 0,
+            "Sending GetMempool before Version must record misbehavior offense"
+        );
+        shutdown.store(true, Ordering::Relaxed);
+        cleanup_wal(&wal);
+    }
+
+    #[test]
+    fn test_adversarial_protocol_version_mismatch_is_rejected_and_penalized() {
+        let wal = temp_wal("proto_ver_reject");
+        let state = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        let prologue = state.mode.noise_prologue();
+        let chain_id = state.mode.chain_id();
+        let node = Arc::new(Mutex::new(state));
+        let bc = PeerBroadcaster::new();
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let n_srv = Arc::clone(&node);
+        let bc_srv = Arc::clone(&bc);
+        let sd_srv = Arc::clone(&shutdown);
+        let srv_handle = thread::spawn(move || {
+            let (stream, peer_addr) = listener.accept().unwrap();
+            handle_inbound_peer_with_timeouts(
+                stream,
+                peer_addr,
+                n_srv,
+                bc_srv,
+                sd_srv,
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+            );
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let client_key = NodeStaticKey::generate().unwrap();
+        let mut hs = NoiseHandshake::new_initiator(&client_key, prologue).unwrap();
+        let m1 = hs.write_step(b"").unwrap();
+        write_framed(&mut client, &m1).unwrap();
+        let m2 = read_framed_blocking(&mut client).unwrap();
+        hs.read_step(&m2).unwrap();
+        let m3 = hs.write_step(b"EQX_INITIATOR_V1").unwrap();
+        write_framed(&mut client, &m3).unwrap();
+        let mut ch = hs.into_transport().unwrap();
+
+        let _srv_ver = read_framed_blocking(&mut client).unwrap();
+        send_encrypted(
+            &mut client,
+            &mut ch,
+            &WireMessage::Version {
+                protocol_version: PROTOCOL_VERSION + 99,
+                chain_id,
+                best_height: 0,
+                nonce: 1,
+            },
+        )
+        .unwrap();
+
+        srv_handle.join().unwrap();
+        let peer_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        assert!(
+            node.lock().unwrap().banlist.score_of(peer_ip) > 0,
+            "Incompatible protocol_version must drop connection and record offense"
+        );
         shutdown.store(true, Ordering::Relaxed);
         cleanup_wal(&wal);
     }

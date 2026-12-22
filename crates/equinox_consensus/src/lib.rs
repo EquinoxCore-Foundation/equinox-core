@@ -4,10 +4,113 @@ use core::cmp::Ordering;
 
 pub const CHAIN_ID_MAINNET: u64 = 9333;
 pub const CHAIN_ID_TESTNET: u64 = 9333;
-pub const ATOMIC_UNITS_PER_EQX: u128 = 100_000_000;
-pub const MAX_SUPPLY_ATOMIC: u128 = 21_000_000 * ATOMIC_UNITS_PER_EQX;
-pub const GENESIS_PREMINE_ATOMIC: u128 = 2_000_000 * ATOMIC_UNITS_PER_EQX;
-pub const MINEABLE_SUPPLY_ATOMIC: u128 = 19_000_000 * ATOMIC_UNITS_PER_EQX;
+/// Canonical smallest atomic unit of Equinox (`1 EQX = 100,000,000 eqi`, or `teqi` on Testnet).
+pub const EQI_PER_EQX: u128 = 100_000_000;
+pub const MAX_SUPPLY_EQI: u128 = 21_000_000 * EQI_PER_EQX;
+pub const ATOMIC_UNITS_PER_EQX: u128 = EQI_PER_EQX;
+pub const MAX_SUPPLY_ATOMIC: u128 = MAX_SUPPLY_EQI;
+pub const GENESIS_PREMINE_ATOMIC: u128 = 2_000_000 * EQI_PER_EQX;
+pub const MINEABLE_SUPPLY_ATOMIC: u128 = 19_000_000 * EQI_PER_EQX;
+
+/// Returns the canonical atomic unit symbol (`"teqi"` on Testnet, `"eqi"` on Mainnet).
+pub const fn atomic_unit_symbol(is_testnet: bool) -> &'static str {
+    if is_testnet {
+        "teqi"
+    } else {
+        "eqi"
+    }
+}
+
+/// Returns the canonical whole-coin ticker (`"tEQX"` on Testnet, `"EQX"` on Mainnet).
+pub const fn coin_symbol(is_testnet: bool) -> &'static str {
+    if is_testnet {
+        "tEQX"
+    } else {
+        "EQX"
+    }
+}
+
+/// Formats an integer `u128` `eqi` amount as an exact 8-decimal `EQX` string using pure integer arithmetic.
+pub fn format_eqi_as_eqx(eqi: u128) -> String {
+    let whole = eqi / EQI_PER_EQX;
+    let frac = eqi % EQI_PER_EQX;
+    format!("{whole}.{frac:08}")
+}
+
+/// Formats a `u128` integer with thousands comma separators (e.g. `1000` -> `"1,000"`).
+pub fn format_u128_with_commas(value: u128) -> String {
+    let digits = value.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Formats an integer `eqi` amount with its unit label (`"1,000 teqi"` or `"1,000 eqi"`).
+pub fn format_eqi_with_unit(eqi: u128, is_testnet: bool) -> String {
+    format!(
+        "{} {}",
+        format_u128_with_commas(eqi),
+        atomic_unit_symbol(is_testnet)
+    )
+}
+
+/// Formats an integer `eqi` amount in dual display: e.g. `"0.00001000 tEQX (1,000 teqi)"`.
+pub fn format_dual_eqx_eqi(eqi: u128, is_testnet: bool) -> String {
+    format!(
+        "{} {} ({})",
+        format_eqi_as_eqx(eqi),
+        coin_symbol(is_testnet),
+        format_eqi_with_unit(eqi, is_testnet)
+    )
+}
+
+/// Parses a human-readable decimal `EQX`/`tEQX` string (up to 8 fractional digits) into `u128` `eqi`
+/// using pure checked integer arithmetic (never `f64`).
+pub fn parse_eqx_to_eqi(input: &str) -> Result<u128, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Amount string cannot be empty".to_string());
+    }
+    if trimmed.starts_with('-') || trimmed.starts_with('+') {
+        return Err("Amount must be an unsigned decimal without sign prefix".to_string());
+    }
+    let mut parts = trimmed.split('.');
+    let whole_str = parts.next().unwrap_or("");
+    let frac_str = parts.next();
+    if parts.next().is_some() {
+        return Err("Invalid decimal format: multiple '.' separators".to_string());
+    }
+    if whole_str.is_empty() || !whole_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Invalid whole-number part in EQX amount".to_string());
+    }
+    let whole: u128 = whole_str
+        .parse()
+        .map_err(|_| "Whole-number EQX amount overflows u128".to_string())?;
+    let frac: u128 = match frac_str {
+        None => 0,
+        Some(f) => {
+            if f.is_empty() || f.len() > 8 || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("Fractional EQX part must contain 1..=8 ASCII digits".to_string());
+            }
+            let mut padded = [b'0'; 8];
+            padded[..f.len()].copy_from_slice(f.as_bytes());
+            let padded_str = core::str::from_utf8(&padded).map_err(|_| "Invalid UTF-8".to_string())?;
+            padded_str
+                .parse::<u128>()
+                .map_err(|_| "Fractional EQX parse error".to_string())?
+        }
+    };
+    whole
+        .checked_mul(EQI_PER_EQX)
+        .and_then(|w| w.checked_add(frac))
+        .ok_or_else(|| "Total eqi amount overflows u128".to_string())
+}
 pub const TARGET_BLOCK_SPACING_SECS: i128 = 15;
 pub const ASERT_HALF_LIFE_SECS: i128 = 14_400; // 4 hours (960 blocks)
 pub const EMISSION_SPEED_FACTOR: u128 = 13_345_740; // ~4.4-year smooth half-life -> ~120-year full tail
@@ -410,5 +513,31 @@ mod tests {
         // Any reorg attempt below height 100 must be rejected
         assert!(guard.validate_reorg_base(99).is_err());
         assert!(guard.validate_reorg_base(100).is_ok());
+    }
+
+    #[test]
+    fn test_eqi_constants_and_integer_formatting_and_parsing() {
+        assert_eq!(EQI_PER_EQX, 100_000_000);
+        assert_eq!(MAX_SUPPLY_EQI, 2_100_000_000_000_000);
+        assert_eq!(ATOMIC_UNITS_PER_EQX, EQI_PER_EQX);
+        assert_eq!(MAX_SUPPLY_ATOMIC, MAX_SUPPLY_EQI);
+
+        assert_eq!(atomic_unit_symbol(false), "eqi");
+        assert_eq!(atomic_unit_symbol(true), "teqi");
+        assert_eq!(format_eqi_as_eqx(1_000), "0.00001000");
+        assert_eq!(
+            format_dual_eqx_eqi(1_000, true),
+            "0.00001000 tEQX (1,000 teqi)"
+        );
+        assert_eq!(
+            format_dual_eqx_eqi(EQI_PER_EQX, false),
+            "1.00000000 EQX (100,000,000 eqi)"
+        );
+
+        assert_eq!(parse_eqx_to_eqi("0.00001000").unwrap(), 1_000);
+        assert_eq!(parse_eqx_to_eqi("1").unwrap(), EQI_PER_EQX);
+        assert_eq!(parse_eqx_to_eqi("21000000").unwrap(), MAX_SUPPLY_EQI);
+        assert!(parse_eqx_to_eqi("-1").is_err());
+        assert!(parse_eqx_to_eqi("1.123456789").is_err());
     }
 }

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::crypto::hash::{constant_time_eq, sha256d, Hash256};
+use bincode::Options;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -12,6 +13,7 @@ pub const DEX_FEE_NUMERATOR: u128 = 997;
 pub const DEX_FEE_DENOMINATOR: u128 = 1000;
 pub const MINIMUM_LIQUIDITY_LOCK: u128 = 1_000;
 pub const DEX_SNAPSHOT_MAGIC: [u8; 4] = *b"EQXD";
+pub const MAX_DEX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct DexDiskEnvelope {
@@ -367,11 +369,18 @@ impl LiquidityPool {
             return Err("DEX file not found".to_string());
         };
 
-        let envelope: DexDiskEnvelope = match bincode::deserialize(&bytes) {
+        let bincode_opts = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .with_limit(MAX_DEX_STATE_BYTES);
+
+        let envelope: DexDiskEnvelope = match bincode_opts.deserialize(&bytes) {
             Ok(env) => env,
             Err(_) if bak_path.exists() => {
                 let bak_bytes = fs::read(&bak_path).map_err(|e| format!("DEX backup read error: {}", e))?;
-                bincode::deserialize(&bak_bytes).map_err(|e| format!("DEX decode error: {}", e))?
+                bincode_opts
+                    .deserialize(&bak_bytes)
+                    .map_err(|e| format!("DEX decode error: {}", e))?
             }
             Err(e) => return Err(format!("DEX decode error: {}", e)),
         };
@@ -385,7 +394,9 @@ impl LiquidityPool {
             return Err("DEX snapshot checksum mismatch".to_string());
         }
 
-        bincode::deserialize(&envelope.payload).map_err(|e| format!("DEX state error: {}", e))
+        bincode_opts
+            .deserialize(&envelope.payload)
+            .map_err(|e| format!("DEX state error: {}", e))
     }
 }
 

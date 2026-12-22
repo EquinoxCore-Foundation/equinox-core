@@ -77,6 +77,7 @@ class EquinoxNetworkConfig {
 
   bool get isMainnet => network == EquinoxNetwork.mainnet;
   bool get isTestnet => network == EquinoxNetwork.testnet;
+  String get atomicUnit => isTestnet ? 'teqi' : 'eqi';
 
   String get rpcUrl {
     final custom = customRpcUrl?.trim();

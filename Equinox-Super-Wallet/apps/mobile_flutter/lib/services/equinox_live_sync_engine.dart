@@ -74,7 +74,7 @@ class EquinoxLiveSyncEngine extends ChangeNotifier with WidgetsBindingObserver {
 
   String pendingBadgeText(String symbol) {
     if (_unconfirmedIncomingAtomic <= BigInt.zero) return '';
-    return '+${EquinoxRpcService.formatAtomicToEqx(_unconfirmedIncomingAtomic)} $symbol (Confirming...)';
+    return '+${EquinoxRpcService.formatSmallOrFeeAmount(_unconfirmedIncomingAtomic, isTestnet: _network.isTestnet, coinSymbol: symbol)} (Confirming...)';
   }
 
   void _attachLifecycleObserver() {
@@ -150,7 +150,7 @@ class EquinoxLiveSyncEngine extends ChangeNotifier with WidgetsBindingObserver {
       );
     }
     if (_addressResolver != null) {
-      return _addressResolver!(config);
+      return _addressResolver(config);
     }
     if (!EqxMultiChainVault.isUnlocked) return null;
     try {

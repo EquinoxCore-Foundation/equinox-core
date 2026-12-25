@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
@@ -30,7 +31,11 @@ impl GatewaySecurityGuard {
             rate_limit_per_min: rate_limit_per_min.max(1),
             max_tracked_ips: 20_000,
             windows: Mutex::new(HashMap::new()),
-            api_keys,
+            api_keys: api_keys
+                .into_iter()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .collect(),
         }
     }
 
@@ -43,7 +48,7 @@ impl GatewaySecurityGuard {
 
     pub fn allow_request(&self, ip: IpAddr, now_ms: u64) -> bool {
         let capacity_milli = self.rate_limit_per_min.saturating_mul(1_000);
-        let mut windows = self.windows.lock().unwrap();
+        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
 
         if !windows.contains_key(&ip) && windows.len() >= self.max_tracked_ips {
             if let Some(oldest_ip) = windows
@@ -94,9 +99,11 @@ impl GatewaySecurityGuard {
             .or_else(|| raw.trim().strip_prefix("bearer "))
             .unwrap_or(raw.trim());
 
+        let provided_digest: [u8; 32] = Sha256::digest(clean.as_bytes()).into();
         let mut matched = false;
         for key in &self.api_keys {
-            if key.len() == clean.len() && bool::from(key.as_bytes().ct_eq(clean.as_bytes())) {
+            let expected_digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+            if bool::from(expected_digest.ct_eq(&provided_digest)) {
                 matched = true;
             }
         }

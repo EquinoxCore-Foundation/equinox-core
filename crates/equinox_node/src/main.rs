@@ -277,6 +277,7 @@ struct LiveNodeConfig {
     p2p_port: u16,
     rpc_host: String,
     rpc_port: u16,
+    rpc_bearer_token: Option<String>,
     miner_addr: Option<String>,
     peers_to_dial: Vec<SocketAddr>,
     data_file: PathBuf,
@@ -304,6 +305,7 @@ fn parse_live_node_args_with_env(
         p2p_port: 19333,
         rpc_host: String::from("127.0.0.1"),
         rpc_port: 18545,
+        rpc_bearer_token: crate::runtime::env_bearer_token(),
         miner_addr: None,
         peers_to_dial: Vec::new(),
         data_file: PathBuf::from("equinox_testnet_utxo.wal"),
@@ -353,6 +355,24 @@ fn parse_live_node_args_with_env(
                     .parse()
                     .map_err(|_| "Invalid --rpc-port value".to_string())?;
                 i += 1;
+            }
+            "--rpc-bearer-token" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "Missing --rpc-bearer-token value".to_string())?;
+                let clean = val.trim();
+                if !clean.is_empty() {
+                    cfg.rpc_bearer_token = Some(clean.to_string());
+                }
+                i += 1;
+            }
+            arg_eq if arg_eq.starts_with("--rpc-bearer-token=") => {
+                if let Some(val) = arg_eq.strip_prefix("--rpc-bearer-token=") {
+                    let clean = val.trim();
+                    if !clean.is_empty() {
+                        cfg.rpc_bearer_token = Some(clean.to_string());
+                    }
+                }
             }
             "--miner" => {
                 let val = args
@@ -413,6 +433,9 @@ fn run_live_node(args: &[String]) -> Result<(), String> {
     let data_file = cfg.data_file;
 
     let mut state = NodeState::bootstrap(mode, &data_file, miner_addr)?;
+    if cfg.rpc_bearer_token.is_some() {
+        state.required_api_bearer_token = cfg.rpc_bearer_token;
+    }
     let should_auto_seal = !enable_mine && auto_seal && state.is_testnet_9333();
     state.auto_sealer_enabled = should_auto_seal;
     let miner_display = state.miner_address.clone();
@@ -671,7 +694,18 @@ mod tests {
         assert!(resp.contains("200 OK"));
         assert!(resp.contains(r#""height":1"#));
         assert!(resp.contains(r#""chain_id":9333"#));
-        assert!(resp.contains("Access-Control-Allow-Origin: *"));
+        assert!(!resp.contains("Access-Control-Allow-Origin: *"));
+
+        let cors_req = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:3000\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let mut cors_stream = TcpStream::connect(rpc_addr).unwrap();
+        cors_stream.write_all(cors_req.as_bytes()).unwrap();
+        let mut cors_resp = String::new();
+        cors_stream.read_to_string(&mut cors_resp).unwrap();
+        assert!(cors_resp.contains("Access-Control-Allow-Origin: http://localhost:3000"));
 
         shutdown.store(true, Ordering::Relaxed);
         cleanup_wal(&wal);

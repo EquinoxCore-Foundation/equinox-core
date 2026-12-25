@@ -119,6 +119,11 @@ async fn main() {
         config.demo_mode = demo;
     }
 
+    if let Err(e) = config.validate_bind_policy() {
+        eprintln!("Security bind policy error: {e}");
+        std::process::exit(1);
+    }
+
     let bind_addr: SocketAddr = format!("{}:{}", config.host, config.port)
         .parse()
         .unwrap_or_else(|e| {

@@ -156,6 +156,39 @@ fn get_fixed_hex_param<const N: usize>(params: &Value, keys: &[&str]) -> Result<
         .map_err(|_| format!("Field '{}' must decode to exactly {} bytes", keys[0], N))
 }
 
+struct SignedDefiAuthParams {
+    pubkey: [u8; 32],
+    signature: [u8; 64],
+    nonce: u64,
+    expiry: u64,
+}
+
+fn extract_signed_defi_auth(params: &Value) -> Result<SignedDefiAuthParams, (i32, String)> {
+    let pubkey = get_fixed_hex_param::<32>(params, &["owner_pubkey", "public_key", "pubkey"])
+        .map_err(|e| (-32001, format!("Unauthorized: {}", e)))?;
+    let signature =
+        get_fixed_hex_param::<64>(params, &["owner_signature", "signature", "sig"])
+            .map_err(|e| (-32001, format!("Unauthorized: {}", e)))?;
+    let nonce = get_u64_param(params, &["nonce"], None).ok_or_else(|| {
+        (
+            -32001,
+            "Unauthorized: missing required u64 'nonce' for signed DeFi mutation".to_string(),
+        )
+    })?;
+    let expiry = get_u64_param(params, &["expiry", "expiry_unix"], None).ok_or_else(|| {
+        (
+            -32001,
+            "Unauthorized: missing required u64 'expiry' for signed DeFi mutation".to_string(),
+        )
+    })?;
+    Ok(SignedDefiAuthParams {
+        pubkey,
+        signature,
+        nonce,
+        expiry,
+    })
+}
+
 fn parse_fee_config_from_params(
     params: &Value,
     default_preset: FeeTierPreset,
@@ -303,15 +336,66 @@ pub fn dispatch_testnet_defi_rpc(
                 Ok(c) => c,
                 Err(e) => return err_resp(id, -32602, e),
             };
-            match st.dex.set_pool_fee_tier(&pool_id, cfg) {
-                Ok(pool) => ok_resp(
+            let auth = match extract_signed_defi_auth(params) {
+                Ok(a) => a,
+                Err((code, msg)) => return err_resp(id, code, msg),
+            };
+            let pool_owner = {
+                let Some(pool) = st.dex.pools.get(pool_id.trim()) else {
+                    return err_resp(id, -32004, format!("Pool '{}' not found", pool_id));
+                };
+                if pool.owner.trim().is_empty() {
+                    pool.builder_address.clone()
+                } else {
+                    pool.owner.clone()
+                }
+            };
+            let Ok(expected_owner_h160) = st.decode_network_address(pool_owner.trim()) else {
+                return err_resp(id, -32001, "Unauthorized: pool has no controllable owner address");
+            };
+            let actor = get_str_param(params, &["owner", "actor", "address"], None)
+                .unwrap_or_else(|| pool_owner.clone());
+            if st.decode_network_address(actor.trim()).ok() != Some(expected_owner_h160) {
+                return err_resp(
                     id,
-                    json!({
-                        "ok": true,
-                        "chain_id": chain_id,
-                        "pool": pool.to_json(mempool_len)
-                    }),
-                ),
+                    -32001,
+                    "Unauthorized: actor address does not match pool owner",
+                );
+            }
+            let payload = TestnetDexEngine::defi_set_fee_tier_payload(
+                chain_id,
+                pool_id.trim(),
+                actor.trim(),
+                cfg.base_fee_bps,
+                cfg.dynamic_enabled,
+                auth.nonce,
+                auth.expiry,
+            );
+            if let Err(e) = st.dex.verify_defi_actor_signature(
+                &expected_owner_h160,
+                &auth.pubkey,
+                &payload,
+                &auth.signature,
+                auth.nonce,
+                auth.expiry,
+                now_ts,
+            ) {
+                return err_resp(id, -32001, e);
+            }
+
+            match st.dex.set_pool_fee_tier(&pool_id, cfg) {
+                Ok(pool) => {
+                    let pool_json = pool.to_json(mempool_len);
+                    st.dex.record_defi_auth_nonce(auth.pubkey, auth.nonce);
+                    ok_resp(
+                        id,
+                        json!({
+                            "ok": true,
+                            "chain_id": chain_id,
+                            "pool": pool_json
+                        }),
+                    )
+                }
                 Err(e) => err_resp(id, -32016, e),
             }
         }
@@ -331,6 +415,19 @@ pub fn dispatch_testnet_defi_rpc(
                 )
             });
 
+            let Some(creator) =
+                get_str_param(params, &["creator", "owner", "provider", "address"], None)
+            else {
+                return err_resp(
+                    id,
+                    -32001,
+                    "Unauthorized: missing required pool 'creator' / 'owner' address",
+                );
+            };
+            let Ok(creator_h160) = st.decode_network_address(creator.trim()) else {
+                return err_resp(id, -32602, "Invalid Testnet pool creator address");
+            };
+
             let builder_address = get_str_param(params, &["builder_address"], None);
             if let Some(ref b) = builder_address {
                 if st.decode_network_address(b.trim()).is_err() {
@@ -349,34 +446,86 @@ pub fn dispatch_testnet_defi_rpc(
                 Ok(c) => c,
                 Err(e) => return err_resp(id, -32602, e),
             };
-            if let Err(e) = st.dex.create_pool(
-                &pool_id,
-                &token_a,
-                &token_b,
-                cfg,
-                builder_address,
-                founder_treasury_address,
-            ) {
-                return err_resp(id, -32016, e);
-            }
-
             let init_a =
                 get_u128_param(params, &["amount_a_atomic", "amount_a"], None).unwrap_or(0);
             let init_b =
                 get_u128_param(params, &["amount_b_atomic", "amount_b"], None).unwrap_or(0);
             if init_a > 0 || init_b > 0 {
-                let provider = get_str_param(params, &["provider"], None)
-                    .unwrap_or_else(|| st.miner_address.clone());
-                if st.decode_network_address(&provider).is_err() {
-                    st.dex.pools.remove(&pool_id);
-                    return err_resp(id, -32602, "Invalid Testnet provider address");
-                }
-                if let Some(pool) = st.dex.pools.get_mut(&pool_id) {
-                    if let Err(e) = pool.add_liquidity(&provider, init_a, init_b, None) {
-                        st.dex.pools.remove(&pool_id);
-                        return err_resp(id, -32016, e);
+                if let Some(explicit_provider) = get_str_param(params, &["provider"], None) {
+                    if st.decode_network_address(explicit_provider.trim()).ok()
+                        != Some(creator_h160)
+                    {
+                        return err_resp(
+                            id,
+                            -32001,
+                            "Unauthorized: initial liquidity provider must match pool creator",
+                        );
                     }
                 }
+            }
+
+            let auth = match extract_signed_defi_auth(params) {
+                Ok(a) => a,
+                Err((code, msg)) => return err_resp(id, code, msg),
+            };
+            let payload = TestnetDexEngine::defi_create_pool_payload(
+                chain_id,
+                &pool_id,
+                &token_a,
+                &token_b,
+                creator.trim(),
+                cfg.base_fee_bps,
+                cfg.dynamic_enabled,
+                builder_address.as_deref().unwrap_or(""),
+                founder_treasury_address.as_deref().unwrap_or(""),
+                init_a,
+                init_b,
+                auth.nonce,
+                auth.expiry,
+            );
+            if let Err(e) = st.dex.verify_defi_actor_signature(
+                &creator_h160,
+                &auth.pubkey,
+                &payload,
+                &auth.signature,
+                auth.nonce,
+                auth.expiry,
+                now_ts,
+            ) {
+                return err_resp(id, -32001, e);
+            }
+
+            if let Err(e) = st.dex.create_pool_with_owner(
+                &pool_id,
+                &token_a,
+                &token_b,
+                cfg,
+                Some(creator.trim().to_string()),
+                Some(
+                    builder_address
+                        .unwrap_or_else(|| creator.trim().to_string()),
+                ),
+                founder_treasury_address,
+            ) {
+                return err_resp(id, -32016, e);
+            }
+
+            if init_a > 0 || init_b > 0 {
+                if let Err(e) = st.execute_dex_add_liquidity(
+                    &pool_id,
+                    creator_h160,
+                    creator.trim(),
+                    init_a,
+                    init_b,
+                    None,
+                    auth.pubkey,
+                    auth.nonce,
+                ) {
+                    st.dex.pools.remove(&pool_id);
+                    return err_resp(id, -32016, e);
+                }
+            } else {
+                st.dex.record_defi_auth_nonce(auth.pubkey, auth.nonce);
             }
 
             let pool_json = st.dex.pools.get(&pool_id).unwrap().to_json(mempool_len);
@@ -435,9 +584,9 @@ pub fn dispatch_testnet_defi_rpc(
             let Some(provider) = get_str_param(params, &["provider", "address"], Some(0)) else {
                 return err_resp(id, -32602, "Missing provider address");
             };
-            if st.decode_network_address(provider.trim()).is_err() {
+            let Ok(provider_h160) = st.decode_network_address(provider.trim()) else {
                 return err_resp(id, -32602, "Invalid Testnet provider address");
-            }
+            };
             let amount_a =
                 get_u128_param(params, &["amount_a_atomic", "amount_a"], Some(1)).unwrap_or(0);
             let amount_b =
@@ -446,24 +595,59 @@ pub fn dispatch_testnet_defi_rpc(
                 .unwrap_or_else(|| "EQX_USDT".to_string());
             let lock_until = get_u64_param(params, &["lock_until_height"], None);
 
-            let Some(pool) = st.dex.pools.get_mut(pool_id.trim()) else {
-                return err_resp(id, -32004, format!("Pool '{}' not found", pool_id));
+            let auth = match extract_signed_defi_auth(params) {
+                Ok(a) => a,
+                Err((code, msg)) => return err_resp(id, code, msg),
             };
-            match pool.add_liquidity(provider.trim(), amount_a, amount_b, lock_until) {
-                Ok(minted_lp) => ok_resp(
-                    id,
-                    json!({
-                        "ok": true,
-                        "status": "LIQUIDITY_COMMITTED",
-                        "chain_id": chain_id,
-                        "pool_id": pool.pool_id,
-                        "provider": provider.trim(),
-                        "minted_lp_shares": minted_lp.to_string(),
-                        "reserve_a_atomic": pool.reserve_a.to_string(),
-                        "reserve_b_atomic": pool.reserve_b.to_string(),
-                        "total_lp_shares": pool.total_lp_shares.to_string()
-                    }),
-                ),
+            let payload = TestnetDexEngine::defi_add_liquidity_payload(
+                chain_id,
+                pool_id.trim(),
+                provider.trim(),
+                amount_a,
+                amount_b,
+                lock_until,
+                auth.nonce,
+                auth.expiry,
+            );
+            if let Err(e) = st.dex.verify_defi_actor_signature(
+                &provider_h160,
+                &auth.pubkey,
+                &payload,
+                &auth.signature,
+                auth.nonce,
+                auth.expiry,
+                now_ts,
+            ) {
+                return err_resp(id, -32001, e);
+            }
+
+            match st.execute_dex_add_liquidity(
+                &pool_id,
+                provider_h160,
+                provider.trim(),
+                amount_a,
+                amount_b,
+                lock_until,
+                auth.pubkey,
+                auth.nonce,
+            ) {
+                Ok(minted_lp) => {
+                    let pool = st.dex.pools.get(pool_id.trim()).unwrap();
+                    ok_resp(
+                        id,
+                        json!({
+                            "ok": true,
+                            "status": "LIQUIDITY_COMMITTED",
+                            "chain_id": chain_id,
+                            "pool_id": pool.pool_id,
+                            "provider": provider.trim(),
+                            "minted_lp_shares": minted_lp.to_string(),
+                            "reserve_a_atomic": pool.reserve_a.to_string(),
+                            "reserve_b_atomic": pool.reserve_b.to_string(),
+                            "total_lp_shares": pool.total_lp_shares.to_string()
+                        }),
+                    )
+                }
                 Err(e) => err_resp(id, -32016, e),
             }
         }
@@ -472,28 +656,63 @@ pub fn dispatch_testnet_defi_rpc(
             let Some(provider) = get_str_param(params, &["provider", "address"], Some(0)) else {
                 return err_resp(id, -32602, "Missing provider address");
             };
+            let Ok(provider_h160) = st.decode_network_address(provider.trim()) else {
+                return err_resp(id, -32602, "Invalid Testnet provider address");
+            };
             let lp_shares =
                 get_u128_param(params, &["lp_shares_atomic", "lp_shares"], Some(1)).unwrap_or(0);
             let pool_id = get_str_param(params, &["pool_id"], Some(2))
                 .unwrap_or_else(|| "EQX_USDT".to_string());
 
-            let Some(pool) = st.dex.pools.get_mut(pool_id.trim()) else {
-                return err_resp(id, -32004, format!("Pool '{}' not found", pool_id));
+            let auth = match extract_signed_defi_auth(params) {
+                Ok(a) => a,
+                Err((code, msg)) => return err_resp(id, code, msg),
             };
-            match pool.remove_liquidity(provider.trim(), lp_shares, tip_height) {
-                Ok((out_a, out_b)) => ok_resp(
-                    id,
-                    json!({
-                        "ok": true,
-                        "chain_id": chain_id,
-                        "pool_id": pool.pool_id,
-                        "provider": provider.trim(),
-                        "withdrawn_a_atomic": out_a.to_string(),
-                        "withdrawn_b_atomic": out_b.to_string(),
-                        "reserve_a_atomic": pool.reserve_a.to_string(),
-                        "reserve_b_atomic": pool.reserve_b.to_string()
-                    }),
-                ),
+            let payload = TestnetDexEngine::defi_remove_liquidity_payload(
+                chain_id,
+                pool_id.trim(),
+                provider.trim(),
+                lp_shares,
+                auth.nonce,
+                auth.expiry,
+            );
+            if let Err(e) = st.dex.verify_defi_actor_signature(
+                &provider_h160,
+                &auth.pubkey,
+                &payload,
+                &auth.signature,
+                auth.nonce,
+                auth.expiry,
+                now_ts,
+            ) {
+                return err_resp(id, -32001, e);
+            }
+
+            match st.execute_dex_remove_liquidity(
+                &pool_id,
+                provider_h160,
+                provider.trim(),
+                lp_shares,
+                tip_height,
+                auth.pubkey,
+                auth.nonce,
+            ) {
+                Ok((out_a, out_b)) => {
+                    let pool = st.dex.pools.get(pool_id.trim()).unwrap();
+                    ok_resp(
+                        id,
+                        json!({
+                            "ok": true,
+                            "chain_id": chain_id,
+                            "pool_id": pool.pool_id,
+                            "provider": provider.trim(),
+                            "withdrawn_a_atomic": out_a.to_string(),
+                            "withdrawn_b_atomic": out_b.to_string(),
+                            "reserve_a_atomic": pool.reserve_a.to_string(),
+                            "reserve_b_atomic": pool.reserve_b.to_string()
+                        }),
+                    )
+                }
                 Err(e) => err_resp(id, -32016, e),
             }
         }
@@ -829,11 +1048,40 @@ pub fn dispatch_testnet_defi_rpc(
                 .unwrap_or_else(|| "EQX_USDT".to_string());
             let hook_id = get_str_param(params, &["hook_id"], Some(4))
                 .unwrap_or_else(|| "standard".to_string());
-            let trader = get_str_param(params, &["trader", "address"], Some(5)).unwrap_or_default();
+            let Some(trader) = get_str_param(params, &["trader", "address"], Some(5)) else {
+                return err_resp(id, -32001, "Unauthorized: missing required trader address");
+            };
+            let Ok(trader_h160) = st.decode_network_address(trader.trim()) else {
+                return err_resp(id, -32602, "Invalid Testnet trader address");
+            };
             let fee_tier_bps = get_u64_param(params, &["fee_tier_bps", "base_fee_bps"], None);
 
-            if !trader.trim().is_empty() && st.decode_network_address(trader.trim()).is_err() {
-                return err_resp(id, -32602, "Invalid Testnet trader address");
+            let auth = match extract_signed_defi_auth(params) {
+                Ok(a) => a,
+                Err((code, msg)) => return err_resp(id, code, msg),
+            };
+            let payload = TestnetDexEngine::defi_execute_swap_payload(
+                chain_id,
+                pool_id.trim(),
+                &input_token,
+                amount_in,
+                min_out,
+                hook_id.trim(),
+                trader.trim(),
+                fee_tier_bps,
+                auth.nonce,
+                auth.expiry,
+            );
+            if let Err(e) = st.dex.verify_defi_actor_signature(
+                &trader_h160,
+                &auth.pubkey,
+                &payload,
+                &auth.signature,
+                auth.nonce,
+                auth.expiry,
+                now_ts,
+            ) {
+                return err_resp(id, -32001, e);
             }
 
             let resolved_builder = if hook_id.trim().starts_with('@') {
@@ -845,17 +1093,20 @@ pub fn dispatch_testnet_defi_rpc(
                 None
             };
 
-            match st.dex.execute_swap_with_fee_tier(
+            match st.execute_dex_swap(
                 &pool_id,
                 &input_token,
                 amount_in,
                 min_out,
-                &trader,
+                trader_h160,
+                trader.trim(),
                 &hook_id,
                 fee_tier_bps,
                 tip_height,
                 now_ts,
                 mempool_len,
+                auth.pubkey,
+                auth.nonce,
             ) {
                 Ok(sim) => {
                     let pool = st.dex.pools.get(&sim.pool_id).unwrap();
@@ -996,9 +1247,9 @@ pub fn dispatch_testnet_defi_rpc(
             let Some(creator) = get_str_param(params, &["creator", "address"], Some(2)) else {
                 return err_resp(id, -32602, "Missing launch 'creator' address");
             };
-            if st.decode_network_address(creator.trim()).is_err() {
+            let Ok(creator_h160) = st.decode_network_address(creator.trim()) else {
                 return err_resp(id, -32602, "Invalid Testnet creator address");
-            }
+            };
 
             let Some(total_supply_atomic) =
                 get_u128_param(params, &["total_supply_atomic", "total_supply"], None)
@@ -1031,17 +1282,19 @@ pub fn dispatch_testnet_defi_rpc(
             )
             .unwrap_or(hard_cap_eqx_atomic);
 
-            let start_height =
-                get_u64_param(params, &["start_height"], None).unwrap_or(tip_height);
-            let end_height = get_u64_param(params, &["end_height"], None)
-                .unwrap_or(start_height.saturating_add(100));
+            let opt_start_height = get_u64_param(params, &["start_height"], None);
+            let opt_end_height = get_u64_param(params, &["end_height"], None);
+            let opt_start_timestamp = get_u64_param(params, &["start_timestamp"], None);
+            let opt_duration_secs = get_u64_param(params, &["duration_secs"], None);
+            let opt_end_timestamp = get_u64_param(params, &["end_timestamp"], None);
 
-            let start_timestamp =
-                get_u64_param(params, &["start_timestamp"], None).unwrap_or(now_ts);
-            let duration_secs = get_u64_param(params, &["duration_secs"], None)
-                .unwrap_or(DEFAULT_AUCTION_DURATION_SECS);
-            let end_timestamp = get_u64_param(params, &["end_timestamp"], None)
-                .unwrap_or(start_timestamp.saturating_add(duration_secs));
+            let start_height = opt_start_height.unwrap_or(tip_height);
+            let end_height = opt_end_height.unwrap_or(start_height.saturating_add(100));
+
+            let start_timestamp = opt_start_timestamp.unwrap_or(now_ts);
+            let duration_secs = opt_duration_secs.unwrap_or(DEFAULT_AUCTION_DURATION_SECS);
+            let end_timestamp =
+                opt_end_timestamp.unwrap_or(start_timestamp.saturating_add(duration_secs));
 
             let decimals_u64 = get_u64_param(params, &["decimals"], None).unwrap_or(8);
             if decimals_u64 > 18 {
@@ -1064,6 +1317,52 @@ pub fn dispatch_testnet_defi_rpc(
                 get_u64_param(params, &["anti_snipe_max_bps"], None).unwrap_or(500);
             let anti_snipe_cooldown_blocks =
                 get_u64_param(params, &["anti_snipe_cooldown_blocks"], None).unwrap_or(1);
+
+            let auth = match extract_signed_defi_auth(params) {
+                Ok(a) => a,
+                Err((code, msg)) => return err_resp(id, code, msg),
+            };
+            let payload = TestnetDexEngine::defi_create_launch_payload(
+                chain_id,
+                &mode_str,
+                &quote_asset,
+                &name,
+                &symbol,
+                decimals,
+                creator.trim(),
+                total_supply_atomic,
+                sale_allocation_atomic,
+                lp_allocation_atomic,
+                soft_cap_eqx_atomic,
+                hard_cap_eqx_atomic,
+                min_contribution_atomic,
+                max_contribution_atomic,
+                initial_eqx_liquidity_atomic,
+                lp_lock_blocks,
+                vesting_lock_secs,
+                creator_fee_bps,
+                builder_fee_bps,
+                anti_snipe_max_bps,
+                anti_snipe_cooldown_blocks,
+                opt_start_height,
+                opt_end_height,
+                opt_start_timestamp,
+                opt_duration_secs,
+                opt_end_timestamp,
+                auth.nonce,
+                auth.expiry,
+            );
+            if let Err(e) = st.dex.verify_defi_actor_signature(
+                &creator_h160,
+                &auth.pubkey,
+                &payload,
+                &auth.signature,
+                auth.nonce,
+                auth.expiry,
+                now_ts,
+            ) {
+                return err_resp(id, -32001, e);
+            }
 
             let cfg = FairLaunchConfig {
                 mode,
@@ -1092,10 +1391,14 @@ pub fn dispatch_testnet_defi_rpc(
                 anti_snipe_cooldown_blocks,
             };
 
-            match st
-                .launchpad
-                .create_launch(cfg, &mut st.dex, tip_height, now_ts)
-            {
+            match st.execute_create_launch(
+                cfg,
+                creator_h160,
+                tip_height,
+                now_ts,
+                auth.pubkey,
+                auth.nonce,
+            ) {
                 Ok(campaign) => {
                     let pool_json = campaign
                         .pool_id
@@ -1125,22 +1428,48 @@ pub fn dispatch_testnet_defi_rpc(
             else {
                 return err_resp(id, -32602, "Missing contributor address");
             };
-            if st.decode_network_address(contributor.trim()).is_err() {
+            let Ok(contributor_h160) = st.decode_network_address(contributor.trim()) else {
                 return err_resp(id, -32602, "Invalid Testnet contributor address");
-            }
+            };
             let Some(amount_atomic) =
                 get_u128_param(params, &["amount_atomic", "amount"], Some(2))
             else {
                 return err_resp(id, -32602, "Missing contribution amount_atomic");
             };
 
-            match st.launchpad.contribute(
+            let auth = match extract_signed_defi_auth(params) {
+                Ok(a) => a,
+                Err((code, msg)) => return err_resp(id, code, msg),
+            };
+            let payload = TestnetDexEngine::defi_contribute_launch_payload(
+                chain_id,
+                launch_id.trim(),
+                contributor.trim(),
+                amount_atomic,
+                auth.nonce,
+                auth.expiry,
+            );
+            if let Err(e) = st.dex.verify_defi_actor_signature(
+                &contributor_h160,
+                &auth.pubkey,
+                &payload,
+                &auth.signature,
+                auth.nonce,
+                auth.expiry,
+                now_ts,
+            ) {
+                return err_resp(id, -32001, e);
+            }
+
+            match st.execute_contribute_launch(
                 &launch_id,
                 &contributor,
+                contributor_h160,
                 amount_atomic,
-                &mut st.dex,
                 tip_height,
                 now_ts,
+                auth.pubkey,
+                auth.nonce,
             ) {
                 Ok((campaign, contrib_state, auto_seeded_pool)) => {
                     let pool_json = if auto_seeded_pool {
@@ -1177,9 +1506,26 @@ pub fn dispatch_testnet_defi_rpc(
             let Some(launch_id) = get_str_param(params, &["launch_id"], Some(0)) else {
                 return err_resp(id, -32602, "Missing launch_id");
             };
-            let custom_fee = if get_str_param(params, &["tier", "fee_tier"], None).is_some()
-                || get_u64_param(params, &["base_fee_bps", "fee_bps"], None).is_some()
-            {
+            let Some(actor) = get_str_param(
+                params,
+                &["actor", "creator", "owner", "caller", "address"],
+                Some(1),
+            ) else {
+                return err_resp(
+                    id,
+                    -32001,
+                    "Unauthorized: missing signed actor/creator address for eqx_finalizeLaunch",
+                );
+            };
+            let Ok(actor_h160) = st.decode_network_address(actor.trim()) else {
+                return err_resp(id, -32602, "Invalid Testnet actor address");
+            };
+
+            let has_tier_or_fee = get_str_param(params, &["tier", "tier_name", "fee_tier"], None)
+                .is_some()
+                || get_u64_param(params, &["base_fee_bps", "fee_bps"], None).is_some();
+            let dyn_param = get_bool_param(params, &["dynamic_enabled", "dynamic"], None);
+            let custom_fee = if has_tier_or_fee {
                 match parse_fee_config_from_params(params, FeeTierPreset::HighVolatility) {
                     Ok(c) => Some(c),
                     Err(e) => return err_resp(id, -32602, e),
@@ -1188,10 +1534,49 @@ pub fn dispatch_testnet_defi_rpc(
                 None
             };
 
-            match st
-                .launchpad
-                .finalize(&launch_id, &mut st.dex, tip_height, now_ts, custom_fee)
-            {
+            let auth = match extract_signed_defi_auth(params) {
+                Ok(a) => a,
+                Err((code, msg)) => return err_resp(id, code, msg),
+            };
+            let payload = TestnetDexEngine::defi_finalize_launch_payload(
+                chain_id,
+                launch_id.trim(),
+                actor.trim(),
+                custom_fee.as_ref().map(|c| c.base_fee_bps),
+                dyn_param,
+                auth.nonce,
+                auth.expiry,
+            );
+            if let Err(e) = st.dex.verify_defi_actor_signature(
+                &actor_h160,
+                &auth.pubkey,
+                &payload,
+                &auth.signature,
+                auth.nonce,
+                auth.expiry,
+                now_ts,
+            ) {
+                return err_resp(id, -32001, e);
+            }
+
+            if let Some(campaign) = st.launchpad.launches.get(launch_id.trim()) {
+                if custom_fee.is_some() && campaign.creator != actor.trim() {
+                    return err_resp(
+                        id,
+                        -32001,
+                        "Unauthorized: only launch creator may customize fee_tier on finalize",
+                    );
+                }
+            }
+
+            match st.execute_finalize_launch(
+                &launch_id,
+                custom_fee,
+                tip_height,
+                now_ts,
+                auth.pubkey,
+                auth.nonce,
+            ) {
                 Ok(campaign) => {
                     let pool_json = campaign
                         .pool_id
@@ -1220,16 +1605,43 @@ pub fn dispatch_testnet_defi_rpc(
             else {
                 return err_resp(id, -32602, "Missing contributor address");
             };
-            if st.decode_network_address(contributor.trim()).is_err() {
+            let Ok(contributor_h160) = st.decode_network_address(contributor.trim()) else {
                 return err_resp(id, -32602, "Invalid Testnet contributor address");
+            };
+            let auth = match extract_signed_defi_auth(params) {
+                Ok(a) => a,
+                Err((code, msg)) => return err_resp(id, code, msg),
+            };
+            let payload = TestnetDexEngine::defi_claim_launch_payload(
+                chain_id,
+                launch_id.trim(),
+                contributor.trim(),
+                auth.nonce,
+                auth.expiry,
+            );
+            if let Err(e) = st.dex.verify_defi_actor_signature(
+                &contributor_h160,
+                &auth.pubkey,
+                &payload,
+                &auth.signature,
+                auth.nonce,
+                auth.expiry,
+                now_ts,
+            ) {
+                return err_resp(id, -32001, e);
             }
+
             // Security: always evaluate vesting unlock against trusted node timestamp,
             // never an attacker-supplied `current_timestamp` RPC parameter.
             let eval_ts = now_ts;
-            match st
-                .launchpad
-                .claim_tokens(&launch_id, &contributor, eval_ts)
-            {
+            match st.execute_claim_launch_tokens(
+                &launch_id,
+                &contributor,
+                contributor_h160,
+                eval_ts,
+                auth.pubkey,
+                auth.nonce,
+            ) {
                 Ok((tokens, campaign)) => ok_resp(
                     id,
                     json!({
@@ -1254,13 +1666,41 @@ pub fn dispatch_testnet_defi_rpc(
             else {
                 return err_resp(id, -32602, "Missing contributor address");
             };
-            if st.decode_network_address(contributor.trim()).is_err() {
+            let Ok(contributor_h160) = st.decode_network_address(contributor.trim()) else {
                 return err_resp(id, -32602, "Invalid Testnet contributor address");
+            };
+            let auth = match extract_signed_defi_auth(params) {
+                Ok(a) => a,
+                Err((code, msg)) => return err_resp(id, code, msg),
+            };
+            let payload = TestnetDexEngine::defi_refund_launch_payload(
+                chain_id,
+                launch_id.trim(),
+                contributor.trim(),
+                auth.nonce,
+                auth.expiry,
+            );
+            if let Err(e) = st.dex.verify_defi_actor_signature(
+                &contributor_h160,
+                &auth.pubkey,
+                &payload,
+                &auth.signature,
+                auth.nonce,
+                auth.expiry,
+                now_ts,
+            ) {
+                return err_resp(id, -32001, e);
             }
-            match st
-                .launchpad
-                .refund(&launch_id, &contributor, tip_height, now_ts)
-            {
+
+            match st.execute_refund_launch(
+                &launch_id,
+                &contributor,
+                contributor_h160,
+                tip_height,
+                now_ts,
+                auth.pubkey,
+                auth.nonce,
+            ) {
                 Ok((refunded_atomic, campaign)) => ok_resp(
                     id,
                     json!({
@@ -1283,18 +1723,48 @@ pub fn dispatch_testnet_defi_rpc(
             let Some(creator) = get_str_param(params, &["creator", "address"], Some(1)) else {
                 return err_resp(id, -32602, "Missing creator address");
             };
+            let Ok(creator_h160) = st.decode_network_address(creator.trim()) else {
+                return err_resp(id, -32602, "Invalid Testnet creator address");
+            };
+            let auth = match extract_signed_defi_auth(params) {
+                Ok(a) => a,
+                Err((code, msg)) => return err_resp(id, code, msg),
+            };
+            let payload = TestnetDexEngine::defi_cancel_launch_payload(
+                chain_id,
+                launch_id.trim(),
+                creator.trim(),
+                auth.nonce,
+                auth.expiry,
+            );
+            if let Err(e) = st.dex.verify_defi_actor_signature(
+                &creator_h160,
+                &auth.pubkey,
+                &payload,
+                &auth.signature,
+                auth.nonce,
+                auth.expiry,
+                now_ts,
+            ) {
+                return err_resp(id, -32001, e);
+            }
+
             match st
                 .launchpad
                 .cancel(&launch_id, &creator, tip_height, now_ts)
             {
-                Ok(campaign) => ok_resp(
-                    id,
-                    json!({
-                        "ok": true,
-                        "chain_id": chain_id,
-                        "launch": campaign.to_json(tip_height, now_ts, None)
-                    }),
-                ),
+                Ok(campaign) => {
+                    let resp_val = campaign.to_json(tip_height, now_ts, None);
+                    st.dex.record_defi_auth_nonce(auth.pubkey, auth.nonce);
+                    ok_resp(
+                        id,
+                        json!({
+                            "ok": true,
+                            "chain_id": chain_id,
+                            "launch": resp_val
+                        }),
+                    )
+                }
                 Err(e) => err_resp(id, -32019, e),
             }
         }
@@ -1411,7 +1881,7 @@ mod tests {
     fn call_rpc(node: &SharedNode, bc: &Arc<PeerBroadcaster>, payload: Value) -> Value {
         let body = payload.to_string();
         let (_, resp_str, _) = route_http_request(
-            "POST / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\r\n",
             body.as_bytes(),
             node,
             bc,
@@ -1424,9 +1894,191 @@ mod tests {
         encode_address_for_network(&seed.public_key_bytes(), AddressNetwork::Testnet)
     }
 
+    fn future_expiry() -> u64 {
+        now_secs() + 600
+    }
+
+    fn fund_dex_actor(node: &SharedNode, addr: &str, eqx_amt: u128, usdt_amt: u128) {
+        let mut st = node.lock().unwrap();
+        if eqx_amt > 0 {
+            st.credit_dex_token_balance("EQX", addr, eqx_amt).unwrap();
+        }
+        if usdt_amt > 0 {
+            st.credit_dex_token_balance("USDT", addr, usdt_amt).unwrap();
+        }
+    }
+
+    fn sign_execute_swap_params(
+        seed: &SecretSeed,
+        pool_id: &str,
+        input_token: &str,
+        amount_in: u128,
+        min_out: u128,
+        hook_id: &str,
+        trader: &str,
+        fee_tier_bps: Option<u64>,
+        nonce: u64,
+        expiry: u64,
+    ) -> Value {
+        let payload = TestnetDexEngine::defi_execute_swap_payload(
+            9333,
+            pool_id,
+            input_token,
+            amount_in,
+            min_out,
+            hook_id,
+            trader,
+            fee_tier_bps,
+            nonce,
+            expiry,
+        );
+        let sig = seed.sign_domain(crate::dex_hooks::DOMAIN_DEFI_AUTH_V1, &payload);
+        let mut obj = serde_json::Map::new();
+        obj.insert("pool_id".to_string(), json!(pool_id));
+        obj.insert("input_token".to_string(), json!(input_token));
+        obj.insert("amount_in_atomic".to_string(), json!(amount_in.to_string()));
+        obj.insert("min_output_atomic".to_string(), json!(min_out.to_string()));
+        obj.insert("hook_id".to_string(), json!(hook_id));
+        obj.insert("trader".to_string(), json!(trader));
+        if let Some(bps) = fee_tier_bps {
+            obj.insert("fee_tier_bps".to_string(), json!(bps));
+        }
+        obj.insert("nonce".to_string(), json!(nonce));
+        obj.insert("expiry".to_string(), json!(expiry));
+        obj.insert(
+            "owner_pubkey".to_string(),
+            json!(crate::genesis::to_hex(&seed.public_key_bytes())),
+        );
+        obj.insert(
+            "owner_signature".to_string(),
+            json!(crate::genesis::to_hex(&sig)),
+        );
+        Value::Object(obj)
+    }
+
+    fn sign_add_liquidity_params(
+        seed: &SecretSeed,
+        pool_id: &str,
+        provider: &str,
+        amount_a: u128,
+        amount_b: u128,
+        lock_until_height: Option<u64>,
+        nonce: u64,
+        expiry: u64,
+    ) -> Value {
+        let payload = TestnetDexEngine::defi_add_liquidity_payload(
+            9333,
+            pool_id,
+            provider,
+            amount_a,
+            amount_b,
+            lock_until_height,
+            nonce,
+            expiry,
+        );
+        let sig = seed.sign_domain(crate::dex_hooks::DOMAIN_DEFI_AUTH_V1, &payload);
+        let mut obj = serde_json::Map::new();
+        obj.insert("pool_id".to_string(), json!(pool_id));
+        obj.insert("provider".to_string(), json!(provider));
+        obj.insert("amount_a_atomic".to_string(), json!(amount_a.to_string()));
+        obj.insert("amount_b_atomic".to_string(), json!(amount_b.to_string()));
+        if let Some(h) = lock_until_height {
+            obj.insert("lock_until_height".to_string(), json!(h));
+        }
+        obj.insert("nonce".to_string(), json!(nonce));
+        obj.insert("expiry".to_string(), json!(expiry));
+        obj.insert(
+            "owner_pubkey".to_string(),
+            json!(crate::genesis::to_hex(&seed.public_key_bytes())),
+        );
+        obj.insert(
+            "owner_signature".to_string(),
+            json!(crate::genesis::to_hex(&sig)),
+        );
+        Value::Object(obj)
+    }
+
+    fn sign_remove_liquidity_params(
+        seed: &SecretSeed,
+        pool_id: &str,
+        provider: &str,
+        lp_shares: u128,
+        nonce: u64,
+        expiry: u64,
+    ) -> Value {
+        let payload = TestnetDexEngine::defi_remove_liquidity_payload(
+            9333,
+            pool_id,
+            provider,
+            lp_shares,
+            nonce,
+            expiry,
+        );
+        let sig = seed.sign_domain(crate::dex_hooks::DOMAIN_DEFI_AUTH_V1, &payload);
+        json!({
+            "pool_id": pool_id,
+            "provider": provider,
+            "lp_shares_atomic": lp_shares.to_string(),
+            "nonce": nonce,
+            "expiry": expiry,
+            "owner_pubkey": crate::genesis::to_hex(&seed.public_key_bytes()),
+            "owner_signature": crate::genesis::to_hex(&sig)
+        })
+    }
+
+    fn sign_set_fee_tier_params(
+        seed: &SecretSeed,
+        pool_id: &str,
+        actor: &str,
+        tier: Option<&str>,
+        base_fee_bps: u64,
+        dynamic_enabled: bool,
+        nonce: u64,
+        expiry: u64,
+    ) -> Value {
+        let payload = TestnetDexEngine::defi_set_fee_tier_payload(
+            9333,
+            pool_id,
+            actor,
+            base_fee_bps,
+            dynamic_enabled,
+            nonce,
+            expiry,
+        );
+        let sig = seed.sign_domain(crate::dex_hooks::DOMAIN_DEFI_AUTH_V1, &payload);
+        let mut obj = serde_json::Map::new();
+        obj.insert("pool_id".to_string(), json!(pool_id));
+        obj.insert("owner".to_string(), json!(actor));
+        if let Some(t) = tier {
+            obj.insert("tier".to_string(), json!(t));
+        } else {
+            obj.insert("base_fee_bps".to_string(), json!(base_fee_bps));
+        }
+        obj.insert("dynamic_enabled".to_string(), json!(dynamic_enabled));
+        obj.insert("nonce".to_string(), json!(nonce));
+        obj.insert("expiry".to_string(), json!(expiry));
+        obj.insert(
+            "owner_pubkey".to_string(),
+            json!(crate::genesis::to_hex(&seed.public_key_bytes())),
+        );
+        obj.insert(
+            "owner_signature".to_string(),
+            json!(crate::genesis::to_hex(&sig)),
+        );
+        Value::Object(obj)
+    }
+
     #[test]
     fn test_dynamic_fee_tiers_3_30_90_three_way_split_and_5pct_circuit_breaker() {
         let (node, bc, wal) = test_node("fee_tiers_split");
+        let owner_seed = SecretSeed::generate();
+        let owner_addr =
+            encode_address_for_network(&owner_seed.public_key_bytes(), AddressNetwork::Testnet);
+        {
+            let mut st = node.lock().unwrap();
+            st.dex.pools.get_mut("EQX_USDT").unwrap().owner = owner_addr.clone();
+        }
+        let expiry = future_expiry();
 
         // 1. Verify the 3 supported tiers (3, 30, 90 bps) & 3-way split metadata
         let tiers = call_rpc(
@@ -1461,7 +2113,10 @@ mod tests {
         assert!(bad_tier["error"].is_object());
 
         // 3. Execute swap at standard 30 bps and verify exact 50% / 33.33% / 16.67% 3-way split
-        let trader = testnet_addr();
+        let trader_seed = SecretSeed::generate();
+        let trader =
+            encode_address_for_network(&trader_seed.public_key_bytes(), AddressNetwork::Testnet);
+        fund_dex_actor(&node, &trader, 20_000 * ATOMIC_UNITS_PER_EQX, 0);
         let amt_in = 1_000 * ATOMIC_UNITS_PER_EQX;
         let swap_res = call_rpc(
             &node,
@@ -1469,14 +2124,7 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_executeSwap",
-                "params":{
-                    "pool_id":"EQX_USDT",
-                    "input_token":"EQX",
-                    "amount_in_atomic": amt_in.to_string(),
-                    "min_output_atomic": 1,
-                    "hook_id": "standard",
-                    "trader": trader
-                },
+                "params": sign_execute_swap_params(&trader_seed, "EQX_USDT", "EQX", amt_in, 1, "standard", &trader, None, 1, expiry),
                 "id":3
             }),
         );
@@ -1514,14 +2162,7 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_executeSwap",
-                "params":{
-                    "pool_id":"EQX_USDT",
-                    "input_token":"EQX",
-                    "amount_in_atomic": (15_000 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "min_output_atomic": 1,
-                    "hook_id": "standard",
-                    "trader": trader
-                },
+                "params": sign_execute_swap_params(&trader_seed, "EQX_USDT", "EQX", 15_000 * ATOMIC_UNITS_PER_EQX, 1, "standard", &trader, None, 2, expiry),
                 "id":4
             }),
         );
@@ -1538,7 +2179,7 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_setPoolFeeTier",
-                "params":{"pool_id":"EQX_USDT","tier":"stable","dynamic_enabled":false},
+                "params": sign_set_fee_tier_params(&owner_seed, "EQX_USDT", &owner_addr, Some("stable"), 3, false, 1, expiry),
                 "id":5
             }),
         );
@@ -1552,7 +2193,7 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_setPoolFeeTier",
-                "params":{"pool_id":"EQX_USDT","base_fee_bps":90,"dynamic_enabled":true},
+                "params": sign_set_fee_tier_params(&owner_seed, "EQX_USDT", &owner_addr, None, 90, true, 2, expiry),
                 "id":6
             }),
         );
@@ -1587,11 +2228,21 @@ mod tests {
     #[test]
     fn test_programmable_swap_hooks_builtin_custom_and_liquidity_rpcs() {
         let (node, bc, wal) = test_node("swap_hooks");
-        let trader = testnet_addr();
+        let trader_seed = SecretSeed::generate();
+        let trader =
+            encode_address_for_network(&trader_seed.public_key_bytes(), AddressNetwork::Testnet);
         let lp_provider_seed = SecretSeed::generate();
         let lp_provider = encode_address_for_network(
             &lp_provider_seed.public_key_bytes(),
             AddressNetwork::Testnet,
+        );
+        let expiry = future_expiry();
+        fund_dex_actor(&node, &trader, 2_000 * ATOMIC_UNITS_PER_EQX, 0);
+        fund_dex_actor(
+            &node,
+            &lp_provider,
+            2_000 * ATOMIC_UNITS_PER_EQX,
+            1_000 * ATOMIC_UNITS_PER_EQX,
         );
 
         // 1. Test "anti_whale_2pct" hook: blocks trade with > 2% price impact, allows <= 2%
@@ -1623,14 +2274,7 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_executeSwap",
-                "params":{
-                    "pool_id":"EQX_USDT",
-                    "input_token":"EQX",
-                    "amount_in_atomic": (500 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "min_output_atomic": 1,
-                    "hook_id":"anti_whale_2pct",
-                    "trader": trader
-                },
+                "params": sign_execute_swap_params(&trader_seed, "EQX_USDT", "EQX", 500 * ATOMIC_UNITS_PER_EQX, 1, "anti_whale_2pct", &trader, None, 1, expiry),
                 "id":2
             }),
         );
@@ -1644,14 +2288,7 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_executeSwap",
-                "params":{
-                    "pool_id":"EQX_USDT",
-                    "input_token":"EQX",
-                    "amount_in_atomic": (50 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "min_output_atomic": 1,
-                    "hook_id":"auto_dca",
-                    "trader": trader
-                },
+                "params": sign_execute_swap_params(&trader_seed, "EQX_USDT", "EQX", 50 * ATOMIC_UNITS_PER_EQX, 1, "auto_dca", &trader, None, 2, expiry),
                 "id":3
             }),
         );
@@ -1702,14 +2339,7 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_executeSwap",
-                "params":{
-                    "pool_id":"EQX_USDT",
-                    "input_token":"EQX",
-                    "amount_in_atomic": (100 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "min_output_atomic": 1,
-                    "hook_id":"@builder.eqx",
-                    "trader": trader
-                },
+                "params": sign_execute_swap_params(&trader_seed, "EQX_USDT", "EQX", 100 * ATOMIC_UNITS_PER_EQX, 1, "@builder.eqx", &trader, None, 3, expiry),
                 "id":5
             }),
         );
@@ -1731,12 +2361,7 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_addLiquidity",
-                "params":{
-                    "pool_id":"EQX_USDT",
-                    "provider": lp_provider,
-                    "amount_a_atomic": (1_000 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "amount_b_atomic": (500 * ATOMIC_UNITS_PER_EQX).to_string()
-                },
+                "params": sign_add_liquidity_params(&lp_provider_seed, "EQX_USDT", &lp_provider, 1_000 * ATOMIC_UNITS_PER_EQX, 500 * ATOMIC_UNITS_PER_EQX, None, 1, expiry),
                 "id":6
             }),
         );
@@ -1745,6 +2370,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
+        let minted_u128: u128 = minted_shares.parse().unwrap();
 
         // Verify eqx_getPoolInfo and eqx_listPools report provider LP balance when queried
         let pool_info_lp = call_rpc(
@@ -1766,11 +2392,7 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_removeLiquidity",
-                "params":{
-                    "pool_id":"EQX_USDT",
-                    "provider": lp_provider,
-                    "lp_shares_atomic": minted_shares
-                },
+                "params": sign_remove_liquidity_params(&lp_provider_seed, "EQX_USDT", &lp_provider, minted_u128, 2, expiry),
                 "id":7
             }),
         );
@@ -1779,12 +2401,153 @@ mod tests {
         cleanup(&wal);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn sign_create_launch_params(
+        seed: &SecretSeed,
+        mode: &str,
+        quote_asset: &str,
+        name: &str,
+        symbol: &str,
+        creator: &str,
+        total_supply_atomic: u128,
+        sale_allocation_atomic: u128,
+        lp_allocation_atomic: u128,
+        soft_cap_eqx_atomic: u128,
+        hard_cap_eqx_atomic: u128,
+        min_contribution_atomic: u128,
+        max_contribution_atomic: u128,
+        initial_eqx_liquidity_atomic: u128,
+        lp_lock_blocks: u64,
+        vesting_lock_secs: u64,
+        creator_fee_bps: u64,
+        builder_fee_bps: u64,
+        duration_secs: Option<u64>,
+        nonce: u64,
+        expiry: u64,
+    ) -> Value {
+        let payload = TestnetDexEngine::defi_create_launch_payload(
+            9333,
+            mode,
+            quote_asset,
+            name,
+            symbol,
+            8,
+            creator,
+            total_supply_atomic,
+            sale_allocation_atomic,
+            lp_allocation_atomic,
+            soft_cap_eqx_atomic,
+            hard_cap_eqx_atomic,
+            min_contribution_atomic,
+            max_contribution_atomic,
+            initial_eqx_liquidity_atomic,
+            lp_lock_blocks,
+            vesting_lock_secs,
+            creator_fee_bps,
+            builder_fee_bps,
+            500,
+            1,
+            None,
+            None,
+            None,
+            duration_secs,
+            None,
+            nonce,
+            expiry,
+        );
+        let sig = seed.sign_domain(crate::dex_hooks::DOMAIN_DEFI_AUTH_V1, &payload);
+        let mut obj = serde_json::Map::new();
+        obj.insert("mode".to_string(), json!(mode));
+        obj.insert("quote_asset".to_string(), json!(quote_asset));
+        obj.insert("name".to_string(), json!(name));
+        obj.insert("symbol".to_string(), json!(symbol));
+        obj.insert("creator".to_string(), json!(creator));
+        obj.insert("total_supply_atomic".to_string(), json!(total_supply_atomic.to_string()));
+        obj.insert("sale_allocation_atomic".to_string(), json!(sale_allocation_atomic.to_string()));
+        obj.insert("lp_allocation_atomic".to_string(), json!(lp_allocation_atomic.to_string()));
+        obj.insert("soft_cap_eqx_atomic".to_string(), json!(soft_cap_eqx_atomic.to_string()));
+        obj.insert("hard_cap_eqx_atomic".to_string(), json!(hard_cap_eqx_atomic.to_string()));
+        obj.insert("min_contribution_atomic".to_string(), json!(min_contribution_atomic.to_string()));
+        obj.insert("max_buy_cap_atomic".to_string(), json!(max_contribution_atomic.to_string()));
+        obj.insert("initial_eqx_liquidity_atomic".to_string(), json!(initial_eqx_liquidity_atomic.to_string()));
+        obj.insert("lp_lock_blocks".to_string(), json!(lp_lock_blocks));
+        obj.insert("vesting_lock_secs".to_string(), json!(vesting_lock_secs));
+        obj.insert("creator_fee_bps".to_string(), json!(creator_fee_bps));
+        obj.insert("builder_fee_bps".to_string(), json!(builder_fee_bps));
+        if let Some(d) = duration_secs {
+            obj.insert("duration_secs".to_string(), json!(d));
+        }
+        obj.insert("nonce".to_string(), json!(nonce));
+        obj.insert("expiry".to_string(), json!(expiry));
+        obj.insert("owner_pubkey".to_string(), json!(crate::genesis::to_hex(&seed.public_key_bytes())));
+        obj.insert("owner_signature".to_string(), json!(crate::genesis::to_hex(&sig)));
+        Value::Object(obj)
+    }
+
+    fn sign_contribute_launch_params(
+        seed: &SecretSeed,
+        launch_id: &str,
+        contributor: &str,
+        amount_atomic: u128,
+        nonce: u64,
+        expiry: u64,
+    ) -> Value {
+        let payload = TestnetDexEngine::defi_contribute_launch_payload(
+            9333,
+            launch_id,
+            contributor,
+            amount_atomic,
+            nonce,
+            expiry,
+        );
+        let sig = seed.sign_domain(crate::dex_hooks::DOMAIN_DEFI_AUTH_V1, &payload);
+        json!({
+            "launch_id": launch_id,
+            "contributor": contributor,
+            "amount_atomic": amount_atomic.to_string(),
+            "nonce": nonce,
+            "expiry": expiry,
+            "owner_pubkey": crate::genesis::to_hex(&seed.public_key_bytes()),
+            "owner_signature": crate::genesis::to_hex(&sig),
+        })
+    }
+
+    fn sign_claim_launch_params(
+        seed: &SecretSeed,
+        launch_id: &str,
+        contributor: &str,
+        nonce: u64,
+        expiry: u64,
+    ) -> Value {
+        let payload =
+            TestnetDexEngine::defi_claim_launch_payload(9333, launch_id, contributor, nonce, expiry);
+        let sig = seed.sign_domain(crate::dex_hooks::DOMAIN_DEFI_AUTH_V1, &payload);
+        json!({
+            "launch_id": launch_id,
+            "contributor": contributor,
+            "nonce": nonce,
+            "expiry": expiry,
+            "owner_pubkey": crate::genesis::to_hex(&seed.public_key_bytes()),
+            "owner_signature": crate::genesis::to_hex(&sig),
+        })
+    }
+
     #[test]
     fn test_fair_launchpad_custom_auction_30d_vesting_and_instant_community() {
         let (node, bc, wal) = test_node("launchpad_modes");
-        let creator = testnet_addr();
-        let alice = testnet_addr();
-        let bob = testnet_addr();
+        let creator_seed = SecretSeed::generate();
+        let creator =
+            encode_address_for_network(&creator_seed.public_key_bytes(), AddressNetwork::Testnet);
+        let alice_seed = SecretSeed::generate();
+        let alice =
+            encode_address_for_network(&alice_seed.public_key_bytes(), AddressNetwork::Testnet);
+        let bob_seed = SecretSeed::generate();
+        let bob =
+            encode_address_for_network(&bob_seed.public_key_bytes(), AddressNetwork::Testnet);
+        fund_dex_actor(&node, &creator, 1_000 * ATOMIC_UNITS_PER_EQX, 0);
+        fund_dex_actor(&node, &alice, 1_000 * ATOMIC_UNITS_PER_EQX, 0);
+        fund_dex_actor(&node, &bob, 1_000 * ATOMIC_UNITS_PER_EQX, 0);
+        let expiry = future_expiry();
 
         // 1. Mode A: custom_fair_auction with wallet max_buy_cap & 30-day vesting lock
         let auction = call_rpc(
@@ -1793,21 +2556,29 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_createLaunch",
-                "params":{
-                    "mode":"custom_fair_auction",
-                    "name":"Equinox AI Auction",
-                    "symbol":"EQAI",
-                    "creator": creator,
-                    "total_supply_atomic": (1_000_000 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "sale_allocation_atomic": (700_000 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "lp_allocation_atomic": (300_000 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "soft_cap_eqx_atomic": (100 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "hard_cap_eqx_atomic": (300 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "min_contribution_atomic": (10 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "max_buy_cap_atomic": (200 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "duration_secs": 3600,
-                    "lp_lock_blocks": 250
-                },
+                "params": sign_create_launch_params(
+                    &creator_seed,
+                    "custom_fair_auction",
+                    "tEQX",
+                    "Equinox AI Auction",
+                    "EQAI",
+                    &creator,
+                    1_000_000 * ATOMIC_UNITS_PER_EQX,
+                    700_000 * ATOMIC_UNITS_PER_EQX,
+                    300_000 * ATOMIC_UNITS_PER_EQX,
+                    100 * ATOMIC_UNITS_PER_EQX,
+                    300 * ATOMIC_UNITS_PER_EQX,
+                    10 * ATOMIC_UNITS_PER_EQX,
+                    200 * ATOMIC_UNITS_PER_EQX,
+                    0,
+                    250,
+                    VESTING_LOCK_30_DAYS_SECS,
+                    0,
+                    0,
+                    Some(3600),
+                    1,
+                    expiry,
+                ),
                 "id":1
             }),
         );
@@ -1829,7 +2600,14 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_buyLaunch",
-                "params":{"launch_id": lid_auction, "contributor": alice, "amount_atomic": (250 * ATOMIC_UNITS_PER_EQX).to_string()},
+                "params": sign_contribute_launch_params(
+                    &alice_seed,
+                    &lid_auction,
+                    &alice,
+                    250 * ATOMIC_UNITS_PER_EQX,
+                    1,
+                    expiry,
+                ),
                 "id":2
             }),
         );
@@ -1842,7 +2620,14 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_contributeLaunch",
-                "params":{"launch_id": lid_auction, "contributor": alice, "amount_atomic": (200 * ATOMIC_UNITS_PER_EQX).to_string()},
+                "params": sign_contribute_launch_params(
+                    &alice_seed,
+                    &lid_auction,
+                    &alice,
+                    200 * ATOMIC_UNITS_PER_EQX,
+                    2,
+                    expiry,
+                ),
                 "id":3
             }),
         );
@@ -1855,7 +2640,14 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_contributeLaunch",
-                "params":{"launch_id": lid_auction, "contributor": bob, "amount_atomic": (100 * ATOMIC_UNITS_PER_EQX).to_string()},
+                "params": sign_contribute_launch_params(
+                    &bob_seed,
+                    &lid_auction,
+                    &bob,
+                    100 * ATOMIC_UNITS_PER_EQX,
+                    1,
+                    expiry,
+                ),
                 "id":4
             }),
         );
@@ -1881,7 +2673,7 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_claimLaunchTokens",
-                "params":{"launch_id": lid_auction, "contributor": bob},
+                "params": sign_claim_launch_params(&bob_seed, &lid_auction, &bob, 2, expiry),
                 "id":6
             }),
         );
@@ -1892,13 +2684,15 @@ mod tests {
             .contains("30-day vesting lock"));
 
         // Spoofing `current_timestamp` over RPC must NOT bypass the 30-day vesting lock.
+        let mut spoofed_params = sign_claim_launch_params(&bob_seed, &lid_auction, &bob, 3, expiry);
+        spoofed_params["current_timestamp"] = json!(unlock_ts);
         let spoofed_claim = call_rpc(
             &node,
             &bc,
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_claimLaunchTokens",
-                "params":{"launch_id": lid_auction, "contributor": bob, "current_timestamp": unlock_ts},
+                "params": spoofed_params,
                 "id":7
             }),
         );
@@ -1924,18 +2718,29 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_createLaunch",
-                "params":{
-                    "mode":"instant_community",
-                    "name":"Equinox Meme",
-                    "symbol":"EQMX",
-                    "creator": creator,
-                    "total_supply_atomic": (1_000_000 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "lp_allocation_atomic": (1_000_000 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "initial_eqx_liquidity_atomic": (500 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "creator_fee_bps": 50,
-                    "builder_fee_bps": 25,
-                    "lp_lock_blocks": 500
-                },
+                "params": sign_create_launch_params(
+                    &creator_seed,
+                    "instant_community",
+                    "tEQX",
+                    "Equinox Meme",
+                    "EQMX",
+                    &creator,
+                    1_000_000 * ATOMIC_UNITS_PER_EQX,
+                    0,
+                    1_000_000 * ATOMIC_UNITS_PER_EQX,
+                    0,
+                    0,
+                    1,
+                    0,
+                    500 * ATOMIC_UNITS_PER_EQX,
+                    500,
+                    VESTING_LOCK_30_DAYS_SECS,
+                    50,
+                    25,
+                    None,
+                    2,
+                    expiry,
+                ),
                 "id":8
             }),
         );
@@ -1965,10 +2770,18 @@ mod tests {
             }),
         );
         assert!(locked_withdraw["error"].is_object());
-        assert!(locked_withdraw["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("locked until block"));
+        {
+            let mut st = node.lock().unwrap();
+            let tip_h = st.storage.tip_height();
+            let err_msg = st
+                .dex
+                .pools
+                .get_mut("EQMX_EQX")
+                .unwrap()
+                .remove_liquidity(&lock_holder, 1000, tip_h)
+                .unwrap_err();
+            assert!(err_msg.contains("locked until block"));
+        }
 
         // 3. Query launch info via eqx_getLaunchInfo and list all launches via eqx_getLaunches
         let lid_instant = instant["result"]["launch"]["launch_id"]
@@ -1988,28 +2801,39 @@ mod tests {
         assert_eq!(info["result"]["launch"]["symbol"], "EQMX");
 
         // Also create an active tUSDT-denominated launch to verify eqx_getLaunches aggregates both running & completed
-        call_rpc(
+        let eqst_res = call_rpc(
             &node,
             &bc,
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_createLaunch",
-                "params":{
-                    "mode":"custom_fair_auction",
-                    "quote_asset":"tUSDT",
-                    "name":"Equinox Stable Launch",
-                    "symbol":"EQST",
-                    "creator": creator,
-                    "total_supply_atomic": (500_000 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "sale_allocation_atomic": (350_000 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "lp_allocation_atomic": (150_000 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "soft_cap_eqx_atomic": (100 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "hard_cap_eqx_atomic": (400 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "max_buy_cap_atomic": (200 * ATOMIC_UNITS_PER_EQX).to_string()
-                },
+                "params": sign_create_launch_params(
+                    &creator_seed,
+                    "custom_fair_auction",
+                    "tUSDT",
+                    "Equinox Stable Launch",
+                    "EQST",
+                    &creator,
+                    500_000 * ATOMIC_UNITS_PER_EQX,
+                    350_000 * ATOMIC_UNITS_PER_EQX,
+                    150_000 * ATOMIC_UNITS_PER_EQX,
+                    100 * ATOMIC_UNITS_PER_EQX,
+                    400 * ATOMIC_UNITS_PER_EQX,
+                    1,
+                    200 * ATOMIC_UNITS_PER_EQX,
+                    0,
+                    MIN_LP_LOCK_BLOCKS,
+                    VESTING_LOCK_30_DAYS_SECS,
+                    0,
+                    0,
+                    None,
+                    3,
+                    expiry,
+                ),
                 "id":11
             }),
         );
+        assert_eq!(eqst_res["result"]["ok"], true);
         let launches_list = call_rpc(
             &node,
             &bc,
@@ -2077,8 +2901,11 @@ mod tests {
         let creator =
             encode_address_for_network(&creator_seed.public_key_bytes(), AddressNetwork::Testnet);
         let attacker_seed = SecretSeed::generate();
+        let trader_seed = SecretSeed::generate();
         let trader =
-            encode_address_for_network(&SecretSeed::generate().public_key_bytes(), AddressNetwork::Testnet);
+            encode_address_for_network(&trader_seed.public_key_bytes(), AddressNetwork::Testnet);
+        fund_dex_actor(&node, &trader, 100 * ATOMIC_UNITS_PER_EQX, 0);
+        let expiry = future_expiry();
 
         // 1. eqx_createLaunch rejects decimals > 18 (prevents u8 truncation wrap).
         let bad_dec = call_rpc(
@@ -2109,14 +2936,7 @@ mod tests {
             json!({
                 "jsonrpc":"2.0",
                 "method":"eqx_executeSwap",
-                "params":{
-                    "input_token":"EQX",
-                    "amount_in_atomic": (10 * ATOMIC_UNITS_PER_EQX).to_string(),
-                    "min_output_atomic": "1",
-                    "pool_id":"EQX_USDT",
-                    "fee_tier_bps": 3,
-                    "trader": trader
-                },
+                "params": sign_execute_swap_params(&trader_seed, "EQX_USDT", "EQX", 10 * ATOMIC_UNITS_PER_EQX, 1, "standard", &trader, Some(3), 1, expiry),
                 "id":2
             }),
         );
@@ -2775,5 +3595,835 @@ mod tests {
         }
 
         cleanup(&wal);
+    }
+
+    #[test]
+    fn test_issue_19_unsigned_defi_rpcs_and_cross_user_lp_burn_rejected() {
+        let (node, bc, wal) = test_node("issue19_unauth");
+        let victim_seed = SecretSeed::generate();
+        let victim =
+            encode_address_for_network(&victim_seed.public_key_bytes(), AddressNetwork::Testnet);
+        let attacker_seed = SecretSeed::generate();
+        let attacker = encode_address_for_network(
+            &attacker_seed.public_key_bytes(),
+            AddressNetwork::Testnet,
+        );
+        let expiry = future_expiry();
+
+        fund_dex_actor(
+            &node,
+            &victim,
+            2_000 * ATOMIC_UNITS_PER_EQX,
+            1_000 * ATOMIC_UNITS_PER_EQX,
+        );
+        fund_dex_actor(
+            &node,
+            &attacker,
+            2_000 * ATOMIC_UNITS_PER_EQX,
+            1_000 * ATOMIC_UNITS_PER_EQX,
+        );
+
+        // Seed victim's legitimate signed LP position
+        let victim_add = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_addLiquidity",
+                "params": sign_add_liquidity_params(&victim_seed, "EQX_USDT", &victim, 500 * ATOMIC_UNITS_PER_EQX, 250 * ATOMIC_UNITS_PER_EQX, None, 1, expiry),
+                "id":1
+            }),
+        );
+        assert_eq!(victim_add["result"]["ok"], true);
+        let victim_shares: u128 = victim_add["result"]["minted_lp_shares"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(victim_shares > 0);
+
+        let (res_a_snap, res_b_snap, total_shares_snap) = {
+            let st = node.lock().unwrap();
+            let p = st.dex.pools.get("EQX_USDT").unwrap();
+            (p.reserve_a, p.reserve_b, p.total_lp_shares)
+        };
+
+        // 1. PoC: ADD_LIQUIDITY_UNSIGNED (eqx_addLiquidity & eqx_pushDexLiquidity)
+        for method in ["eqx_addLiquidity", "eqx_pushDexLiquidity"] {
+            let resp = call_rpc(
+                &node,
+                &bc,
+                json!({
+                    "jsonrpc":"2.0",
+                    "method": method,
+                    "params":{
+                        "pool_id":"EQX_USDT",
+                        "provider": attacker,
+                        "amount_a_atomic": (100 * ATOMIC_UNITS_PER_EQX).to_string(),
+                        "amount_b_atomic": (50 * ATOMIC_UNITS_PER_EQX).to_string()
+                    },
+                    "id":2
+                }),
+            );
+            assert!(
+                resp["error"].is_object(),
+                "{} must reject unsigned calls",
+                method
+            );
+        }
+
+        // 2. PoC: REMOVE_VICTIM_LP_UNSIGNED
+        let rm_unsigned = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_removeLiquidity",
+                "params":{
+                    "pool_id":"EQX_USDT",
+                    "provider": victim,
+                    "lp_shares_atomic": victim_shares.to_string()
+                },
+                "id":3
+            }),
+        );
+        assert!(rm_unsigned["error"].is_object());
+
+        // 3. PoC: Cross-user LP burn (attacker signs with attacker's key trying to burn victim's LP)
+        let cross_burn_payload = TestnetDexEngine::defi_remove_liquidity_payload(
+            9333,
+            "EQX_USDT",
+            &victim,
+            victim_shares,
+            1,
+            expiry,
+        );
+        let cross_burn_sig =
+            attacker_seed.sign_domain(crate::dex_hooks::DOMAIN_DEFI_AUTH_V1, &cross_burn_payload);
+        let cross_burn = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_removeLiquidity",
+                "params":{
+                    "pool_id":"EQX_USDT",
+                    "provider": victim,
+                    "lp_shares_atomic": victim_shares.to_string(),
+                    "nonce": 1,
+                    "expiry": expiry,
+                    "owner_pubkey": crate::genesis::to_hex(&attacker_seed.public_key_bytes()),
+                    "owner_signature": crate::genesis::to_hex(&cross_burn_sig)
+                },
+                "id":4
+            }),
+        );
+        assert!(cross_burn["error"].is_object());
+
+        // 3b. Cross-user LP burn with victim's pubkey + attacker's signature must also fail
+        let forged_pk_burn = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_removeLiquidity",
+                "params":{
+                    "pool_id":"EQX_USDT",
+                    "provider": victim,
+                    "lp_shares_atomic": victim_shares.to_string(),
+                    "nonce": 1,
+                    "expiry": expiry,
+                    "owner_pubkey": crate::genesis::to_hex(&victim_seed.public_key_bytes()),
+                    "owner_signature": crate::genesis::to_hex(&cross_burn_sig)
+                },
+                "id":5
+            }),
+        );
+        assert!(forged_pk_burn["error"].is_object());
+
+        // 4. PoC: EXECUTE_SWAP_UNSIGNED (eqx_executeSwap & eqx_executeRouterSwap)
+        for method in ["eqx_executeSwap", "eqx_executeRouterSwap"] {
+            let swap_unsigned = call_rpc(
+                &node,
+                &bc,
+                json!({
+                    "jsonrpc":"2.0",
+                    "method": method,
+                    "params":{
+                        "pool_id":"EQX_USDT",
+                        "input_token":"EQX",
+                        "amount_in_atomic": (10 * ATOMIC_UNITS_PER_EQX).to_string(),
+                        "min_output_atomic": "1",
+                        "trader": attacker
+                    },
+                    "id":6
+                }),
+            );
+            assert!(
+                swap_unsigned["error"].is_object(),
+                "{} must reject unsigned calls",
+                method
+            );
+        }
+
+        // 5. PoC: Unsigned eqx_createPool and unsigned/unauthorized eqx_setPoolFeeTier
+        let unsigned_pool = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_createPool",
+                "params":{
+                    "token_a":"EQX",
+                    "token_b":"GOLD",
+                    "creator": attacker,
+                    "tier":"standard"
+                },
+                "id":7
+            }),
+        );
+        assert!(unsigned_pool["error"].is_object());
+
+        // Signed createPool by victim succeeds
+        let create_payload = TestnetDexEngine::defi_create_pool_payload(
+            9333,
+            "EQX_GOLD",
+            "EQX",
+            "GOLD",
+            &victim,
+            30,
+            true,
+            "",
+            "",
+            0,
+            0,
+            2,
+            expiry,
+        );
+        let create_sig =
+            victim_seed.sign_domain(crate::dex_hooks::DOMAIN_DEFI_AUTH_V1, &create_payload);
+        let signed_pool = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_createPool",
+                "params":{
+                    "pool_id":"EQX_GOLD",
+                    "token_a":"EQX",
+                    "token_b":"GOLD",
+                    "creator": victim,
+                    "tier":"standard",
+                    "nonce": 2,
+                    "expiry": expiry,
+                    "owner_pubkey": crate::genesis::to_hex(&victim_seed.public_key_bytes()),
+                    "owner_signature": crate::genesis::to_hex(&create_sig)
+                },
+                "id":8
+            }),
+        );
+        assert_eq!(signed_pool["result"]["ok"], true);
+
+        // Attacker trying to change fee tier on victim's pool must fail
+        let rogue_fee_tier = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_setPoolFeeTier",
+                "params": sign_set_fee_tier_params(&attacker_seed, "EQX_GOLD", &attacker, Some("high_volatility"), 90, false, 1, expiry),
+                "id":9
+            }),
+        );
+        assert!(rogue_fee_tier["error"].is_object());
+
+        // 6. Replay and Expired signature rejection
+        let replay_add = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_addLiquidity",
+                "params": sign_add_liquidity_params(&victim_seed, "EQX_USDT", &victim, 100 * ATOMIC_UNITS_PER_EQX, 50 * ATOMIC_UNITS_PER_EQX, None, 1, expiry),
+                "id":10
+            }),
+        );
+        assert!(replay_add["error"].is_object(), "Nonce replay must fail");
+
+        let expired_swap = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_executeSwap",
+                "params": sign_execute_swap_params(&victim_seed, "EQX_USDT", "EQX", 10 * ATOMIC_UNITS_PER_EQX, 1, "standard", &victim, None, 99, 1),
+                "id":11
+            }),
+        );
+        assert!(expired_swap["error"].is_object(), "Expired signature must fail");
+
+        // Verify victim's LP shares & pool reserves are 100% untouched by all attacks
+        {
+            let st = node.lock().unwrap();
+            let p = st.dex.pools.get("EQX_USDT").unwrap();
+            assert_eq!(p.reserve_a, res_a_snap);
+            assert_eq!(p.reserve_b, res_b_snap);
+            assert_eq!(p.total_lp_shares, total_shares_snap);
+            assert_eq!(p.lp_balances.get(&victim).copied(), Some(victim_shares));
+            assert_eq!(p.lp_balances.get(&attacker).copied(), None);
+        }
+
+        cleanup(&wal);
+    }
+
+    #[test]
+    fn test_issue_19_atomic_balance_reserve_mutation_and_insufficient_balance_rollback() {
+        let (node, bc, wal) = test_node("issue19_atomic");
+        let alice_seed = SecretSeed::generate();
+        let alice =
+            encode_address_for_network(&alice_seed.public_key_bytes(), AddressNetwork::Testnet);
+        let alice_h160 = {
+            let st = node.lock().unwrap();
+            st.decode_network_address(&alice).unwrap()
+        };
+        let expiry = future_expiry();
+
+        // Give Alice 100 EQX and 0 USDT initially
+        fund_dex_actor(&node, &alice, 100 * ATOMIC_UNITS_PER_EQX, 0);
+
+        let (res_a0, res_b0, shares0) = {
+            let st = node.lock().unwrap();
+            let p = st.dex.pools.get("EQX_USDT").unwrap();
+            (p.reserve_a, p.reserve_b, p.total_lp_shares)
+        };
+
+        // 1. Insufficient USDT balance for add_liquidity -> must fail atomically (EQX & pool unchanged!)
+        let fail_add = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_addLiquidity",
+                "params": sign_add_liquidity_params(&alice_seed, "EQX_USDT", &alice, 50 * ATOMIC_UNITS_PER_EQX, 25 * ATOMIC_UNITS_PER_EQX, None, 1, expiry),
+                "id":1
+            }),
+        );
+        assert!(fail_add["error"].is_object());
+        {
+            let mut st = node.lock().unwrap();
+            assert_eq!(st.dex_asset_balance("EQX", &alice_h160), 100 * ATOMIC_UNITS_PER_EQX);
+            assert_eq!(st.dex_asset_balance("USDT", &alice_h160), 0);
+            let p = st.dex.pools.get("EQX_USDT").unwrap();
+            assert_eq!(p.reserve_a, res_a0);
+            assert_eq!(p.reserve_b, res_b0);
+            assert_eq!(p.total_lp_shares, shares0);
+        }
+
+        // 2. Insufficient EQX balance for swap -> must fail atomically
+        let fail_swap = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_executeSwap",
+                "params": sign_execute_swap_params(&alice_seed, "EQX_USDT", "EQX", 200 * ATOMIC_UNITS_PER_EQX, 1, "standard", &alice, None, 2, expiry),
+                "id":2
+            }),
+        );
+        assert!(fail_swap["error"].is_object());
+        {
+            let mut st = node.lock().unwrap();
+            assert_eq!(st.dex_asset_balance("EQX", &alice_h160), 100 * ATOMIC_UNITS_PER_EQX);
+            let p = st.dex.pools.get("EQX_USDT").unwrap();
+            assert_eq!(p.reserve_a, res_a0);
+            assert_eq!(p.reserve_b, res_b0);
+        }
+
+        // 3. Valid swap (60 EQX -> USDT): debits 60 EQX UTXO balance, credits output USDT balance
+        let swap_ok = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_executeSwap",
+                "params": sign_execute_swap_params(&alice_seed, "EQX_USDT", "EQX", 60 * ATOMIC_UNITS_PER_EQX, 1, "standard", &alice, None, 3, expiry),
+                "id":3
+            }),
+        );
+        assert_eq!(swap_ok["result"]["ok"], true);
+        let usdt_out: u128 = swap_ok["result"]["amount_out_atomic"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(usdt_out > 0);
+        {
+            let mut st = node.lock().unwrap();
+            assert_eq!(st.dex_asset_balance("EQX", &alice_h160), 40 * ATOMIC_UNITS_PER_EQX);
+            assert_eq!(st.dex_asset_balance("USDT", &alice_h160), usdt_out);
+        }
+
+        // 4. Valid add_liquidity (20 EQX + 10 USDT): debits both balances & mints LP
+        let add_ok = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_addLiquidity",
+                "params": sign_add_liquidity_params(&alice_seed, "EQX_USDT", &alice, 20 * ATOMIC_UNITS_PER_EQX, 10 * ATOMIC_UNITS_PER_EQX, None, 4, expiry),
+                "id":4
+            }),
+        );
+        assert_eq!(add_ok["result"]["ok"], true);
+        let lp_minted: u128 = add_ok["result"]["minted_lp_shares"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        {
+            let mut st = node.lock().unwrap();
+            assert_eq!(st.dex_asset_balance("EQX", &alice_h160), 20 * ATOMIC_UNITS_PER_EQX);
+            assert_eq!(
+                st.dex_asset_balance("USDT", &alice_h160),
+                usdt_out - 10 * ATOMIC_UNITS_PER_EQX
+            );
+        }
+
+        // 5. Valid remove_liquidity: burns LP shares & credits EQX UTXO + USDT back atomically
+        let rm_ok = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_removeLiquidity",
+                "params": sign_remove_liquidity_params(&alice_seed, "EQX_USDT", &alice, lp_minted, 5, expiry),
+                "id":5
+            }),
+        );
+        assert_eq!(rm_ok["result"]["ok"], true);
+        let eqx_back: u128 = rm_ok["result"]["withdrawn_a_atomic"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let usdt_back: u128 = rm_ok["result"]["withdrawn_b_atomic"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        {
+            let mut st = node.lock().unwrap();
+            assert_eq!(
+                st.dex_asset_balance("EQX", &alice_h160),
+                20 * ATOMIC_UNITS_PER_EQX + eqx_back
+            );
+            assert_eq!(
+                st.dex_asset_balance("USDT", &alice_h160),
+                usdt_out - 10 * ATOMIC_UNITS_PER_EQX + usdt_back
+            );
+            assert_eq!(
+                st.dex.pools.get("EQX_USDT").unwrap().lp_balances.get(&alice).copied(),
+                None
+            );
+        }
+
+        cleanup(&wal);
+    }
+
+    #[test]
+    fn test_adversarial_launchpad_and_deep_audit_attack_matrix() {
+        let (node, bc, wal) = test_node("adversarial_launchpad_p1");
+        let creator_seed = SecretSeed::generate();
+        let creator =
+            encode_address_for_network(&creator_seed.public_key_bytes(), AddressNetwork::Testnet);
+        let creator_h160 = equinox_crypto::address::hash160(&creator_seed.public_key_bytes());
+        let alice_seed = SecretSeed::generate();
+        let alice =
+            encode_address_for_network(&alice_seed.public_key_bytes(), AddressNetwork::Testnet);
+        let alice_h160 = equinox_crypto::address::hash160(&alice_seed.public_key_bytes());
+        let attacker_seed = SecretSeed::generate();
+        let attacker =
+            encode_address_for_network(&attacker_seed.public_key_bytes(), AddressNetwork::Testnet);
+        let attacker_h160 = equinox_crypto::address::hash160(&attacker_seed.public_key_bytes());
+        let expiry = future_expiry();
+
+        // 1. Unsigned eqx_createLaunch & 0-balance instant_community create must BOTH fail atomically
+        let unsigned_create = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_createLaunch",
+                "params":{
+                    "mode":"instant_community",
+                    "name":"NoSigMeme",
+                    "symbol":"NOSG",
+                    "creator": creator,
+                    "total_supply_atomic": (1_000 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "lp_allocation_atomic": (1_000 * ATOMIC_UNITS_PER_EQX).to_string(),
+                    "initial_eqx_liquidity_atomic": (10 * ATOMIC_UNITS_PER_EQX).to_string()
+                },
+                "id":1
+            }),
+        );
+        assert_eq!(unsigned_create["error"]["code"], -32001);
+        assert!(!node.lock().unwrap().dex.pools.contains_key("NOSG_EQX"));
+
+        // Signed 0-balance instant_community rejected without reserving symbol or creating pool
+        let zero_bal_instant = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_createLaunch",
+                "params": sign_create_launch_params(
+                    &creator_seed,
+                    "instant_community",
+                    "tEQX",
+                    "ZeroLiqMeme",
+                    "ZLIQ",
+                    &creator,
+                    1_000 * ATOMIC_UNITS_PER_EQX,
+                    0,
+                    1_000 * ATOMIC_UNITS_PER_EQX,
+                    0,
+                    0,
+                    1,
+                    0,
+                    10 * ATOMIC_UNITS_PER_EQX,
+                    500,
+                    VESTING_LOCK_30_DAYS_SECS,
+                    0,
+                    0,
+                    None,
+                    1,
+                    expiry,
+                ),
+                "id":2
+            }),
+        );
+        assert!(zero_bal_instant["error"].is_object());
+        assert!(!node.lock().unwrap().dex.pools.contains_key("ZLIQ_EQX"));
+        assert!(!node.lock().unwrap().launchpad.symbol_index.contains_key("ZLIQ"));
+
+        // 2. Victim Takeover (IDOR): Attacker signs trying to create launch pretending to be creator
+        let mut idor_create = sign_create_launch_params(
+            &attacker_seed,
+            "custom_fair_auction",
+            "tEQX",
+            "IDORCoin",
+            "IDOR",
+            &creator,
+            100_000 * ATOMIC_UNITS_PER_EQX,
+            70_000 * ATOMIC_UNITS_PER_EQX,
+            30_000 * ATOMIC_UNITS_PER_EQX,
+            100 * ATOMIC_UNITS_PER_EQX,
+            200 * ATOMIC_UNITS_PER_EQX,
+            10 * ATOMIC_UNITS_PER_EQX,
+            200 * ATOMIC_UNITS_PER_EQX,
+            0,
+            250,
+            VESTING_LOCK_30_DAYS_SECS,
+            0,
+            0,
+            None,
+            1,
+            expiry,
+        );
+        // Re-sign payload under attacker key with creator = victim
+        let idor_payload = TestnetDexEngine::defi_create_launch_payload(
+            9333,
+            "custom_fair_auction",
+            "tEQX",
+            "IDORCoin",
+            "IDOR",
+            8,
+            &creator,
+            100_000 * ATOMIC_UNITS_PER_EQX,
+            70_000 * ATOMIC_UNITS_PER_EQX,
+            30_000 * ATOMIC_UNITS_PER_EQX,
+            100 * ATOMIC_UNITS_PER_EQX,
+            200 * ATOMIC_UNITS_PER_EQX,
+            10 * ATOMIC_UNITS_PER_EQX,
+            200 * ATOMIC_UNITS_PER_EQX,
+            0,
+            250,
+            VESTING_LOCK_30_DAYS_SECS,
+            0,
+            0,
+            500,
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1,
+            expiry,
+        );
+        idor_create["owner_signature"] = json!(crate::genesis::to_hex(
+            &attacker_seed.sign_domain(crate::dex_hooks::DOMAIN_DEFI_AUTH_V1, &idor_payload)
+        ));
+        let idor_res = call_rpc(
+            &node,
+            &bc,
+            json!({"jsonrpc":"2.0","method":"eqx_createLaunch","params": idor_res_val(idor_create),"id":3}),
+        );
+        assert_eq!(idor_res["error"]["code"], -32001);
+
+        // 3. Valid custom fair auction created by creator
+        let valid_create = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_createLaunch",
+                "params": sign_create_launch_params(
+                    &creator_seed,
+                    "custom_fair_auction",
+                    "tEQX",
+                    "FairSec",
+                    "FSEC",
+                    &creator,
+                    1_000 * ATOMIC_UNITS_PER_EQX,
+                    700 * ATOMIC_UNITS_PER_EQX,
+                    300 * ATOMIC_UNITS_PER_EQX,
+                    50 * ATOMIC_UNITS_PER_EQX,
+                    100 * ATOMIC_UNITS_PER_EQX,
+                    10 * ATOMIC_UNITS_PER_EQX,
+                    100 * ATOMIC_UNITS_PER_EQX,
+                    0,
+                    250,
+                    VESTING_LOCK_30_DAYS_SECS,
+                    0,
+                    0,
+                    Some(3600),
+                    2,
+                    expiry,
+                ),
+                "id":4
+            }),
+        );
+        assert_eq!(valid_create["result"]["ok"], true);
+        let lid = valid_create["result"]["launch"]["launch_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Nonce replay on eqx_createLaunch rejected
+        let replay_create = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_createLaunch",
+                "params": sign_create_launch_params(
+                    &creator_seed,
+                    "custom_fair_auction",
+                    "tEQX",
+                    "FairSec",
+                    "FSEC",
+                    &creator,
+                    1_000 * ATOMIC_UNITS_PER_EQX,
+                    700 * ATOMIC_UNITS_PER_EQX,
+                    300 * ATOMIC_UNITS_PER_EQX,
+                    50 * ATOMIC_UNITS_PER_EQX,
+                    100 * ATOMIC_UNITS_PER_EQX,
+                    10 * ATOMIC_UNITS_PER_EQX,
+                    100 * ATOMIC_UNITS_PER_EQX,
+                    0,
+                    250,
+                    VESTING_LOCK_30_DAYS_SECS,
+                    0,
+                    0,
+                    Some(3600),
+                    2,
+                    expiry,
+                ),
+                "id":5
+            }),
+        );
+        assert_eq!(replay_create["error"]["code"], -32001);
+
+        // 4. 0-balance contribute rejected atomically; funded contribute debits UTXO balance
+        let no_bal_contrib = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_contributeLaunch",
+                "params": sign_contribute_launch_params(&attacker_seed, &lid, &attacker, 10 * ATOMIC_UNITS_PER_EQX, 1, expiry),
+                "id":6
+            }),
+        );
+        assert!(no_bal_contrib["error"].is_object());
+        assert_eq!(
+            node.lock().unwrap().launchpad.launches.get(&lid).unwrap().total_raised_atomic,
+            0
+        );
+
+        // Fund alice with 150 EQX and contribute 60 EQX (meets soft cap, not finalized yet)
+        fund_dex_actor(&node, &alice, 150 * ATOMIC_UNITS_PER_EQX, 0);
+        let contrib_ok = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_contributeLaunch",
+                "params": sign_contribute_launch_params(&alice_seed, &lid, &alice, 60 * ATOMIC_UNITS_PER_EQX, 1, expiry),
+                "id":7
+            }),
+        );
+        assert_eq!(contrib_ok["result"]["ok"], true);
+        assert_eq!(
+            node.lock().unwrap().dex_asset_balance("EQX", &alice_h160),
+            90 * ATOMIC_UNITS_PER_EQX
+        );
+
+        // Tampering amount_atomic after signing fails
+        let mut tampered_contrib = sign_contribute_launch_params(&alice_seed, &lid, &alice, 10 * ATOMIC_UNITS_PER_EQX, 2, expiry);
+        tampered_contrib["amount_atomic"] = json!((20 * ATOMIC_UNITS_PER_EQX).to_string());
+        assert_eq!(
+            call_rpc(&node, &bc, json!({"jsonrpc":"2.0","method":"eqx_contributeLaunch","params": tampered_contrib,"id":8}))["error"]["code"],
+            -32001
+        );
+
+        // Unsigned cancel & attacker IDOR cancel rejected; signed cancel by creator works on active under-soft-cap launch
+        let cancel_idor_payload = TestnetDexEngine::defi_cancel_launch_payload(9333, &lid, &creator, 10, expiry);
+        let cancel_idor_res = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_cancelFairLaunch",
+                "params": {
+                    "launch_id": lid,
+                    "creator": creator,
+                    "nonce": 10,
+                    "expiry": expiry,
+                    "owner_pubkey": crate::genesis::to_hex(&attacker_seed.public_key_bytes()),
+                    "owner_signature": crate::genesis::to_hex(&attacker_seed.sign_domain(crate::dex_hooks::DOMAIN_DEFI_AUTH_V1, &cancel_idor_payload))
+                },
+                "id":9
+            }),
+        );
+        assert_eq!(cancel_idor_res["error"]["code"], -32001);
+
+        // Force launch expiration below soft cap for refund test (use fresh launch with soft_cap=100, funded 50)
+        let refund_launch = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_createLaunch",
+                "params": sign_create_launch_params(
+                    &creator_seed,
+                    "custom_fair_auction",
+                    "tEQX",
+                    "RefundTest",
+                    "RFND",
+                    &creator,
+                    1_000 * ATOMIC_UNITS_PER_EQX,
+                    700 * ATOMIC_UNITS_PER_EQX,
+                    300 * ATOMIC_UNITS_PER_EQX,
+                    80 * ATOMIC_UNITS_PER_EQX,
+                    100 * ATOMIC_UNITS_PER_EQX,
+                    10 * ATOMIC_UNITS_PER_EQX,
+                    100 * ATOMIC_UNITS_PER_EQX,
+                    0,
+                    250,
+                    VESTING_LOCK_30_DAYS_SECS,
+                    0,
+                    0,
+                    Some(3600),
+                    3,
+                    expiry,
+                ),
+                "id":10
+            }),
+        );
+        let rfnd_lid = refund_launch["result"]["launch"]["launch_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            call_rpc(
+                &node,
+                &bc,
+                json!({
+                    "jsonrpc":"2.0",
+                    "method":"eqx_contributeLaunch",
+                    "params": sign_contribute_launch_params(&alice_seed, &rfnd_lid, &alice, 30 * ATOMIC_UNITS_PER_EQX, 3, expiry),
+                    "id":11
+                })
+            )["result"]["ok"],
+            true
+        );
+        assert_eq!(
+            node.lock().unwrap().dex_asset_balance("EQX", &alice_h160),
+            60 * ATOMIC_UNITS_PER_EQX
+        );
+
+        // Unsigned cancel rejected, creator signed cancel succeeds, unsigned refund rejected, alice signed refund restores EQX balance!
+        assert_eq!(
+            call_rpc(&node, &bc, json!({"jsonrpc":"2.0","method":"eqx_cancelFairLaunch","params":{"launch_id": rfnd_lid, "creator": creator},"id":12}))["error"]["code"],
+            -32001
+        );
+        let cancel_payload = TestnetDexEngine::defi_cancel_launch_payload(9333, &rfnd_lid, &creator, 4, expiry);
+        assert_eq!(
+            call_rpc(
+                &node,
+                &bc,
+                json!({
+                    "jsonrpc":"2.0",
+                    "method":"eqx_cancelFairLaunch",
+                    "params": {
+                        "launch_id": rfnd_lid,
+                        "creator": creator,
+                        "nonce": 4,
+                        "expiry": expiry,
+                        "owner_pubkey": crate::genesis::to_hex(&creator_seed.public_key_bytes()),
+                        "owner_signature": crate::genesis::to_hex(&creator_seed.sign_domain(crate::dex_hooks::DOMAIN_DEFI_AUTH_V1, &cancel_payload))
+                    },
+                    "id":13
+                })
+            )["result"]["ok"],
+            true
+        );
+        assert_eq!(
+            call_rpc(&node, &bc, json!({"jsonrpc":"2.0","method":"eqx_refundLaunchpad","params":{"launch_id": rfnd_lid, "contributor": alice},"id":14}))["error"]["code"],
+            -32001
+        );
+        let refund_payload = TestnetDexEngine::defi_refund_launch_payload(9333, &rfnd_lid, &alice, 4, expiry);
+        let refund_ok = call_rpc(
+            &node,
+            &bc,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"eqx_refundLaunchpad",
+                "params": {
+                    "launch_id": rfnd_lid,
+                    "contributor": alice,
+                    "nonce": 4,
+                    "expiry": expiry,
+                    "owner_pubkey": crate::genesis::to_hex(&alice_seed.public_key_bytes()),
+                    "owner_signature": crate::genesis::to_hex(&alice_seed.sign_domain(crate::dex_hooks::DOMAIN_DEFI_AUTH_V1, &refund_payload))
+                },
+                "id":15
+            }),
+        );
+        assert_eq!(refund_ok["result"]["ok"], true);
+        assert_eq!(
+            node.lock().unwrap().dex_asset_balance("EQX", &alice_h160),
+            90 * ATOMIC_UNITS_PER_EQX
+        );
+
+        // Clean up warning vars
+        let _ = (creator_h160, attacker_h160);
+        cleanup(&wal);
+    }
+
+    fn idor_res_val(v: Value) -> Value {
+        v
     }
 }

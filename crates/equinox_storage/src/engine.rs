@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cache::BoundedUtxoCache;
 use crate::types::{OutPoint, UtxoEntry, WriteBatch};
-use crate::wal::WalFile;
+use crate::wal::{WalFile, WalRecord};
 use crate::StorageError;
 
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"EQXS";
@@ -40,7 +40,7 @@ impl UtxoStorageEngine {
         sync_on_commit: bool,
         seed_utxos: &[(OutPoint, UtxoEntry)],
     ) -> Result<Self, StorageError> {
-        let (wal, recovered_batches, healed) = WalFile::open(wal_path)?;
+        let (wal, recovered_records, healed) = WalFile::open(wal_path)?;
         let mut engine = Self {
             wal,
             utxo_set: HashMap::new(),
@@ -61,9 +61,16 @@ impl UtxoStorageEngine {
             }
         }
 
-        for batch in recovered_batches {
-            engine.validate_batch_in_memory(&batch)?;
-            engine.apply_validated_in_memory(&batch);
+        for record in recovered_records {
+            match record {
+                WalRecord::Block(batch) => {
+                    engine.validate_batch_in_memory(&batch)?;
+                    engine.apply_validated_in_memory(&batch);
+                }
+                WalRecord::DexDelta(delta) => {
+                    engine.apply_dex_delta_in_memory(&delta.spends, &delta.creates)?;
+                }
+            }
         }
         Ok(engine)
     }
@@ -122,6 +129,74 @@ impl UtxoStorageEngine {
         self.utxo_set.insert(op, entry);
         self.hot_cache.put(op, entry);
         Ok(())
+    }
+
+    /// Atomically validates and applies a Testnet DeFi UTXO spend/create delta, persisting it
+    /// to WAL (`EQXD` frame) so crash recovery / restarts never lose DeFi UTXO state.
+    pub fn apply_testnet_dex_utxo_delta(
+        &mut self,
+        spends: &[OutPoint],
+        creates: &[(OutPoint, UtxoEntry)],
+    ) -> Result<(), StorageError> {
+        if self.sync_on_commit {
+            return Err(StorageError::CorruptSnapshot);
+        }
+        self.validate_dex_delta_in_memory(spends, creates)?;
+        self.wal
+            .append_dex_delta(spends, creates, self.sync_on_commit)?;
+        self.commit_dex_delta_in_memory(spends, creates);
+        Ok(())
+    }
+
+    fn apply_dex_delta_in_memory(
+        &mut self,
+        spends: &[OutPoint],
+        creates: &[(OutPoint, UtxoEntry)],
+    ) -> Result<(), StorageError> {
+        self.validate_dex_delta_in_memory(spends, creates)?;
+        self.commit_dex_delta_in_memory(spends, creates);
+        Ok(())
+    }
+
+    fn validate_dex_delta_in_memory(
+        &self,
+        spends: &[OutPoint],
+        creates: &[(OutPoint, UtxoEntry)],
+    ) -> Result<(), StorageError> {
+        let mut seen_spends = HashSet::with_capacity(spends.len());
+        for sp in spends {
+            if !seen_spends.insert(*sp) {
+                return Err(StorageError::DoubleSpendInBlock(*sp));
+            }
+            if !self.utxo_set.contains_key(sp) {
+                return Err(StorageError::MissingUtxo(*sp));
+            }
+        }
+        let mut seen_creates = HashSet::with_capacity(creates.len());
+        for (op, _) in creates {
+            if !seen_creates.insert(*op) {
+                return Err(StorageError::DuplicateOutput(*op));
+            }
+            if self.utxo_set.contains_key(op) && !seen_spends.contains(op) {
+                return Err(StorageError::DuplicateOutput(*op));
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_dex_delta_in_memory(
+        &mut self,
+        spends: &[OutPoint],
+        creates: &[(OutPoint, UtxoEntry)],
+    ) {
+        for sp in spends {
+            self.utxo_set.remove(sp);
+            self.hot_cache.remove(sp);
+        }
+        for (op, entry) in creates {
+            self.utxo_set.insert(*op, *entry);
+            self.hot_cache.put(*op, *entry);
+        }
     }
 
     fn validate_batch_in_memory(&self, batch: &WriteBatch) -> Result<(), StorageError> {

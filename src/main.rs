@@ -991,7 +991,11 @@ impl EquinoxNodeEngine {
         }
         for disc_blk in &disconnected_blocks {
             for tx in disc_blk.transactions.iter().skip(1) {
-                let _ = st.mempool.add_transaction(tx.clone());
+                let _ = st.mempool.add_transaction_verified(
+                    tx.clone(),
+                    &st.utxo_set,
+                    new_tip.height.saturating_add(1),
+                );
             }
         }
         for conn_blk in &replayed_blocks {
@@ -2478,6 +2482,7 @@ mod tests {
             assert_eq!(st.utxo_set.get_balance(&miner_a, 3).0, 0);
             assert!(st.utxo_set.get_balance(&miner_b, 3).0 > 0);
             assert!(!st.tx_height_index.contains_key(&spend_a1_txid));
+            assert_eq!(st.mempool.len(), 0);
 
             // FlatFileStorage canonical height index must point to Branch B
             let disk = st.storage.as_ref().unwrap();

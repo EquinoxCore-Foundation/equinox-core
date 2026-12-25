@@ -8,6 +8,7 @@ use crate::config::{
 use crate::consensus::tokenomics::TokenomicsEngine;
 use crate::consensus::validator::BlockUndoData;
 use crate::crypto::hash::{constant_time_eq, sha256d, sha256d_tagged, Hash256};
+use crate::crypto::keys::{verify_signature, PublicKeyBytes, SignatureBytes};
 use crate::crypto::pq_shield::{verify_x402_agent_payment, SessionKeyGrant, SessionSpendTracker};
 use crate::dex::LiquidityPool;
 use crate::evm_engine::EquinoxEvmEngine;
@@ -19,7 +20,10 @@ use crate::state::outpoint::OutPoint;
 use crate::state::utxo_set::UtxoSet;
 use crate::storage::flatfile::FlatFileStorage;
 use crate::token_registry::NativeTokenRegistry;
-use crate::wallet::address::is_valid_address_for_network;
+use crate::wallet::address::{
+    hash160_to_address_for_network, is_valid_address_for_network,
+    verify_address_ownership_for_network,
+};
 use bincode::Options;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -139,6 +143,10 @@ pub struct RpcSharedState {
     pub block_undo_data: HashMap<Hash256, BlockUndoData>,
     pub known_blocks_by_hash: HashMap<Hash256, Block>,
     pub faucet_nonce: u64,
+    pub dex_token_balances: HashMap<(String, String), u128>,
+    pub dex_used_nonces: HashSet<([u8; 32], u64)>,
+    pub dex_nonce_order: VecDeque<([u8; 32], u64)>,
+    pub dex_utxo_nonce: u64,
     pub session_tracker: SessionSpendTracker,
     pub x402_session_tracker: SessionSpendTracker,
     pub x402_spent_nonces: HashSet<Hash256>,
@@ -228,6 +236,10 @@ impl RpcSharedState {
             block_undo_data: HashMap::new(),
             known_blocks_by_hash: HashMap::new(),
             faucet_nonce: 0,
+            dex_token_balances: HashMap::new(),
+            dex_used_nonces: HashSet::new(),
+            dex_nonce_order: VecDeque::new(),
+            dex_utxo_nonce: 0,
             session_tracker: SessionSpendTracker::default(),
             x402_session_tracker: SessionSpendTracker::default(),
             x402_spent_nonces: HashSet::new(),
@@ -351,6 +363,19 @@ impl RpcServer {
         false
     }
 
+    fn is_loopback_host_header(host: &str) -> bool {
+        let clean = host.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            return false;
+        }
+        for prefix in ["localhost", "127.0.0.1", "[::1]", "tauri.localhost"] {
+            if let Some(rest) = clean.strip_prefix(prefix) {
+                return Self::is_valid_optional_port(rest);
+            }
+        }
+        false
+    }
+
     fn is_json_content_type(content_type: Option<&str>) -> bool {
         let Some(raw) = content_type else {
             return false;
@@ -403,6 +428,28 @@ impl RpcServer {
             .unwrap_or_else(|| (raw_req, ""));
 
         let req_line = raw_headers.trim_start().lines().next().unwrap_or("");
+        let has_bearer_configured = shared_state
+            .lock()
+            .map(|s| s.required_api_bearer_token.is_some())
+            .unwrap_or(false);
+        if !has_bearer_configured {
+            if let Some(host_val) = Self::extract_header_value(raw_headers, "Host") {
+                if !Self::is_loopback_host_header(host_val) {
+                    let forbidden = JsonRpcResponse::error(
+                        Value::Null,
+                        -32003,
+                        "Forbidden: non-loopback Host header rejected (DNS rebinding guard)",
+                    );
+                    return HttpResponseSpec {
+                        status_code: 403,
+                        content_type: "application/json; charset=utf-8",
+                        extra_headers: Vec::new(),
+                        body: serde_json::to_string(&forbidden)
+                            .unwrap_or_else(|_| "{}".to_string()),
+                    };
+                }
+            }
+        }
         let origin_header = Self::extract_header_value(raw_headers, "Origin");
         if let Some(origin) = origin_header {
             if !Self::is_origin_allowlisted(origin) {
@@ -1220,90 +1267,232 @@ Connection: close\r\n\r\n{}",
                 )
             }
 
-            "eqx_pushDexLiquidity" => {
-                let Some(provider_addr) = Self::extract_first_string_param(&req.params) else {
+            "eqx_pushDexLiquidity" | "eqx_addLiquidity" => {
+                let Some(provider_addr) = Self::extract_dex_str(&req.params, &["provider", "address"], 0) else {
                     return JsonRpcResponse::error(req_id, -32602, "Missing provider EQX address");
                 };
-                if !is_valid_address_for_network(provider_addr.trim(), active_network) {
+                let trimmed_provider = provider_addr.trim();
+                if !is_valid_address_for_network(trimmed_provider, active_network) {
                     return JsonRpcResponse::error(req_id, -32602, "Invalid Equinox provider address");
                 }
-                let amount_a = req
-                    .params
-                    .as_array()
-                    .and_then(|a| a.get(1))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let amount_b = req
-                    .params
-                    .as_array()
-                    .and_then(|a| a.get(2))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+                let amount_a = Self::extract_dex_u128(&req.params, &["amount_a_atomic", "amount_a"], 1).unwrap_or(0);
+                let amount_b = Self::extract_dex_u128(&req.params, &["amount_b_atomic", "amount_b"], 2).unwrap_or(0);
 
-                let dex_path = state.dex_state_path.clone();
-                match state.dex_pool.add_liquidity(
-                    provider_addr.trim(),
-                    amount_a as u128,
-                    amount_b as u128,
+                let (pubkey, sig, nonce, expiry) = match Self::extract_dex_auth(&req.params) {
+                    Ok(v) => v,
+                    Err((code, msg)) => return JsonRpcResponse::error(req_id, code, msg),
+                };
+                let msg = Self::build_dex_add_liquidity_message(
+                    active_chain_id,
+                    trimmed_provider,
+                    amount_a,
+                    amount_b,
+                    nonce,
+                    expiry,
+                );
+                if let Err((code, err_msg)) = Self::verify_dex_signed_auth(
+                    &state,
+                    trimmed_provider,
+                    active_network,
+                    &pubkey,
+                    &sig,
+                    &msg,
+                    nonce,
+                    expiry,
                 ) {
-                    Ok(minted_lp) => {
-                        let _ = state.dex_pool.save_to_file(&dex_path);
-                        JsonRpcResponse::success(
-                            req_id,
-                            json!({
-                                "status": "LIQUIDITY_COMMITTED_ON_CHAIN",
-                                "provider": provider_addr.trim(),
-                                "deposited_eqx_atomic": amount_a,
-                                "deposited_usdt_atomic": amount_b,
-                                "minted_lp_shares": minted_lp.to_string(),
-                                "new_reserve_eqx_atomic": state.dex_pool.reserve_a.to_string(),
-                                "new_reserve_usdt_atomic": state.dex_pool.reserve_b.to_string()
-                            }),
-                        )
-                    }
-                    Err(e) => JsonRpcResponse::error(req_id, -32016, e),
+                    return JsonRpcResponse::error(req_id, code, err_msg);
                 }
+
+                let token_a = state.dex_pool.token_a.clone();
+                let token_b = state.dex_pool.token_b.clone();
+                let mut staged_pool = state.dex_pool.clone();
+                let minted_lp = match staged_pool.add_liquidity(trimmed_provider, amount_a, amount_b) {
+                    Ok(m) => m,
+                    Err(e) => return JsonRpcResponse::error(req_id, -32016, e),
+                };
+
+                if let Err(e) = Self::apply_root_dex_balances(
+                    &mut state,
+                    trimmed_provider,
+                    &[(&token_a, amount_a), (&token_b, amount_b)],
+                    &[],
+                ) {
+                    return JsonRpcResponse::error(req_id, -32016, e);
+                }
+
+                state.dex_pool = staged_pool;
+                Self::record_root_dex_nonce(&mut state, pubkey, nonce);
+                let dex_path = state.dex_state_path.clone();
+                let _ = state.dex_pool.save_to_file(&dex_path);
+                JsonRpcResponse::success(
+                    req_id,
+                    json!({
+                        "ok": true,
+                        "status": "LIQUIDITY_COMMITTED_ON_CHAIN",
+                        "provider": trimmed_provider,
+                        "deposited_eqx_atomic": amount_a.to_string(),
+                        "deposited_usdt_atomic": amount_b.to_string(),
+                        "minted_lp_shares": minted_lp.to_string(),
+                        "new_reserve_eqx_atomic": state.dex_pool.reserve_a.to_string(),
+                        "new_reserve_usdt_atomic": state.dex_pool.reserve_b.to_string()
+                    }),
+                )
             }
 
-            "eqx_executeRouterSwap" => {
-                let Some(token_in) = Self::extract_first_string_param(&req.params) else {
+            "eqx_removeLiquidity" => {
+                let Some(provider_addr) = Self::extract_dex_str(&req.params, &["provider", "address"], 0) else {
+                    return JsonRpcResponse::error(req_id, -32602, "Missing provider EQX address");
+                };
+                let trimmed_provider = provider_addr.trim();
+                if !is_valid_address_for_network(trimmed_provider, active_network) {
+                    return JsonRpcResponse::error(req_id, -32602, "Invalid Equinox provider address");
+                }
+                let lp_shares = Self::extract_dex_u128(&req.params, &["lp_shares_atomic", "lp_shares"], 1).unwrap_or(0);
+
+                let (pubkey, sig, nonce, expiry) = match Self::extract_dex_auth(&req.params) {
+                    Ok(v) => v,
+                    Err((code, msg)) => return JsonRpcResponse::error(req_id, code, msg),
+                };
+                let msg = Self::build_dex_remove_liquidity_message(
+                    active_chain_id,
+                    trimmed_provider,
+                    lp_shares,
+                    nonce,
+                    expiry,
+                );
+                if let Err((code, err_msg)) = Self::verify_dex_signed_auth(
+                    &state,
+                    trimmed_provider,
+                    active_network,
+                    &pubkey,
+                    &sig,
+                    &msg,
+                    nonce,
+                    expiry,
+                ) {
+                    return JsonRpcResponse::error(req_id, code, err_msg);
+                }
+
+                let token_a = state.dex_pool.token_a.clone();
+                let token_b = state.dex_pool.token_b.clone();
+                let mut staged_pool = state.dex_pool.clone();
+                let (out_a, out_b) = match staged_pool.remove_liquidity(trimmed_provider, lp_shares) {
+                    Ok(outs) => outs,
+                    Err(e) => return JsonRpcResponse::error(req_id, -32016, e),
+                };
+
+                if let Err(e) = Self::apply_root_dex_balances(
+                    &mut state,
+                    trimmed_provider,
+                    &[],
+                    &[(&token_a, out_a), (&token_b, out_b)],
+                ) {
+                    return JsonRpcResponse::error(req_id, -32016, e);
+                }
+
+                state.dex_pool = staged_pool;
+                Self::record_root_dex_nonce(&mut state, pubkey, nonce);
+                let dex_path = state.dex_state_path.clone();
+                let _ = state.dex_pool.save_to_file(&dex_path);
+                JsonRpcResponse::success(
+                    req_id,
+                    json!({
+                        "ok": true,
+                        "provider": trimmed_provider,
+                        "withdrawn_a_atomic": out_a.to_string(),
+                        "withdrawn_b_atomic": out_b.to_string(),
+                        "reserve_a_atomic": state.dex_pool.reserve_a.to_string(),
+                        "reserve_b_atomic": state.dex_pool.reserve_b.to_string()
+                    }),
+                )
+            }
+
+            "eqx_executeRouterSwap" | "eqx_executeSwap" => {
+                let Some(token_in) = Self::extract_dex_str(&req.params, &["input_token", "token_in"], 0) else {
                     return JsonRpcResponse::error(req_id, -32602, "Missing input_token parameter");
                 };
-                let amount_in = req
-                    .params
-                    .as_array()
-                    .and_then(|a| a.get(1))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let min_out = req
-                    .params
-                    .as_array()
-                    .and_then(|a| a.get(2))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(1);
-
-                let dex_path = state.dex_state_path.clone();
-                match state
-                    .dex_pool
-                    .swap(token_in.trim(), amount_in as u128, min_out as u128)
-                {
-                    Ok(actual_out) => {
-                        let _ = state.dex_pool.save_to_file(&dex_path);
-                        JsonRpcResponse::success(
-                            req_id,
-                            json!({
-                                "status": "SWAP_EXECUTED_ON_CHAIN",
-                                "input_token": token_in.trim(),
-                                "amount_in_atomic": amount_in,
-                                "amount_out_atomic": actual_out as u64,
-                                "amount_out_formatted": Self::format_atomic_to_eqx(actual_out as u64),
-                                "new_reserve_eqx_atomic": state.dex_pool.reserve_a.to_string(),
-                                "new_reserve_usdt_atomic": state.dex_pool.reserve_b.to_string()
-                            }),
-                        )
-                    }
-                    Err(e) => JsonRpcResponse::error(req_id, -32017, e),
+                let amount_in = Self::extract_dex_u128(&req.params, &["amount_in_atomic", "amount_in", "amount"], 1).unwrap_or(0);
+                let min_out = Self::extract_dex_u128(&req.params, &["min_output_atomic", "min_out"], 2).unwrap_or(1);
+                let Some(trader_addr) = Self::extract_dex_str(&req.params, &["trader", "address"], 3) else {
+                    return JsonRpcResponse::error(req_id, -32001, "Unauthorized: missing required trader address");
+                };
+                let trimmed_trader = trader_addr.trim();
+                if !is_valid_address_for_network(trimmed_trader, active_network) {
+                    return JsonRpcResponse::error(req_id, -32602, "Invalid Equinox trader address");
                 }
+
+                let (pubkey, sig, nonce, expiry) = match Self::extract_dex_auth(&req.params) {
+                    Ok(v) => v,
+                    Err((code, msg)) => return JsonRpcResponse::error(req_id, code, msg),
+                };
+                let msg = Self::build_dex_execute_swap_message(
+                    active_chain_id,
+                    trimmed_trader,
+                    token_in.trim(),
+                    amount_in,
+                    min_out,
+                    nonce,
+                    expiry,
+                );
+                if let Err((code, err_msg)) = Self::verify_dex_signed_auth(
+                    &state,
+                    trimmed_trader,
+                    active_network,
+                    &pubkey,
+                    &sig,
+                    &msg,
+                    nonce,
+                    expiry,
+                ) {
+                    return JsonRpcResponse::error(req_id, code, err_msg);
+                }
+
+                let token_in_norm = token_in.trim().to_ascii_uppercase();
+                let token_out_sym = if token_in_norm == state.dex_pool.token_a {
+                    state.dex_pool.token_b.clone()
+                } else if token_in_norm == state.dex_pool.token_b {
+                    state.dex_pool.token_a.clone()
+                } else {
+                    return JsonRpcResponse::error(
+                        req_id,
+                        -32017,
+                        format!("Unsupported token '{}' for this pool", token_in.trim()),
+                    );
+                };
+
+                let mut staged_pool = state.dex_pool.clone();
+                let actual_out = match staged_pool.swap(&token_in_norm, amount_in, min_out) {
+                    Ok(o) => o,
+                    Err(e) => return JsonRpcResponse::error(req_id, -32017, e),
+                };
+
+                if let Err(e) = Self::apply_root_dex_balances(
+                    &mut state,
+                    trimmed_trader,
+                    &[(&token_in_norm, amount_in)],
+                    &[(&token_out_sym, actual_out)],
+                ) {
+                    return JsonRpcResponse::error(req_id, -32017, e);
+                }
+
+                state.dex_pool = staged_pool;
+                Self::record_root_dex_nonce(&mut state, pubkey, nonce);
+                let dex_path = state.dex_state_path.clone();
+                let _ = state.dex_pool.save_to_file(&dex_path);
+                JsonRpcResponse::success(
+                    req_id,
+                    json!({
+                        "ok": true,
+                        "status": "SWAP_EXECUTED_ON_CHAIN",
+                        "trader": trimmed_trader,
+                        "input_token": token_in_norm,
+                        "amount_in_atomic": amount_in.to_string(),
+                        "amount_out_atomic": actual_out.to_string(),
+                        "amount_out_formatted": Self::format_atomic_to_eqx(actual_out as u64),
+                        "new_reserve_eqx_atomic": state.dex_pool.reserve_a.to_string(),
+                        "new_reserve_usdt_atomic": state.dex_pool.reserve_b.to_string()
+                    }),
+                )
             }
 
             "eqx_getDexQuote" => {
@@ -1527,6 +1716,9 @@ Connection: close\r\n\r\n{}",
                 let best_height = state.best_height;
                 match state.x402_session_tracker.record_spend_by_id(&sid, amount_atomic, best_height) {
                     Ok((rem_day, rem_total)) => {
+                        if state.x402_spent_nonces.len() >= 10_000 {
+                            state.x402_spent_nonces.clear();
+                        }
                         state.x402_spent_nonces.insert(nkey);
                         JsonRpcResponse::success(req_id, json!({
                             "verified": true,
@@ -1720,6 +1912,385 @@ Connection: close\r\n\r\n{}",
         let whole = atomic / COIN;
         let frac = atomic % COIN;
         format!("{}.{:08}", whole, frac)
+    }
+
+    fn extract_dex_str(params: &Value, keys: &[&str], pos: usize) -> Option<String> {
+        let obj = match params {
+            Value::Object(m) => Some(m),
+            Value::Array(arr) => arr.first().and_then(|v| v.as_object()),
+            _ => None,
+        };
+        if let Some(map) = obj {
+            for &k in keys {
+                if let Some(s) = map.get(k).and_then(|v| v.as_str()) {
+                    return Some(s.to_string());
+                }
+            }
+        }
+        params
+            .as_array()
+            .and_then(|a| a.get(pos))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    }
+
+    fn extract_dex_u128(params: &Value, keys: &[&str], pos: usize) -> Option<u128> {
+        let parse_v = |v: &Value| -> Option<u128> {
+            v.as_u64()
+                .map(|n| n as u128)
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u128>().ok()))
+        };
+        let obj = match params {
+            Value::Object(m) => Some(m),
+            Value::Array(arr) => arr.first().and_then(|v| v.as_object()),
+            _ => None,
+        };
+        if let Some(map) = obj {
+            for &k in keys {
+                if let Some(val) = map.get(k).and_then(parse_v) {
+                    return Some(val);
+                }
+            }
+        }
+        params.as_array().and_then(|a| a.get(pos)).and_then(parse_v)
+    }
+
+    fn extract_dex_auth(
+        params: &Value,
+    ) -> Result<(PublicKeyBytes, SignatureBytes, u64, u64), (i32, String)> {
+        let pk_hex = Self::extract_dex_str(params, &["owner_pubkey", "public_key", "pubkey"], 99)
+            .ok_or_else(|| {
+                (
+                    -32001,
+                    "Unauthorized: missing required 'owner_pubkey' / 'public_key'".to_string(),
+                )
+            })?;
+        let sig_hex =
+            Self::extract_dex_str(params, &["owner_signature", "signature", "sig"], 99)
+                .ok_or_else(|| {
+                    (
+                        -32001,
+                        "Unauthorized: missing required 'owner_signature' / 'signature'".to_string(),
+                    )
+                })?;
+        let decode_fixed = |raw: &str, label: &str, expected: usize| -> Result<Vec<u8>, (i32, String)> {
+            let clean = raw
+                .trim()
+                .strip_prefix("0x")
+                .or_else(|| raw.trim().strip_prefix("0X"))
+                .unwrap_or(raw.trim());
+            let b = hex::decode(clean)
+                .map_err(|_| (-32602, format!("Invalid hex for {}", label)))?;
+            if b.len() != expected {
+                return Err((-32602, format!("{} must be {} bytes", label, expected)));
+            }
+            Ok(b)
+        };
+        let pk_bytes = decode_fixed(&pk_hex, "owner_pubkey", 32)?;
+        let sig_bytes = decode_fixed(&sig_hex, "owner_signature", 64)?;
+        let pk: PublicKeyBytes = pk_bytes.try_into().unwrap();
+        let sig: SignatureBytes = sig_bytes.try_into().unwrap();
+        let nonce = Self::extract_dex_u128(params, &["nonce"], 99)
+            .and_then(|v| u64::try_from(v).ok())
+            .ok_or_else(|| {
+                (
+                    -32001,
+                    "Unauthorized: missing required u64 'nonce'".to_string(),
+                )
+            })?;
+        let expiry = Self::extract_dex_u128(params, &["expiry", "expiry_unix"], 99)
+            .and_then(|v| u64::try_from(v).ok())
+            .ok_or_else(|| {
+                (
+                    -32001,
+                    "Unauthorized: missing required u64 'expiry'".to_string(),
+                )
+            })?;
+        Ok((pk, sig, nonce, expiry))
+    }
+
+    pub fn build_dex_add_liquidity_message(
+        chain_id: u64,
+        provider: &str,
+        amount_a: u128,
+        amount_b: u128,
+        nonce: u64,
+        expiry: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(b"EQX_DEFI_AUTH_V1:ADD_LIQUIDITY:");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        buf.extend_from_slice(&(provider.trim().len() as u32).to_le_bytes());
+        buf.extend_from_slice(provider.trim().as_bytes());
+        buf.extend_from_slice(&amount_a.to_le_bytes());
+        buf.extend_from_slice(&amount_b.to_le_bytes());
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf.extend_from_slice(&expiry.to_le_bytes());
+        buf
+    }
+
+    pub fn build_dex_remove_liquidity_message(
+        chain_id: u64,
+        provider: &str,
+        lp_shares: u128,
+        nonce: u64,
+        expiry: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(b"EQX_DEFI_AUTH_V1:REMOVE_LIQUIDITY:");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        buf.extend_from_slice(&(provider.trim().len() as u32).to_le_bytes());
+        buf.extend_from_slice(provider.trim().as_bytes());
+        buf.extend_from_slice(&lp_shares.to_le_bytes());
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf.extend_from_slice(&expiry.to_le_bytes());
+        buf
+    }
+
+    pub fn build_dex_execute_swap_message(
+        chain_id: u64,
+        trader: &str,
+        input_token: &str,
+        amount_in: u128,
+        min_out: u128,
+        nonce: u64,
+        expiry: u64,
+    ) -> Vec<u8> {
+        let norm_tok = input_token.trim().to_ascii_uppercase();
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(b"EQX_DEFI_AUTH_V1:EXECUTE_SWAP:");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        buf.extend_from_slice(&(trader.trim().len() as u32).to_le_bytes());
+        buf.extend_from_slice(trader.trim().as_bytes());
+        buf.extend_from_slice(&(norm_tok.len() as u32).to_le_bytes());
+        buf.extend_from_slice(norm_tok.as_bytes());
+        buf.extend_from_slice(&amount_in.to_le_bytes());
+        buf.extend_from_slice(&min_out.to_le_bytes());
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf.extend_from_slice(&expiry.to_le_bytes());
+        buf
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_dex_signed_auth(
+        state: &RpcSharedState,
+        actor_addr: &str,
+        network: Network,
+        pubkey: &PublicKeyBytes,
+        sig: &SignatureBytes,
+        msg: &[u8],
+        nonce: u64,
+        expiry: u64,
+    ) -> Result<(), (i32, String)> {
+        if nonce == 0 {
+            return Err((-32602, "Replay-resistant nonce must be greater than zero".to_string()));
+        }
+        let now = Self::current_unix_timestamp();
+        if expiry == 0 || now > expiry {
+            return Err((
+                -32001,
+                "Signed DeFi request has expired or missing valid expiry".to_string(),
+            ));
+        }
+        let owns = verify_address_ownership_for_network(actor_addr, pubkey, network)
+            .map_err(|e| (-32602, e))?;
+        if !owns {
+            return Err((
+                -32001,
+                "Unauthorized: public key does not derive the expected actor address".to_string(),
+            ));
+        }
+        if state.dex_used_nonces.contains(&(*pubkey, nonce)) {
+            return Err((
+                -32001,
+                format!("Replay detected: nonce {} already consumed", nonce),
+            ));
+        }
+        if !verify_signature(pubkey, msg, sig) {
+            return Err((-32001, "Unauthorized: invalid Ed25519 DeFi signature".to_string()));
+        }
+        Ok(())
+    }
+
+    fn record_root_dex_nonce(state: &mut RpcSharedState, pubkey: [u8; 32], nonce: u64) {
+        const MAX_ROOT_DEX_NONCES: usize = 100_000;
+        let key = (pubkey, nonce);
+        if state.dex_used_nonces.contains(&key) {
+            return;
+        }
+        while state.dex_used_nonces.len() >= MAX_ROOT_DEX_NONCES {
+            if let Some(oldest) = state.dex_nonce_order.pop_front() {
+                state.dex_used_nonces.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        if state.dex_used_nonces.insert(key) {
+            state.dex_nonce_order.push_back(key);
+        }
+    }
+
+    fn apply_root_dex_balances(
+        state: &mut RpcSharedState,
+        actor_addr: &str,
+        debits: &[(&str, u128)],
+        credits: &[(&str, u128)],
+    ) -> Result<(), String> {
+        let is_eqx = |s: &str| matches!(s.trim().to_ascii_uppercase().as_str(), "EQX" | "TEQX");
+        let escrow_h160 = {
+            let d = sha256d_tagged(b"EQX_ROOT_DEX_ESCROW_V1", b"EQX_USDT");
+            let mut out = [0u8; 20];
+            out.copy_from_slice(&d[..20]);
+            out
+        };
+        let escrow_addr = hash160_to_address_for_network(&escrow_h160, &state.network_config);
+
+        let mut staged_utxo = state.utxo_set.clone();
+        let mut staged_tokens = state.dex_token_balances.clone();
+
+        for &(sym, amt) in debits {
+            if amt == 0 {
+                continue;
+            }
+            if is_eqx(sym) {
+                let debit_u64 =
+                    u64::try_from(amt).map_err(|_| "EQX debit exceeds u64 supply".to_string())?;
+                let mut candidates: Vec<(OutPoint, TxOutput)> = staged_utxo
+                    .utxos
+                    .iter()
+                    .filter(|(_, out)| {
+                        out.recipient_address == actor_addr && out.is_spendable_at(state.best_height)
+                    })
+                    .map(|(op, out)| (op.clone(), out.clone()))
+                    .collect();
+                candidates.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut accum = 0u64;
+                let mut spent = Vec::new();
+                for (op, out) in candidates {
+                    accum = accum
+                        .checked_add(out.amount)
+                        .ok_or_else(|| "UTXO balance sum overflow".to_string())?;
+                    spent.push(op);
+                    if accum >= debit_u64 {
+                        break;
+                    }
+                }
+                if accum < debit_u64 {
+                    return Err(format!(
+                        "Insufficient EQX balance: available {}, required {}",
+                        accum, debit_u64
+                    ));
+                }
+                for op in spent {
+                    staged_utxo.remove_utxo(&op);
+                }
+                let change = accum - debit_u64;
+                if change > 0 {
+                    state.dex_utxo_nonce = state.dex_utxo_nonce.wrapping_add(1);
+                    let txid = sha256d_tagged(
+                        b"EQX_ROOT_DEX_CHG_V1",
+                        &state.dex_utxo_nonce.to_le_bytes(),
+                    );
+                    staged_utxo.add_utxo_checked(
+                        OutPoint::new(txid, 0),
+                        TxOutput::new(change, actor_addr.to_string()),
+                    )?;
+                }
+                state.dex_utxo_nonce = state.dex_utxo_nonce.wrapping_add(1);
+                let esc_txid = sha256d_tagged(
+                    b"EQX_ROOT_DEX_ESC_V1",
+                    &state.dex_utxo_nonce.to_le_bytes(),
+                );
+                staged_utxo.add_utxo_checked(
+                    OutPoint::new(esc_txid, 0),
+                    TxOutput::new(debit_u64, escrow_addr.clone()),
+                )?;
+            } else {
+                let key = (sym.trim().to_ascii_uppercase(), actor_addr.to_string());
+                let cur = staged_tokens.get(&key).copied().unwrap_or(0);
+                let next = cur.checked_sub(amt).ok_or_else(|| {
+                    format!(
+                        "Insufficient {} balance: available {}, required {}",
+                        key.0, cur, amt
+                    )
+                })?;
+                if next == 0 {
+                    staged_tokens.remove(&key);
+                } else {
+                    staged_tokens.insert(key, next);
+                }
+            }
+        }
+
+        for &(sym, amt) in credits {
+            if amt == 0 {
+                continue;
+            }
+            if is_eqx(sym) {
+                let credit_u64 =
+                    u64::try_from(amt).map_err(|_| "EQX credit exceeds u64 supply".to_string())?;
+                let mut esc_candidates: Vec<(OutPoint, TxOutput)> = staged_utxo
+                    .utxos
+                    .iter()
+                    .filter(|(_, out)| out.recipient_address == escrow_addr)
+                    .map(|(op, out)| (op.clone(), out.clone()))
+                    .collect();
+                esc_candidates.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut esc_accum = 0u64;
+                let mut esc_spent = Vec::new();
+                for (op, out) in esc_candidates {
+                    esc_accum = esc_accum.saturating_add(out.amount);
+                    esc_spent.push(op);
+                    if esc_accum >= credit_u64 {
+                        break;
+                    }
+                }
+                for op in esc_spent {
+                    staged_utxo.remove_utxo(&op);
+                }
+                if esc_accum > credit_u64 {
+                    state.dex_utxo_nonce = state.dex_utxo_nonce.wrapping_add(1);
+                    let esc_txid = sha256d_tagged(
+                        b"EQX_ROOT_DEX_ECHG_V1",
+                        &state.dex_utxo_nonce.to_le_bytes(),
+                    );
+                    staged_utxo.add_utxo_checked(
+                        OutPoint::new(esc_txid, 0),
+                        TxOutput::new(esc_accum - credit_u64, escrow_addr.clone()),
+                    )?;
+                } else if esc_accum < credit_u64 {
+                    let shortfall = credit_u64 - esc_accum;
+                    let cur_supply = staged_utxo.verify_supply_invariant().unwrap_or(0);
+                    let next_supply = cur_supply
+                        .checked_add(shortfall)
+                        .ok_or_else(|| "Supply overflow on DEX payout".to_string())?;
+                    if next_supply > MAX_SUPPLY {
+                        return Err("DEX payout would exceed MAX_SUPPLY cap".to_string());
+                    }
+                }
+                state.dex_utxo_nonce = state.dex_utxo_nonce.wrapping_add(1);
+                let out_txid = sha256d_tagged(
+                    b"EQX_ROOT_DEX_PAY_V1",
+                    &state.dex_utxo_nonce.to_le_bytes(),
+                );
+                staged_utxo.add_utxo_checked(
+                    OutPoint::new(out_txid, 0),
+                    TxOutput::new(credit_u64, actor_addr.to_string()),
+                )?;
+            } else {
+                let key = (sym.trim().to_ascii_uppercase(), actor_addr.to_string());
+                let cur = staged_tokens.get(&key).copied().unwrap_or(0);
+                let next = cur
+                    .checked_add(amt)
+                    .ok_or_else(|| format!("{} balance overflow", key.0))?;
+                staged_tokens.insert(key, next);
+            }
+        }
+
+        staged_utxo.verify_supply_invariant()?;
+        state.utxo_set = staged_utxo;
+        state.dex_token_balances = staged_tokens;
+        Ok(())
     }
 }
 
@@ -1941,7 +2512,7 @@ mod tests {
     #[test]
     fn test_http_rpc_blocks_csrf_plain_text_and_unauthenticated_token_dispatch() {
         use crate::crypto::keys::KeyPair;
-        use crate::token_auth::build_deploy_message_with_expiry;
+        use crate::token_auth::build_deploy_message_with_network;
         use crate::wallet::address::pubkey_to_address_for_network;
 
         let mainnet_cfg = NetworkConfig::mainnet();
@@ -1967,8 +2538,17 @@ mod tests {
             .unwrap()
             .as_secs()
             + 300;
-        let deploy_msg =
-            build_deploy_message_with_expiry(&alice_addr, "GuardCoin", "GRD", 6, 1_000_000, 1, expiry);
+        let deploy_msg = build_deploy_message_with_network(
+            Network::Mainnet,
+            mainnet_cfg.chain_id,
+            &alice_addr,
+            "GuardCoin",
+            "GRD",
+            6,
+            1_000_000,
+            1,
+            expiry,
+        );
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 99,
@@ -2196,6 +2776,262 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed[0]["last_price"], "5.000000");
         assert_eq!(parsed[0]["liquidity_in_usd"], "1000000.00");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_issue_19_root_rpc_signed_defi_and_atomic_balance_guard() {
+        use crate::crypto::keys::KeyPair;
+        use crate::wallet::address::pubkey_to_address_for_network;
+
+        let dir = std::env::temp_dir().join("eqx_root_rpc_issue19");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = NetworkConfig::testnet();
+        let chain_id = cfg.chain_id;
+        let victim = KeyPair::from_secret_bytes([0x61u8; 32]);
+        let attacker = KeyPair::from_secret_bytes([0x62u8; 32]);
+        let victim_addr = pubkey_to_address_for_network(&victim.public_key(), &cfg);
+        let attacker_addr = pubkey_to_address_for_network(&attacker.public_key(), &cfg);
+
+        let mut utxo_set = UtxoSet::new();
+        utxo_set
+            .add_utxo_checked(
+                OutPoint::new([0xC1u8; 32], 0),
+                TxOutput::new(1_000 * COIN, victim_addr.clone()),
+            )
+            .unwrap();
+        utxo_set
+            .add_utxo_checked(
+                OutPoint::new([0xC2u8; 32], 0),
+                TxOutput::new(1_000 * COIN, attacker_addr.clone()),
+            )
+            .unwrap();
+
+        let shared = Arc::new(Mutex::new(RpcSharedState::new_with_network(
+            utxo_set,
+            Mempool::with_network(&cfg),
+            None,
+            0,
+            0,
+            1,
+            cfg,
+            dir.clone(),
+        )));
+        {
+            let mut st = shared.lock().unwrap();
+            st.dex_token_balances
+                .insert(("USDT".to_string(), victim_addr.clone()), (5_000 * COIN) as u128);
+        }
+
+        let expiry = RpcServer::current_unix_timestamp() + 600;
+
+        // 1. Unsigned eqx_pushDexLiquidity & eqx_addLiquidity rejected
+        for method in ["eqx_pushDexLiquidity", "eqx_addLiquidity"] {
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": [attacker_addr, 10 * COIN, 50 * COIN]
+            })
+            .to_string();
+            assert!(RpcServer::process_json_rpc_payload(&req, &shared).error.is_some());
+        }
+
+        // 2. Unsigned eqx_executeRouterSwap & eqx_executeSwap rejected
+        for method in ["eqx_executeRouterSwap", "eqx_executeSwap"] {
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": method,
+                "params": ["EQX", 10 * COIN, 1]
+            })
+            .to_string();
+            assert!(RpcServer::process_json_rpc_payload(&req, &shared).error.is_some());
+        }
+
+        // 3. Victim signs eqx_addLiquidity -> succeeds and atomically debits EQX UTXO + USDT balance
+        let add_msg = RpcServer::build_dex_add_liquidity_message(
+            chain_id,
+            &victim_addr,
+            (200 * COIN) as u128,
+            (1_000 * COIN) as u128,
+            1,
+            expiry,
+        );
+        let add_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "eqx_pushDexLiquidity",
+            "params": {
+                "provider": victim_addr,
+                "amount_a_atomic": (200 * COIN).to_string(),
+                "amount_b_atomic": (1_000 * COIN).to_string(),
+                "nonce": 1,
+                "expiry": expiry,
+                "owner_pubkey": hex::encode(victim.public_key()),
+                "owner_signature": hex::encode(victim.sign(&add_msg))
+            }
+        })
+        .to_string();
+        let add_resp = RpcServer::process_json_rpc_payload(&add_req, &shared);
+        assert!(add_resp.error.is_none(), "{:?}", add_resp.error);
+        let minted_lp: u128 = add_resp.result.unwrap()["minted_lp_shares"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(shared.lock().unwrap().utxo_set.get_balance(&victim_addr, 0).0, 800 * COIN);
+        assert_eq!(
+            shared
+                .lock()
+                .unwrap()
+                .dex_token_balances
+                .get(&("USDT".to_string(), victim_addr.clone()))
+                .copied(),
+            Some((4_000 * COIN) as u128)
+        );
+
+        // 4. Cross-user LP burn by attacker against victim rejected; unsigned remove rejected
+        let rm_msg_forged = RpcServer::build_dex_remove_liquidity_message(
+            chain_id,
+            &victim_addr,
+            minted_lp,
+            1,
+            expiry,
+        );
+        let rm_forged = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "eqx_removeLiquidity",
+            "params": {
+                "provider": victim_addr,
+                "lp_shares_atomic": minted_lp.to_string(),
+                "nonce": 1,
+                "expiry": expiry,
+                "owner_pubkey": hex::encode(attacker.public_key()),
+                "owner_signature": hex::encode(attacker.sign(&rm_msg_forged))
+            }
+        })
+        .to_string();
+        assert!(RpcServer::process_json_rpc_payload(&rm_forged, &shared).error.is_some());
+
+        // 5. Attacker with 0 USDT trying to add liquidity -> fails atomically (EQX untouched!)
+        let fail_add_msg = RpcServer::build_dex_add_liquidity_message(
+            chain_id,
+            &attacker_addr,
+            (10 * COIN) as u128,
+            (50 * COIN) as u128,
+            2,
+            expiry,
+        );
+        let fail_add = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "eqx_addLiquidity",
+            "params": {
+                "provider": attacker_addr,
+                "amount_a_atomic": (10 * COIN).to_string(),
+                "amount_b_atomic": (50 * COIN).to_string(),
+                "nonce": 2,
+                "expiry": expiry,
+                "owner_pubkey": hex::encode(attacker.public_key()),
+                "owner_signature": hex::encode(attacker.sign(&fail_add_msg))
+            }
+        })
+        .to_string();
+        assert!(RpcServer::process_json_rpc_payload(&fail_add, &shared).error.is_some());
+        assert_eq!(shared.lock().unwrap().utxo_set.get_balance(&attacker_addr, 0).0, 1_000 * COIN);
+
+        // 6. Victim signed swap (100 EQX -> USDT) & signed remove_liquidity succeed atomically
+        let swap_msg = RpcServer::build_dex_execute_swap_message(
+            chain_id,
+            &victim_addr,
+            "EQX",
+            (100 * COIN) as u128,
+            1,
+            2,
+            expiry,
+        );
+        let swap_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "eqx_executeRouterSwap",
+            "params": {
+                "input_token": "EQX",
+                "amount_in_atomic": (100 * COIN).to_string(),
+                "min_output_atomic": "1",
+                "trader": victim_addr,
+                "nonce": 2,
+                "expiry": expiry,
+                "owner_pubkey": hex::encode(victim.public_key()),
+                "owner_signature": hex::encode(victim.sign(&swap_msg))
+            }
+        })
+        .to_string();
+        let swap_resp = RpcServer::process_json_rpc_payload(&swap_req, &shared);
+        assert!(swap_resp.error.is_none(), "{:?}", swap_resp.error);
+        assert_eq!(shared.lock().unwrap().utxo_set.get_balance(&victim_addr, 0).0, 700 * COIN);
+
+        let rm_msg = RpcServer::build_dex_remove_liquidity_message(
+            chain_id,
+            &victim_addr,
+            minted_lp,
+            3,
+            expiry,
+        );
+        let rm_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "eqx_removeLiquidity",
+            "params": {
+                "provider": victim_addr,
+                "lp_shares_atomic": minted_lp.to_string(),
+                "nonce": 3,
+                "expiry": expiry,
+                "owner_pubkey": hex::encode(victim.public_key()),
+                "owner_signature": hex::encode(victim.sign(&rm_msg))
+            }
+        })
+        .to_string();
+        let rm_resp = RpcServer::process_json_rpc_payload(&rm_req, &shared);
+        assert!(rm_resp.error.is_none(), "{:?}", rm_resp.error);
+        assert!(shared.lock().unwrap().utxo_set.get_balance(&victim_addr, 0).0 > 700 * COIN);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_adversarial_rpc_server_host_rebinding_and_json_depth() {
+        let mainnet_cfg = NetworkConfig::mainnet();
+        let dir = std::env::temp_dir().join("eqx_rpc_host_rebinding_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = Arc::new(Mutex::new(RpcSharedState::new_with_network(
+            UtxoSet::new(),
+            Mempool::with_network(&mainnet_cfg),
+            None,
+            10,
+            0,
+            1,
+            mainnet_cfg,
+            dir.clone(),
+        )));
+
+        // Non-loopback Host header (DNS rebinding) rejected cleanly when unauthenticated
+        let body = r#"{"jsonrpc":"2.0","method":"eqx_getChainInfo","params":[],"id":1}"#;
+        let rebind_req = format!(
+            "POST / HTTP/1.1\r\nHost: attacker.com:9333\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let resp = RpcServer::evaluate_raw_http_request(&rebind_req, &shared);
+        assert_eq!(resp.status_code, 403);
+
+        // Deep nested JSON payload (200 levels) rejected cleanly by serde_json without stack overflow
+        let deep_payload = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let deep_resp = RpcServer::process_json_rpc_payload(&deep_payload, &shared);
+        assert!(deep_resp.error.is_some());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

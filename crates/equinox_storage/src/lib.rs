@@ -216,4 +216,41 @@ mod tests {
 
         let _ = fs::remove_file(wal);
     }
+
+    #[test]
+    fn test_redteam_p2_wal_partial_write_and_corrupt_snapshot_recovery() {
+        let wal = temp_path("redteam_wal");
+        let snap = temp_path("redteam_snap");
+        {
+            let mut eng = UtxoStorageEngine::open(&wal, 128, true).unwrap();
+            eng.apply_block_batch(&WriteBatch {
+                height: 0,
+                block_hash: [7u8; 32],
+                spends: vec![],
+                creates: vec![(make_op(1), make_entry(500, 0))],
+            })
+            .unwrap();
+            eng.export_snapshot(&snap).unwrap();
+        }
+
+        // Flip checksum bit inside exported snapshot -> must fail verification
+        let mut snap_bytes = fs::read(&snap).unwrap();
+        let last = snap_bytes.len() - 1;
+        snap_bytes[last] ^= 0xFF;
+        fs::write(&snap, &snap_bytes).unwrap();
+        assert!(UtxoStorageEngine::verify_snapshot(&snap).is_err());
+
+        // Simulate crash mid-write in WAL: partial garbage header + corrupt CRC frame
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&wal).unwrap();
+            std::io::Write::write_all(&mut f, b"EQXW\x08\x00\x00\x00\xFF\xFF\xFF\xFFabcd").unwrap();
+        }
+        let mut reopened = UtxoStorageEngine::open(&wal, 128, true).unwrap();
+        assert!(reopened.healed_tail_on_open());
+        assert_eq!(reopened.utxo_count(), 1);
+        assert_eq!(reopened.get_utxo(&make_op(1)).unwrap().value_atomic, 500);
+
+        let _ = fs::remove_file(wal);
+        let _ = fs::remove_file(snap);
+    }
 }

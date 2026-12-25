@@ -71,7 +71,7 @@ impl Default for BridgeConfig {
             hourly_outflow_limit_atomic: 1_000_000_000_000, // 10,000 EQX (8 decimals) / hour default
             order_ttl_secs: 3_600,
             max_tracked_intents: 10_000,
-            require_user_signature: false,
+            require_user_signature: true,
         }
     }
 }
@@ -117,6 +117,8 @@ pub struct GatewayConfig {
     pub port: u16,
     pub primary_sealer_url: Option<String>,
     pub api_keys: Vec<String>,
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
     pub max_body_bytes: usize,
     pub rate_limit_per_min: u64,
     pub probe_interval_ms: u64,
@@ -267,6 +269,7 @@ impl Default for GatewayConfig {
             port: 8080,
             primary_sealer_url: Some("http://127.0.0.1:18545".to_string()),
             api_keys: Vec::new(),
+            allowed_origins: Vec::new(),
             max_body_bytes: 2 * 1024 * 1024, // 2 MB
             rate_limit_per_min: 600,
             probe_interval_ms: 3_000,   // 3 seconds
@@ -285,6 +288,19 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
+    pub fn validate_bind_policy(&self) -> Result<(), String> {
+        let addr: std::net::SocketAddr = format!("{}:{}", self.host, self.port)
+            .parse()
+            .map_err(|e| format!("Invalid bind address '{}:{}': {e}", self.host, self.port))?;
+        if !addr.ip().is_loopback() && self.api_keys.is_empty() {
+            return Err(format!(
+                "Refusing unauthenticated non-loopback gateway bind on {}. Configure GATEWAY_API_KEYS or bind to 127.0.0.1.",
+                addr
+            ));
+        }
+        Ok(())
+    }
+
     pub fn from_json_file(path: &Path) -> Result<Self, String> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read config '{}': {e}", path.display()))?;
@@ -319,6 +335,17 @@ impl GatewayConfig {
                 .collect();
             if !keys.is_empty() {
                 self.api_keys = keys;
+            }
+        }
+        if let Ok(origins_csv) = std::env::var("GATEWAY_ALLOWED_ORIGINS") {
+            let origins: Vec<String> = origins_csv
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            if !origins.is_empty() {
+                self.allowed_origins = origins;
             }
         }
         if let Ok(max_body) = std::env::var("MAX_BODY_BYTES") {

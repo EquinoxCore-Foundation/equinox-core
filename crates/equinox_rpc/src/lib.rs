@@ -133,4 +133,19 @@ mod tests {
         assert_eq!(events.first().unwrap().payload["height"], 37);
         assert_eq!(events.last().unwrap().payload["height"], 100);
     }
+
+    #[test]
+    fn test_adversarial_empty_admin_token_and_deep_json_guard() {
+        let mut router = RpcRouter::new(Some("   ".to_string()));
+        let req = r#"{"jsonrpc":"2.0","method":"admin_setMining","params":[true],"id":99}"#;
+        let r_empty: JsonRpcResponse =
+            serde_json::from_str(&router.handle_raw(test_ip(), 1000, Some(""), req)).unwrap();
+        assert_eq!(r_empty.error.unwrap().code, ERR_UNAUTHORIZED);
+        assert!(!router.mining_enabled);
+
+        let deep_json = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let r_deep: JsonRpcResponse =
+            serde_json::from_str(&router.handle_raw(test_ip(), 1001, None, &deep_json)).unwrap();
+        assert!(r_deep.error.is_some());
+    }
 }

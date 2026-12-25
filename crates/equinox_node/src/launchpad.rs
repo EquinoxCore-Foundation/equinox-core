@@ -296,6 +296,7 @@ impl FairLaunchCampaign {
     }
 }
 
+#[derive(Clone)]
 pub struct FairLaunchpadRegistry {
     pub launches: BTreeMap<String, FairLaunchCampaign>,
     pub symbol_index: HashMap<String, String>,

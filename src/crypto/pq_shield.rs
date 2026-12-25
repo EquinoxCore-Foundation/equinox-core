@@ -209,13 +209,14 @@ impl MlDsa44KeyPair {
     }
 
     pub fn sign_domain(&self, domain: &[u8], payload: &[u8]) -> Result<Vec<u8>, String> {
-        let sk_arr: [u8; ML_DSA_44_SK_BYTES] = self
+        let mut sk_arr: [u8; ML_DSA_44_SK_BYTES] = self
             .sk_bytes
             .as_slice()
             .try_into()
             .map_err(|_| "Corrupt ML-DSA-44 secret key length".to_string())?;
-        let sk = ml_dsa_44::PrivateKey::try_from_bytes(sk_arr)
-            .map_err(|_| "Invalid ML-DSA-44 secret key".to_string())?;
+        let sk_res = ml_dsa_44::PrivateKey::try_from_bytes(sk_arr);
+        sk_arr.zeroize();
+        let sk = sk_res.map_err(|_| "Invalid ML-DSA-44 secret key".to_string())?;
         let digest = pq_domain_hash(domain, payload);
         let sig = sk
             .try_sign(&digest, ML_DSA_TX_CTX)

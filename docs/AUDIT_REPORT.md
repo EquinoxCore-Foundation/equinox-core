@@ -7,13 +7,29 @@
 
 ## Executive Summary
 
-A full red-team security audit was executed across consensus & supply invariants, UTXO/WAL/flat-file crash recovery, P2P network isolation & DoS boundaries, JSON-RPC / Gateway API surfaces, and cryptographic domain separation / key handling. Seven vulnerabilities (2 High, 4 Medium, 1 Low) were identified, patched with minimal consensus-safe Rust changes, verified via newly added adversarial regression tests, and confirmed end-to-end against a freshly built live `equinox_node` daemon. All **218** Rust tests across the root crate and all 8 workspace sub-crates pass **100%** offline (`0` failures).
+A full red-team security audit was executed across consensus & supply invariants, UTXO/WAL/flat-file crash recovery, P2P network isolation & DoS boundaries, JSON-RPC / Gateway API surfaces, DeFi AMM & liquidity endpoints, and cryptographic domain separation / key handling. Eight vulnerabilities (3 Critical/High, 4 Medium, 1 Low) were identified, patched with minimal consensus-safe Rust changes, verified via newly added adversarial regression tests, and confirmed across the full workspace. All **222** Rust tests across the root crate and all 8 workspace sub-crates pass **100%** offline (`0` failures).
 
 ---
 
 ## Findings & Remediations by Severity
 
-### High Severity
+### Critical & High Severity
+
+#### [C-01 / Issue #19] Unauthenticated DeFi RPC Mints LP Shares, Burns Victim LP Positions & Bypasses UTXO/Balance Settlement
+- **Location:** [dex_hooks.rs](file:///E:/equinox-core%200.2/equinox-core/crates/equinox_node/src/dex_hooks.rs), [rpc_defi.rs](file:///E:/equinox-core%200.2/equinox-core/crates/equinox_node/src/rpc_defi.rs), [runtime.rs](file:///E:/equinox-core%200.2/equinox-core/crates/equinox_node/src/runtime.rs), [rpc_http.rs](file:///E:/equinox-core%200.2/equinox-core/crates/equinox_node/src/rpc_http.rs), [main.rs](file:///E:/equinox-core%200.2/equinox-core/crates/equinox_node/src/main.rs), [engine.rs](file:///E:/equinox-core%200.2/equinox-core/crates/equinox_storage/src/engine.rs), [signer.rs](file:///E:/equinox-core%200.2/equinox-core/crates/equinox_crypto/src/signer.rs), [rpc_server.rs](file:///E:/equinox-core%200.2/equinox-core/src/rpc/rpc_server.rs)
+- **Exploit / Failure Condition:**
+  1. DeFi mutation endpoints (`eqx_addLiquidity`, `eqx_pushDexLiquidity`, `eqx_removeLiquidity`, `eqx_executeSwap`, `eqx_executeRouterSwap`, `eqx_createPool`, and `eqx_setPoolFeeTier`) accepted unauthenticated JSON-RPC requests without Ed25519 signatures, replay-safe nonces, or expiry timestamps—allowing any caller to mint LP shares, execute swaps without owning the trader key, burn a victim provider's LP position (`REMOVE_VICTIM_LP_UNSIGNED` / cross-user burn), or alter pool fee tiers.
+  2. Pool reserve updates in `DexPool` / `LiquidityPool` did not debit or credit actual account UTXOs (`UtxoStorageEngine` / `UtxoSet`) or token balances, allowing zero-balance accounts to mint LP shares and move pool reserves.
+  3. `crates/equinox_node/src/rpc_http.rs` previously emitted `Access-Control-Allow-Origin: *`, did not enforce `Content-Type: application/json` on `POST`, and permitted non-loopback binds (e.g., `0.0.0.0:18545`) without Bearer token authentication or an Origin allowlist.
+- **Fix:**
+  - **Mandatory Ed25519 Signed DeFi Mutations:** Added domain-separated (`DOMAIN_DEFI_AUTH_V1 = b"EQX_DEFI_AUTH_V1"`, root `EQX_DEFI_AUTH_V1:`) canonical payload builders and strict Ed25519 verification (`verify_canonical` / `verify_signature`) + `hash160(owner_pubkey) == expected_actor_h160` ownership checks + bounded replay-safe nonces (`nonce > 0`) + expiry (`now <= expiry`) across `eqx_addLiquidity`, `eqx_pushDexLiquidity`, `eqx_removeLiquidity`, `eqx_executeSwap`, `eqx_executeRouterSwap`, `eqx_createPool`, and `eqx_setPoolFeeTier` (enforcing `pool.owner` authorization on fee-tier updates).
+  - **Atomic Balance + Reserve Settlement:** Implemented check-stage-commit atomic debit/credit of native `EQX`/`tEQX` UTXOs (`UtxoStorageEngine::apply_testnet_dex_utxo_delta` + `NodeState::execute_dex_*` and `RpcServer::apply_root_dex_balances`) and non-EQX DEX token balances (`TestnetDexEngine::token_balances` / `RpcSharedState::dex_token_balances`) with checked `u128` arithmetic (`checked_add` / `checked_sub`). Insufficient balance rejects cleanly before mutating any UTXO, balance, pool reserve, LP share, or auth nonce.
+  - **HTTP RPC Hardening (`rpc_http.rs` + `main.rs`):** Matched `src/rpc/rpc_server.rs` security controls—added `validate_bind_policy` rejecting non-loopback binds without a non-empty Bearer token (`--rpc-bearer-token` / `EQX_RPC_BEARER_TOKEN`), constant-time `Authorization: Bearer` enforcement (`constant_time_eq`), strict `is_origin_allowlisted` (`EQX_RPC_ALLOWED_ORIGINS` + loopback/Tauri origins, no wildcard `*`), loopback `Host` header DNS-rebinding protection, and `Content-Type: application/json` (`415 Unsupported Media Type`) enforcement on `POST`.
+- **Adversarial Regression Tests:**
+  - `rpc_defi::tests::test_issue_19_unsigned_defi_rpcs_and_cross_user_lp_burn_rejected` (`ADD_LIQUIDITY_UNSIGNED`, `REMOVE_VICTIM_LP_UNSIGNED`, `EXECUTE_SWAP_UNSIGNED`, unsigned/unauthorized `createPool` & `setPoolFeeTier`, cross-user LP burn, forged pubkey/sig, replay nonce, expired signature)
+  - `rpc_defi::tests::test_issue_19_atomic_balance_reserve_mutation_and_insufficient_balance_rollback` (insufficient balance rejection without reserve/LP mutation + atomic UTXO/token debit & credit)
+  - `rpc_http::tests::test_issue_19_non_loopback_http_bind_origin_allowlist_and_bearer_auth` (non-loopback bind policy, `401` missing/wrong Bearer, `403` cross-site Origin, `415` `text/plain`, `200` valid signed request)
+  - `rpc::rpc_server::tests::test_issue_19_root_rpc_signed_defi_and_atomic_balance_guard` (root crate unsigned rejection, cross-user burn rejection, insufficient balance rollback, atomic signed roundtrip)
 
 #### [H-01] Crash-Recovery Desync Between `.wal` and `.blocks` (Startup Lockout & Orphaned Block Append)
 - **Location:** [runtime.rs](file:///E:/equinox-core%200.2/equinox-core/crates/equinox_node/src/runtime.rs#L315-L406), [runtime.rs](file:///E:/equinox-core%200.2/equinox-core/crates/equinox_node/src/runtime.rs#L667-L689), [runtime.rs](file:///E:/equinox-core%200.2/equinox-core/crates/equinox_node/src/runtime.rs#L1126-L1140)
@@ -94,16 +110,16 @@ A full red-team security audit was executed across consensus & supply invariants
 
 | Crate / Manifest | Suite / Scope | Passed | Failed | Result |
 |---|---|---:|---:|---|
-| Root `Cargo.toml` (`equinox-core`) | Unit tests (`src/main.rs`) | 110 | 0 | **PASS** |
+| Root `Cargo.toml` (`equinox-core`) | Unit tests (`src/main.rs`) | 111 | 0 | **PASS** |
 | `crates/equinox_consensus` | Unit tests | 5 | 0 | **PASS** |
 | `crates/equinox_crypto` | Unit tests | 6 | 0 | **PASS** |
 | `crates/equinox_storage` | Unit tests | 5 | 0 | **PASS** |
 | `crates/equinox_network` | Unit tests | 8 | 0 | **PASS** |
 | `crates/equinox_wallet` | Unit tests | 4 | 0 | **PASS** |
 | `crates/equinox_rpc` | Unit tests | 4 | 0 | **PASS** |
-| `crates/equinox_node` | Unit + P2P + RPC tests | 51 | 0 | **PASS** |
+| `crates/equinox_node` | Unit + P2P + RPC tests | 54 | 0 | **PASS** |
 | `crates/equinox_gateway` | Lib unit (17) + Integration (8) | 25 | 0 | **PASS** |
-| **Total** | **All 9 workspace manifests** | **218** | **0** | **100% PASS** |
+| **Total** | **All 9 workspace manifests** | **222** | **0** | **100% PASS** |
 
 ### 2. A-to-Z Live `equinox_node` Daemon Smoke-Test (Temp Data Directory)
 

@@ -1,6 +1,65 @@
+use crate::config::Network;
 use crate::crypto::keys::{verify_signature, PublicKeyBytes, SignatureBytes};
 
 const DOMAIN_SEP: &[u8] = b"EQUINOX_TOKEN_TX_V1:";
+
+fn push_lp(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+/// Builds a domain-, network-, and length-prefixed signing message for native token deployment.
+pub fn build_deploy_message_with_network(
+    network: Network,
+    chain_id: u64,
+    creator: &str,
+    name: &str,
+    ticker: &str,
+    decimals: u8,
+    total_supply: u128,
+    nonce: u64,
+    expiry_unix: u64,
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(128);
+    msg.extend_from_slice(b"EQUINOX_TOKEN_TX_V2:");
+    push_lp(&mut msg, network.as_str());
+    msg.extend_from_slice(&chain_id.to_le_bytes());
+    msg.extend_from_slice(b"DEPLOY:");
+    push_lp(&mut msg, creator.trim());
+    push_lp(&mut msg, name.trim());
+    push_lp(&mut msg, &ticker.trim().to_ascii_uppercase());
+    msg.push(decimals);
+    msg.extend_from_slice(&total_supply.to_le_bytes());
+    msg.extend_from_slice(&nonce.to_le_bytes());
+    msg.extend_from_slice(&expiry_unix.to_le_bytes());
+    msg
+}
+
+/// Builds a domain-, network-, and length-prefixed signing message for native token transfers.
+pub fn build_transfer_message_with_network(
+    network: Network,
+    chain_id: u64,
+    asset_id: &str,
+    from: &str,
+    to: &str,
+    amount: u128,
+    nonce: u64,
+    expiry_unix: u64,
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(160);
+    msg.extend_from_slice(b"EQUINOX_TOKEN_TX_V2:");
+    push_lp(&mut msg, network.as_str());
+    msg.extend_from_slice(&chain_id.to_le_bytes());
+    msg.extend_from_slice(b"TRANSFER:");
+    push_lp(&mut msg, asset_id.trim());
+    push_lp(&mut msg, from.trim());
+    push_lp(&mut msg, to.trim());
+    msg.extend_from_slice(&amount.to_le_bytes());
+    msg.extend_from_slice(&nonce.to_le_bytes());
+    msg.extend_from_slice(&expiry_unix.to_le_bytes());
+    msg
+}
 
 /// Builds a deterministic signing message for native token deployment.
 pub fn build_deploy_message_with_expiry(

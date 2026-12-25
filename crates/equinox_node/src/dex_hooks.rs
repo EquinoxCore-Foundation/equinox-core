@@ -46,6 +46,8 @@ pub const MAX_HOOK_LOGS: usize = 100;
 pub const MAX_TAG_BYTES: usize = 64;
 pub const DOMAIN_SWAP_HOOK_AUTH_V1: &[u8] = b"EQX_SWAP_HOOK_AUTH_V1";
 pub const MAX_HOOK_AUTH_NONCES: usize = 100_000;
+pub const DOMAIN_DEFI_AUTH_V1: &[u8] = b"EQX_DEFI_AUTH_V1";
+pub const MAX_DEFI_AUTH_NONCES: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeeTierPreset {
@@ -554,6 +556,7 @@ impl SwapHookExecutionLog {
 #[derive(Debug, Clone)]
 pub struct DexPool {
     pub pool_id: String,
+    pub owner: String,
     pub token_a: String,
     pub token_b: String,
     pub reserve_a: u128,
@@ -593,6 +596,7 @@ impl DexPool {
         }
         Ok(Self {
             pool_id: pid,
+            owner: builder_address.clone(),
             token_a: ta,
             token_b: tb,
             reserve_a: 0,
@@ -854,11 +858,26 @@ impl DexPool {
             return Err("Withdrawn token amounts round to zero".to_string());
         }
 
-        self.reserve_a -= out_a;
-        self.reserve_b -= out_b;
-        self.total_lp_shares -= lp_shares_to_burn;
-        if let Some(bal) = self.lp_balances.get_mut(clean_provider) {
-            *bal -= lp_shares_to_burn;
+        self.reserve_a = self
+            .reserve_a
+            .checked_sub(out_a)
+            .ok_or_else(|| "Reserve A underflow".to_string())?;
+        self.reserve_b = self
+            .reserve_b
+            .checked_sub(out_b)
+            .ok_or_else(|| "Reserve B underflow".to_string())?;
+        self.total_lp_shares = self
+            .total_lp_shares
+            .checked_sub(lp_shares_to_burn)
+            .ok_or_else(|| "Total LP shares underflow".to_string())?;
+        let next_user_shares = user_shares
+            .checked_sub(lp_shares_to_burn)
+            .ok_or_else(|| "User LP share balance underflow".to_string())?;
+        if next_user_shares == 0 {
+            self.lp_balances.remove(clean_provider);
+        } else {
+            self.lp_balances
+                .insert(clean_provider.to_string(), next_user_shares);
         }
         Ok((out_a, out_b))
     }
@@ -984,6 +1003,7 @@ impl DexPool {
             .compute_effective_fee_bps(sample_in, self.reserve_a, mempool_pending_count);
         json!({
             "pool_id": self.pool_id,
+            "owner": self.owner,
             "token_a": self.token_a,
             "token_b": self.token_b,
             "reserve_a_atomic": self.reserve_a.to_string(),
@@ -1072,10 +1092,12 @@ pub fn validate_requested_hook_id(raw: &str) -> Result<String, String> {
     }
 }
 
+#[derive(Clone)]
 pub struct TestnetDexEngine {
     pub default_builder_address: String,
     pub default_founder_treasury_address: String,
     pub pools: BTreeMap<String, DexPool>,
+    pub token_balances: HashMap<(String, [u8; 20]), u128>,
     pub community_vault: CommunityLiquidityVault,
     pub hooks: BTreeMap<String, SwapHook>,
     pub trader_last_swap_height: HashMap<(String, String), u64>,
@@ -1084,6 +1106,8 @@ pub struct TestnetDexEngine {
     pub hook_logs: Vec<SwapHookExecutionLog>,
     pub used_hook_auth_nonces: HashSet<([u8; 32], u64)>,
     pub hook_auth_nonce_order: VecDeque<([u8; 32], u64)>,
+    pub used_defi_auth_nonces: HashSet<([u8; 32], u64)>,
+    pub defi_auth_nonce_order: VecDeque<([u8; 32], u64)>,
     hook_nonce: u64,
 }
 
@@ -1107,6 +1131,7 @@ impl TestnetDexEngine {
             default_builder_address: default_builder_address.clone(),
             default_founder_treasury_address: default_founder_treasury_address.clone(),
             pools: BTreeMap::new(),
+            token_balances: HashMap::new(),
             community_vault,
             hooks: BTreeMap::new(),
             trader_last_swap_height: HashMap::new(),
@@ -1115,6 +1140,8 @@ impl TestnetDexEngine {
             hook_logs: Vec::new(),
             used_hook_auth_nonces: HashSet::new(),
             hook_auth_nonce_order: VecDeque::new(),
+            used_defi_auth_nonces: HashSet::new(),
+            defi_auth_nonce_order: VecDeque::new(),
             hook_nonce: 0,
         };
 
@@ -1143,6 +1170,7 @@ impl TestnetDexEngine {
             default_builder_address: String::new(),
             default_founder_treasury_address: String::new(),
             pools: BTreeMap::new(),
+            token_balances: HashMap::new(),
             community_vault: CommunityLiquidityVault::new("EQX".to_string(), String::new(), None),
             hooks: BTreeMap::new(),
             trader_last_swap_height: HashMap::new(),
@@ -1151,8 +1179,57 @@ impl TestnetDexEngine {
             hook_logs: Vec::new(),
             used_hook_auth_nonces: HashSet::new(),
             hook_auth_nonce_order: VecDeque::new(),
+            used_defi_auth_nonces: HashSet::new(),
+            defi_auth_nonce_order: VecDeque::new(),
             hook_nonce: 0,
         }
+    }
+
+    pub fn token_balance_of(&self, symbol: &str, owner_h160: &[u8; 20]) -> u128 {
+        self.token_balances
+            .get(&(symbol.trim().to_ascii_uppercase(), *owner_h160))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn credit_token_balance(
+        &mut self,
+        symbol: &str,
+        owner_h160: [u8; 20],
+        amount: u128,
+    ) -> Result<u128, String> {
+        let sym = symbol.trim().to_ascii_uppercase();
+        if sym.is_empty() {
+            return Err("Token symbol cannot be empty".to_string());
+        }
+        let cur = self.token_balance_of(&sym, &owner_h160);
+        let next = cur
+            .checked_add(amount)
+            .ok_or_else(|| format!("{} token balance overflow", sym))?;
+        self.token_balances.insert((sym, owner_h160), next);
+        Ok(next)
+    }
+
+    pub fn debit_token_balance(
+        &mut self,
+        symbol: &str,
+        owner_h160: &[u8; 20],
+        amount: u128,
+    ) -> Result<u128, String> {
+        let sym = symbol.trim().to_ascii_uppercase();
+        let cur = self.token_balance_of(&sym, owner_h160);
+        let next = cur.checked_sub(amount).ok_or_else(|| {
+            format!(
+                "Insufficient {} balance: available {}, required {}",
+                sym, cur, amount
+            )
+        })?;
+        if next == 0 {
+            self.token_balances.remove(&(sym, *owner_h160));
+        } else {
+            self.token_balances.insert((sym, *owner_h160), next);
+        }
+        Ok(next)
     }
 
     pub fn create_pool(
@@ -1164,6 +1241,28 @@ impl TestnetDexEngine {
         builder_address: Option<String>,
         founder_treasury_address: Option<String>,
     ) -> Result<&DexPool, String> {
+        self.create_pool_with_owner(
+            pool_id,
+            token_a,
+            token_b,
+            fee_config,
+            None,
+            builder_address,
+            founder_treasury_address,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_pool_with_owner(
+        &mut self,
+        pool_id: &str,
+        token_a: &str,
+        token_b: &str,
+        fee_config: FeeTierConfig,
+        owner_address: Option<String>,
+        builder_address: Option<String>,
+        founder_treasury_address: Option<String>,
+    ) -> Result<&DexPool, String> {
         let pid = pool_id.trim().to_string();
         if self.pools.contains_key(&pid) {
             return Err(format!("Pool '{}' already exists", pid));
@@ -1171,7 +1270,7 @@ impl TestnetDexEngine {
         let b_addr = builder_address.unwrap_or_else(|| self.default_builder_address.clone());
         let f_addr =
             founder_treasury_address.unwrap_or_else(|| self.default_founder_treasury_address.clone());
-        let pool = DexPool::new(
+        let mut pool = DexPool::new(
             pid.clone(),
             token_a.to_string(),
             token_b.to_string(),
@@ -1179,6 +1278,12 @@ impl TestnetDexEngine {
             b_addr,
             f_addr,
         )?;
+        if let Some(owner) = owner_address {
+            let clean_owner = owner.trim();
+            if !clean_owner.is_empty() {
+                pool.owner = clean_owner.to_string();
+            }
+        }
         self.pools.insert(pid.clone(), pool);
         Ok(self.pools.get(&pid).unwrap())
     }
@@ -1289,6 +1394,376 @@ impl TestnetDexEngine {
         }
         if self.used_hook_auth_nonces.insert(key) {
             self.hook_auth_nonce_order.push_back(key);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn defi_create_pool_payload(
+        chain_id: u64,
+        pool_id: &str,
+        token_a: &str,
+        token_b: &str,
+        creator: &str,
+        base_fee_bps: u64,
+        dynamic_enabled: bool,
+        builder_address: &str,
+        founder_treasury_address: &str,
+        init_a: u128,
+        init_b: u128,
+        nonce: u64,
+        expiry: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"EQX_DEFI_CREATE_POOL_V1");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        Self::push_lp_str(&mut buf, pool_id.trim());
+        Self::push_lp_str(&mut buf, &token_a.trim().to_ascii_uppercase());
+        Self::push_lp_str(&mut buf, &token_b.trim().to_ascii_uppercase());
+        Self::push_lp_str(&mut buf, creator.trim());
+        buf.extend_from_slice(&base_fee_bps.to_le_bytes());
+        buf.push(u8::from(dynamic_enabled));
+        Self::push_lp_str(&mut buf, builder_address.trim());
+        Self::push_lp_str(&mut buf, founder_treasury_address.trim());
+        buf.extend_from_slice(&init_a.to_le_bytes());
+        buf.extend_from_slice(&init_b.to_le_bytes());
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf.extend_from_slice(&expiry.to_le_bytes());
+        buf
+    }
+
+    pub fn defi_set_fee_tier_payload(
+        chain_id: u64,
+        pool_id: &str,
+        actor: &str,
+        base_fee_bps: u64,
+        dynamic_enabled: bool,
+        nonce: u64,
+        expiry: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(b"EQX_DEFI_SET_FEE_TIER_V1");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        Self::push_lp_str(&mut buf, pool_id.trim());
+        Self::push_lp_str(&mut buf, actor.trim());
+        buf.extend_from_slice(&base_fee_bps.to_le_bytes());
+        buf.push(u8::from(dynamic_enabled));
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf.extend_from_slice(&expiry.to_le_bytes());
+        buf
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn defi_add_liquidity_payload(
+        chain_id: u64,
+        pool_id: &str,
+        provider: &str,
+        amount_a: u128,
+        amount_b: u128,
+        lock_until_height: Option<u64>,
+        nonce: u64,
+        expiry: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(160);
+        buf.extend_from_slice(b"EQX_DEFI_ADD_LIQUIDITY_V1");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        Self::push_lp_str(&mut buf, pool_id.trim());
+        Self::push_lp_str(&mut buf, provider.trim());
+        buf.extend_from_slice(&amount_a.to_le_bytes());
+        buf.extend_from_slice(&amount_b.to_le_bytes());
+        match lock_until_height {
+            Some(h) => {
+                buf.push(1);
+                buf.extend_from_slice(&h.to_le_bytes());
+            }
+            None => {
+                buf.push(0);
+                buf.extend_from_slice(&0u64.to_le_bytes());
+            }
+        }
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf.extend_from_slice(&expiry.to_le_bytes());
+        buf
+    }
+
+    pub fn defi_remove_liquidity_payload(
+        chain_id: u64,
+        pool_id: &str,
+        provider: &str,
+        lp_shares: u128,
+        nonce: u64,
+        expiry: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(b"EQX_DEFI_REMOVE_LIQUIDITY_V1");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        Self::push_lp_str(&mut buf, pool_id.trim());
+        Self::push_lp_str(&mut buf, provider.trim());
+        buf.extend_from_slice(&lp_shares.to_le_bytes());
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf.extend_from_slice(&expiry.to_le_bytes());
+        buf
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn defi_execute_swap_payload(
+        chain_id: u64,
+        pool_id: &str,
+        input_token: &str,
+        amount_in: u128,
+        min_out: u128,
+        hook_id: &str,
+        trader: &str,
+        fee_tier_bps: Option<u64>,
+        nonce: u64,
+        expiry: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(192);
+        buf.extend_from_slice(b"EQX_DEFI_EXECUTE_SWAP_V1");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        Self::push_lp_str(&mut buf, pool_id.trim());
+        Self::push_lp_str(&mut buf, &input_token.trim().to_ascii_uppercase());
+        buf.extend_from_slice(&amount_in.to_le_bytes());
+        buf.extend_from_slice(&min_out.to_le_bytes());
+        Self::push_lp_str(&mut buf, hook_id.trim());
+        Self::push_lp_str(&mut buf, trader.trim());
+        match fee_tier_bps {
+            Some(bps) => {
+                buf.push(1);
+                buf.extend_from_slice(&bps.to_le_bytes());
+            }
+            None => {
+                buf.push(0);
+                buf.extend_from_slice(&0u64.to_le_bytes());
+            }
+        }
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf.extend_from_slice(&expiry.to_le_bytes());
+        buf
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn defi_create_launch_payload(
+        chain_id: u64,
+        mode: &str,
+        quote_asset: &str,
+        name: &str,
+        symbol: &str,
+        decimals: u8,
+        creator: &str,
+        total_supply_atomic: u128,
+        sale_allocation_atomic: u128,
+        lp_allocation_atomic: u128,
+        soft_cap_eqx_atomic: u128,
+        hard_cap_eqx_atomic: u128,
+        min_contribution_atomic: u128,
+        max_contribution_atomic: u128,
+        initial_eqx_liquidity_atomic: u128,
+        lp_lock_blocks: u64,
+        vesting_lock_secs: u64,
+        creator_fee_bps: u64,
+        builder_fee_bps: u64,
+        anti_snipe_max_bps: u64,
+        anti_snipe_cooldown_blocks: u64,
+        start_height: Option<u64>,
+        end_height: Option<u64>,
+        start_timestamp: Option<u64>,
+        duration_secs: Option<u64>,
+        end_timestamp: Option<u64>,
+        nonce: u64,
+        expiry: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(384);
+        buf.extend_from_slice(b"EQX_LAUNCH_CREATE_V1");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        Self::push_lp_str(&mut buf, &mode.trim().to_ascii_lowercase());
+        Self::push_lp_str(&mut buf, quote_asset.trim());
+        Self::push_lp_str(&mut buf, name.trim());
+        Self::push_lp_str(&mut buf, &symbol.trim().to_ascii_uppercase());
+        buf.push(decimals);
+        Self::push_lp_str(&mut buf, creator.trim());
+        buf.extend_from_slice(&total_supply_atomic.to_le_bytes());
+        buf.extend_from_slice(&sale_allocation_atomic.to_le_bytes());
+        buf.extend_from_slice(&lp_allocation_atomic.to_le_bytes());
+        buf.extend_from_slice(&soft_cap_eqx_atomic.to_le_bytes());
+        buf.extend_from_slice(&hard_cap_eqx_atomic.to_le_bytes());
+        buf.extend_from_slice(&min_contribution_atomic.to_le_bytes());
+        buf.extend_from_slice(&max_contribution_atomic.to_le_bytes());
+        buf.extend_from_slice(&initial_eqx_liquidity_atomic.to_le_bytes());
+        buf.extend_from_slice(&lp_lock_blocks.to_le_bytes());
+        buf.extend_from_slice(&vesting_lock_secs.to_le_bytes());
+        buf.extend_from_slice(&creator_fee_bps.to_le_bytes());
+        buf.extend_from_slice(&builder_fee_bps.to_le_bytes());
+        buf.extend_from_slice(&anti_snipe_max_bps.to_le_bytes());
+        buf.extend_from_slice(&anti_snipe_cooldown_blocks.to_le_bytes());
+        for opt in [
+            start_height,
+            end_height,
+            start_timestamp,
+            duration_secs,
+            end_timestamp,
+        ] {
+            match opt {
+                Some(v) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                None => {
+                    buf.push(0);
+                    buf.extend_from_slice(&0u64.to_le_bytes());
+                }
+            }
+        }
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf.extend_from_slice(&expiry.to_le_bytes());
+        buf
+    }
+
+    pub fn defi_contribute_launch_payload(
+        chain_id: u64,
+        launch_id: &str,
+        contributor: &str,
+        amount_atomic: u128,
+        nonce: u64,
+        expiry: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(160);
+        buf.extend_from_slice(b"EQX_LAUNCH_CONTRIBUTE_V1");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        Self::push_lp_str(&mut buf, launch_id.trim());
+        Self::push_lp_str(&mut buf, contributor.trim());
+        buf.extend_from_slice(&amount_atomic.to_le_bytes());
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf.extend_from_slice(&expiry.to_le_bytes());
+        buf
+    }
+
+    pub fn defi_finalize_launch_payload(
+        chain_id: u64,
+        launch_id: &str,
+        actor: &str,
+        fee_bps_override: Option<u64>,
+        dynamic_enabled: Option<bool>,
+        nonce: u64,
+        expiry: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(160);
+        buf.extend_from_slice(b"EQX_LAUNCH_FINALIZE_V1");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        Self::push_lp_str(&mut buf, launch_id.trim());
+        Self::push_lp_str(&mut buf, actor.trim());
+        match fee_bps_override {
+            Some(bps) => {
+                buf.push(1);
+                buf.extend_from_slice(&bps.to_le_bytes());
+            }
+            None => {
+                buf.push(0);
+                buf.extend_from_slice(&0u64.to_le_bytes());
+            }
+        }
+        buf.push(match dynamic_enabled {
+            Some(true) => 2,
+            Some(false) => 1,
+            None => 0,
+        });
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf.extend_from_slice(&expiry.to_le_bytes());
+        buf
+    }
+
+    pub fn defi_claim_launch_payload(
+        chain_id: u64,
+        launch_id: &str,
+        contributor: &str,
+        nonce: u64,
+        expiry: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(144);
+        buf.extend_from_slice(b"EQX_LAUNCH_CLAIM_V1");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        Self::push_lp_str(&mut buf, launch_id.trim());
+        Self::push_lp_str(&mut buf, contributor.trim());
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf.extend_from_slice(&expiry.to_le_bytes());
+        buf
+    }
+
+    pub fn defi_refund_launch_payload(
+        chain_id: u64,
+        launch_id: &str,
+        contributor: &str,
+        nonce: u64,
+        expiry: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(144);
+        buf.extend_from_slice(b"EQX_LAUNCH_REFUND_V1");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        Self::push_lp_str(&mut buf, launch_id.trim());
+        Self::push_lp_str(&mut buf, contributor.trim());
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf.extend_from_slice(&expiry.to_le_bytes());
+        buf
+    }
+
+    pub fn defi_cancel_launch_payload(
+        chain_id: u64,
+        launch_id: &str,
+        creator: &str,
+        nonce: u64,
+        expiry: u64,
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(144);
+        buf.extend_from_slice(b"EQX_LAUNCH_CANCEL_V1");
+        buf.extend_from_slice(&chain_id.to_le_bytes());
+        Self::push_lp_str(&mut buf, launch_id.trim());
+        Self::push_lp_str(&mut buf, creator.trim());
+        buf.extend_from_slice(&nonce.to_le_bytes());
+        buf.extend_from_slice(&expiry.to_le_bytes());
+        buf
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_defi_actor_signature(
+        &self,
+        expected_actor_h160: &[u8; 20],
+        actor_pubkey: &[u8; 32],
+        payload: &[u8],
+        signature: &[u8; 64],
+        nonce: u64,
+        expiry: u64,
+        now_ts: u64,
+    ) -> Result<(), String> {
+        if nonce == 0 {
+            return Err("Replay-resistant nonce must be greater than zero".to_string());
+        }
+        if expiry == 0 || now_ts > expiry {
+            return Err("Signed DeFi request has expired or missing valid expiry".to_string());
+        }
+        if hash160(actor_pubkey) != *expected_actor_h160 {
+            return Err("Public key does not derive the expected actor address".to_string());
+        }
+        if self.used_defi_auth_nonces.contains(&(*actor_pubkey, nonce)) {
+            return Err("Replay rejected: DeFi authorization nonce already consumed".to_string());
+        }
+        verify_canonical(actor_pubkey, DOMAIN_DEFI_AUTH_V1, payload, signature)
+            .map_err(|_| "Unauthorized: invalid Ed25519 DeFi signature".to_string())?;
+        Ok(())
+    }
+
+    pub fn record_defi_auth_nonce(&mut self, actor_pubkey: [u8; 32], nonce: u64) {
+        let key = (actor_pubkey, nonce);
+        if self.used_defi_auth_nonces.contains(&key) {
+            return;
+        }
+        while self.used_defi_auth_nonces.len() >= MAX_DEFI_AUTH_NONCES {
+            if let Some(oldest) = self.defi_auth_nonce_order.pop_front() {
+                self.used_defi_auth_nonces.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        if self.used_defi_auth_nonces.insert(key) {
+            self.defi_auth_nonce_order.push_back(key);
         }
     }
 

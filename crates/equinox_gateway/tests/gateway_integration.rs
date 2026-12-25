@@ -788,9 +788,10 @@ async fn test_f_rate_limit_api_key_body_limit_and_health_metrics() {
     }
     assert!(saw_429, "expected 429 Too Many Requests when rate limit exceeded");
 
-    // Verify /health + CORS + /metrics
+    // Verify /health + CORS Origin Allowlist + /metrics
     let health_resp = client
         .get(format!("http://{addr}/health"))
+        .header("origin", "http://127.0.0.1:5173")
         .send()
         .await
         .unwrap();
@@ -800,8 +801,19 @@ async fn test_f_rate_limit_api_key_body_limit_and_health_metrics() {
             .headers()
             .get("access-control-allow-origin")
             .unwrap(),
-        "*"
+        "http://127.0.0.1:5173"
     );
+    let evil_health_resp = client
+        .get(format!("http://{addr}/health"))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_health_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(evil_health_resp
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
     let health_json: Value = health_resp.json().await.unwrap();
     assert_eq!(health_json["status"], "ok");
     assert_eq!(health_json["bridge"]["paused"], false);

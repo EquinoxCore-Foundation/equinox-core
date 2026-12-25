@@ -25,6 +25,7 @@ pub struct EquinoxEvmEngine {
     pub chain_id: u64,
     pub db: InMemoryDB,
     pub journal: Vec<EvmJournalEntry>,
+    pub used_deploy_nonces: std::collections::HashSet<([u8; 32], u64)>,
 }
 
 impl EquinoxEvmEngine {
@@ -33,7 +34,19 @@ impl EquinoxEvmEngine {
             chain_id,
             db: InMemoryDB::default(),
             journal: Vec::new(),
+            used_deploy_nonces: std::collections::HashSet::new(),
         }
+    }
+
+    pub fn is_deploy_nonce_used(&self, pubkey: &[u8; 32], nonce: u64) -> bool {
+        self.used_deploy_nonces.contains(&(*pubkey, nonce))
+    }
+
+    pub fn record_deploy_nonce(&mut self, pubkey: [u8; 32], nonce: u64) {
+        if self.used_deploy_nonces.len() >= 10_000 {
+            self.used_deploy_nonces.clear();
+        }
+        self.used_deploy_nonces.insert((pubkey, nonce));
     }
 
     /// Credits an EVM address with EQX-wei balance for gas and value transfers.
@@ -142,6 +155,54 @@ impl EquinoxEvmEngine {
 
             evm.transact_commit()
                 .map_err(|e| format!("EVM call error: {:?}", e))?
+        };
+
+        match result {
+            ExecutionResult::Success {
+                output: Output::Call(bytes),
+                gas_used,
+                ..
+            } => Ok((bytes.to_vec(), gas_used)),
+            ExecutionResult::Success { gas_used, .. } => Ok((Vec::new(), gas_used)),
+            ExecutionResult::Revert { gas_used, output } => {
+                Err(format!("Call reverted (gas {}): {:?}", gas_used, output))
+            }
+            ExecutionResult::Halt { reason, gas_used } => {
+                Err(format!("Call halted (gas {}): {:?}", gas_used, reason))
+            }
+        }
+    }
+
+    /// Executes a strictly read-only simulation (`eth_call`) against a cloned DB snapshot
+    /// so contract storage and `self.journal` can never be mutated.
+    pub fn call_contract_readonly(
+        &self,
+        caller: Address,
+        contract: Address,
+        calldata: Vec<u8>,
+        value: U256,
+        gas_limit: u64,
+    ) -> Result<(Vec<u8>, u64), String> {
+        let chain_id = self.chain_id;
+        let mut temp_db = self.db.clone();
+        let result = {
+            let mut evm = Evm::builder()
+                .with_db(&mut temp_db)
+                .modify_cfg_env(|cfg| {
+                    cfg.chain_id = chain_id;
+                })
+                .modify_tx_env(|tx| {
+                    tx.caller = caller;
+                    tx.transact_to = TransactTo::Call(contract);
+                    tx.data = Bytes::from(calldata);
+                    tx.value = value;
+                    tx.gas_limit = gas_limit;
+                })
+                .build();
+
+            evm.transact()
+                .map_err(|e| format!("EVM call error: {:?}", e))?
+                .result
         };
 
         match result {

@@ -3,9 +3,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
-use crate::config::Network;
+use crate::config::{Network, NetworkConfig};
 use crate::crypto::keys::{verify_signature, PublicKeyBytes, SignatureBytes};
-use crate::token_auth::{build_deploy_message_with_expiry, build_transfer_message_with_expiry};
+use crate::token_auth::{build_deploy_message_with_network, build_transfer_message_with_network};
 use crate::token_registry::NativeTokenRegistry;
 use crate::wallet::address::{
     is_valid_address_for_network, verify_address_ownership_for_network,
@@ -194,7 +194,9 @@ pub fn handle_token_rpc_with_network(
                 return Some(Err((-32602, "Missing required integer expiry".to_string())));
             };
 
-            let canonical_msg = build_deploy_message_with_expiry(
+            let canonical_msg = build_deploy_message_with_network(
+                network,
+                NetworkConfig::for_network(network).chain_id,
                 &creator,
                 &name,
                 &ticker,
@@ -288,8 +290,16 @@ pub fn handle_token_rpc_with_network(
                 return Some(Err((-32602, "Missing required integer expiry".to_string())));
             };
 
-            let canonical_msg =
-                build_transfer_message_with_expiry(asset_id, from, to, amount, nonce, expiry);
+            let canonical_msg = build_transfer_message_with_network(
+                network,
+                NetworkConfig::for_network(network).chain_id,
+                asset_id,
+                from,
+                to,
+                amount,
+                nonce,
+                expiry,
+            );
 
             if let Err(err) = verify_signed_token_mutation(
                 from,
@@ -411,7 +421,9 @@ mod tests {
         expiry: u64,
     ) -> Value {
         let creator = pubkey_to_address_for_network(&kp.public_key(), net_cfg);
-        let msg = build_deploy_message_with_expiry(
+        let msg = build_deploy_message_with_network(
+            net_cfg.network,
+            net_cfg.chain_id,
             &creator,
             name,
             ticker,
@@ -445,7 +457,16 @@ mod tests {
         nonce: u64,
         expiry: u64,
     ) -> Value {
-        let msg = build_transfer_message_with_expiry(asset_id, from, to, amount, nonce, expiry);
+        let msg = build_transfer_message_with_network(
+            net_cfg.network,
+            net_cfg.chain_id,
+            asset_id,
+            from,
+            to,
+            amount,
+            nonce,
+            expiry,
+        );
         let sig = kp.sign(&msg);
         json!({
             "asset_id": asset_id,
@@ -565,7 +586,17 @@ mod tests {
         assert!(reg.assets.is_empty());
 
         // 2. Deploy signed by attacker claiming Alice's creator address must be rejected
-        let msg = build_deploy_message_with_expiry(&alice_addr, "Fake", "FAKE", 6, 1000, 1, expiry);
+        let msg = build_deploy_message_with_network(
+            Network::Mainnet,
+            net_cfg.chain_id,
+            &alice_addr,
+            "Fake",
+            "FAKE",
+            6,
+            1000,
+            1,
+            expiry,
+        );
         let forged_deploy = json!({
             "creator": alice_addr,
             "name": "Fake",
@@ -698,5 +729,58 @@ mod tests {
             res
         );
         assert_eq!(reg.assets.len(), 1);
+    }
+
+    #[test]
+    fn test_adversarial_cross_network_replay_unprefixed_address() {
+        use crate::wallet::address::pubkey_to_address;
+
+        let kp = KeyPair::from_secret_bytes([0x61u8; 32]);
+        // Legacy unprefixed E... address is accepted on BOTH Mainnet & Testnet, so
+        // network MUST be cryptographically bound into the signed message.
+        let legacy_addr = pubkey_to_address(&kp.public_key());
+        let expiry = current_unix_secs() + 300;
+        let testnet_msg = build_deploy_message_with_network(
+            Network::Testnet,
+            9333,
+            &legacy_addr,
+            "CrossNet",
+            "CNET",
+            6,
+            1_000_000,
+            1,
+            expiry,
+        );
+        let testnet_signed_params = json!({
+            "creator": legacy_addr,
+            "name": "CrossNet",
+            "ticker": "CNET",
+            "decimals": 6,
+            "total_supply": "1000000",
+            "nonce": 1,
+            "expiry": expiry,
+            "chain_id": 9333,
+            "public_key": hex::encode(kp.public_key()),
+            "signature": hex::encode(kp.sign(&testnet_signed_msg_helper(&testnet_msg)))
+        });
+
+        let mut mainnet_reg = NativeTokenRegistry::new();
+        let replay_res = handle_token_rpc_with_network(
+            "eqx_deployToken",
+            &testnet_signed_params,
+            &mut mainnet_reg,
+            None,
+            Network::Mainnet,
+        )
+        .unwrap();
+        assert!(
+            replay_res.is_err(),
+            "Testnet-signed token deploy must NEVER replay on Mainnet even for legacy E... address"
+        );
+        assert!(mainnet_reg.assets.is_empty());
+    }
+
+    fn testnet_signed_msg_helper(v: &[u8]) -> &[u8] {
+        v
     }
 }

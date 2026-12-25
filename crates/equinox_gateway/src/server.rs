@@ -6,14 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State, WebSocketUpgrade};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tower_http::cors::CorsLayer;
 
 use crate::aggregator::{
     CommunityVaultAdapter, ExternalDexAggregatorAdapter, HttpExternalDexAggregator,
@@ -146,8 +146,112 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/ws", get(handle_ws_upgrade))
         // Allow slightly larger raw bytes at Axum layer so our handler returns JSON-RPC -32004 / 413 cleanly.
         .layer(DefaultBodyLimit::max(max_body.saturating_add(4096)))
-        .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            origin_cors_middleware,
+        ))
         .with_state(state)
+}
+
+fn is_valid_optional_port(rest: &str) -> bool {
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(port_str) = rest.strip_prefix(':') else {
+        return false;
+    };
+    !port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn is_origin_allowlisted(origin: &str, configured: &[String]) -> bool {
+    let clean = origin.trim();
+    if clean.is_empty() || clean.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    if configured
+        .iter()
+        .any(|allowed| allowed.trim().eq_ignore_ascii_case(clean))
+    {
+        return true;
+    }
+    if let Ok(extra) = std::env::var("GATEWAY_ALLOWED_ORIGINS") {
+        if extra
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|allowed| allowed.eq_ignore_ascii_case(clean))
+        {
+            return true;
+        }
+    }
+    let lower = clean.to_ascii_lowercase();
+    let authority = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .or_else(|| lower.strip_prefix("tauri://"));
+    let Some(host_port) = authority else {
+        return false;
+    };
+    for host in ["localhost", "127.0.0.1", "[::1]", "tauri.localhost"] {
+        if let Some(rest) = host_port.strip_prefix(host) {
+            return is_valid_optional_port(rest);
+        }
+    }
+    false
+}
+
+async fn origin_cors_middleware(
+    State(state): State<Arc<GatewayState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let origin_opt = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    if let Some(ref origin) = origin_opt {
+        if !is_origin_allowlisted(origin, &state.config.allowed_origins) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "Forbidden: cross-site Origin is not allowlisted"
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    if req.method() == Method::OPTIONS {
+        let mut builder = Response::builder().status(StatusCode::NO_CONTENT);
+        if let Some(ref origin) = origin_opt {
+            if let Ok(hv) = HeaderValue::from_str(origin) {
+                builder = builder
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv)
+                    .header(header::VARY, "Origin")
+                    .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
+                    .header(
+                        header::ACCESS_CONTROL_ALLOW_HEADERS,
+                        "content-type, authorization, x-api-key",
+                    );
+            }
+        }
+        return builder
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response());
+    }
+
+    let mut resp = next.run(req).await;
+    if let Some(ref origin) = origin_opt {
+        if let Ok(hv) = HeaderValue::from_str(origin) {
+            resp.headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+            resp.headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Origin"));
+        }
+    }
+    resp
 }
 
 /// Spawns the 3-second Quorum/Anti-Fork Probe loop and the 1-second WebSocket Delta & Push loop.
@@ -217,7 +321,8 @@ fn trust_proxy_headers_enabled() -> bool {
 }
 
 fn client_ip_from_headers_or_conn(headers: &HeaderMap, addr: Option<SocketAddr>) -> IpAddr {
-    if trust_proxy_headers_enabled() {
+    let peer_is_loopback = addr.map(|a| a.ip().is_loopback()).unwrap_or(false);
+    if peer_is_loopback && trust_proxy_headers_enabled() {
         if let Some(fwd) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             if let Some(first) = fwd.split(',').next().map(str::trim) {
                 if let Ok(ip) = first.parse::<IpAddr>() {
@@ -1097,12 +1202,32 @@ fn is_write_rpc_method(method: &str) -> bool {
             "swap"
                 | "eqx_executeSwap"
                 | "eqx_executeRouterSwap"
+                | "eqx_addLiquidity"
+                | "eqx_pushDexLiquidity"
+                | "eqx_removeLiquidity"
+                | "eqx_createPool"
+                | "eqx_setPoolFeeTier"
+                | "eqx_registerSwapHook"
+                | "eqx_setSwapHookEnabled"
+                | "eqx_removeSwapHook"
                 | "launchpad"
                 | "eqx_createLaunch"
                 | "eqx_createFairLaunch"
                 | "eqx_buyLaunch"
                 | "eqx_contributeLaunch"
                 | "eqx_contributeFairLaunch"
+                | "eqx_finalizeLaunch"
+                | "eqx_finalizeFairLaunch"
+                | "eqx_claimLaunchTokens"
+                | "eqx_claimLaunchpadTokens"
+                | "eqx_refundLaunchpad"
+                | "eqx_cancelFairLaunch"
+                | "eqx_deployToken"
+                | "eqx_transferToken"
+                | "eqx_evmDeploy"
+                | "eqx_evmFund"
+                | "eqx_createSessionGrant"
+                | "eqx_verifyX402Payment"
                 | "faucet"
                 | "eqx_faucet"
                 | "eqx_testMint"
@@ -1182,7 +1307,7 @@ mod tests {
             .unwrap();
         let mut app = build_router(Arc::clone(&state));
 
-        // 1. POST /swap/quote -> CORS + quote breakdown
+        // 1. POST /swap/intent -> CORS origin allowlist + quote breakdown
         let (st_q, hdr_q, q_json) = call_router(
             &mut app,
             Method::POST,
@@ -1195,7 +1320,44 @@ mod tests {
         )
         .await;
         assert_eq!(st_q, StatusCode::OK);
-        assert_eq!(hdr_q.get("access-control-allow-origin").unwrap(), "*");
+        assert!(hdr_q.get("access-control-allow-origin").is_none());
+        // Disallowed cross-site Origin must be rejected (403), allowlisted loopback Origin echoed
+        let evil_req = Request::builder()
+            .method(Method::POST)
+            .uri("/swap/quote")
+            .header("content-type", "application/json")
+            .header("origin", "https://evil.example")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 44444))))
+            .body(axum::body::Body::from(
+                json!({"input_asset":"EQX","output_asset":"USDT","amount_in_atomic":(1_000 * ATOMIC_UNITS_PER_EQX).to_string()}).to_string(),
+            ))
+            .unwrap();
+        poll_fn(|cx| Service::<Request<axum::body::Body>>::poll_ready(&mut app, cx))
+            .await
+            .unwrap();
+        let evil_resp = Service::call(&mut app, evil_req).await.unwrap();
+        assert_eq!(evil_resp.status(), StatusCode::FORBIDDEN);
+        assert!(evil_resp.headers().get("access-control-allow-origin").is_none());
+
+        let local_req = Request::builder()
+            .method(Method::POST)
+            .uri("/swap/quote")
+            .header("content-type", "application/json")
+            .header("origin", "http://127.0.0.1:5173")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 44444))))
+            .body(axum::body::Body::from(
+                json!({"input_asset":"EQX","output_asset":"USDT","amount_in_atomic":(1_000 * ATOMIC_UNITS_PER_EQX).to_string()}).to_string(),
+            ))
+            .unwrap();
+        poll_fn(|cx| Service::<Request<axum::body::Body>>::poll_ready(&mut app, cx))
+            .await
+            .unwrap();
+        let local_resp = Service::call(&mut app, local_req).await.unwrap();
+        assert_eq!(local_resp.status(), StatusCode::OK);
+        assert_eq!(
+            local_resp.headers().get("access-control-allow-origin").unwrap(),
+            "http://127.0.0.1:5173"
+        );
         assert_eq!(q_json["atomic_unit"], "eqi");
         assert!(q_json["fee_breakdown"]["fee_eqi"].as_str().is_some());
         assert!(q_json["net_amount_out"].as_str().is_some());
@@ -1414,6 +1576,64 @@ mod tests {
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method {write_method} must not be allowed on /api/v1/labels"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_adversarial_gateway_security_boundaries() {
+        // 1. Bind policy rejects unauthenticated non-loopback 0.0.0.0 and allows loopback / API-key-protected
+        let default_cfg = GatewayConfig::default();
+        assert!(default_cfg.validate_bind_policy().is_err());
+        let mut keyed_cfg = GatewayConfig::default();
+        keyed_cfg.api_keys = vec!["strong-gateway-secret".to_string()];
+        assert!(keyed_cfg.validate_bind_policy().is_ok());
+        assert!(GatewayConfig::default().bridge.require_user_signature);
+
+        // 2. Unsigned /bridge/intent is rejected by default without manually toggling flags
+        let mut cfg = GatewayConfig::default();
+        cfg.demo_mode = true;
+        let state = GatewayState::with_transport(cfg, Arc::new(DemoRpcTransport::new()));
+        let mut app = build_router(Arc::clone(&state));
+        let (st_bridge, _, _) = call_router(
+            &mut app,
+            Method::POST,
+            "/bridge/intent",
+            Some(json!({
+                "source_chain": "equinox",
+                "dest_chain": "arbitrum",
+                "source_address": "Ebt19oYiFwJM8DeP1H5eGNNVskFpYs7Fmx",
+                "dest_address": "0x3f5CE5FBFe3E9af3971dD833D26bA9b5C936f0bE",
+                "amount_atomic": "1000000000",
+                "nonce": 1,
+                "expiry_secs": (GatewaySecurityGuard::now_ms() / 1000) + 300
+            })),
+        )
+        .await;
+        assert_eq!(st_bridge, StatusCode::BAD_REQUEST);
+
+        // 3. X-Forwarded-For spoofing ignored for non-loopback peer
+        let mut spoof_hdrs = HeaderMap::new();
+        spoof_hdrs.insert("x-forwarded-for", HeaderValue::from_static("9.9.9.9"));
+        let remote_peer = Some(SocketAddr::from(([203, 0, 113, 5], 12345)));
+        assert_eq!(
+            client_ip_from_headers_or_conn(&spoof_hdrs, remote_peer),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))
+        );
+
+        // 4. All DeFi/Launchpad/Token/EVM write RPC methods are recognized as mutating
+        for m in [
+            "eqx_addLiquidity",
+            "eqx_removeLiquidity",
+            "eqx_setPoolFeeTier",
+            "eqx_registerSwapHook",
+            "eqx_claimLaunchTokens",
+            "eqx_refundLaunchpad",
+            "eqx_cancelFairLaunch",
+            "eqx_deployToken",
+            "eqx_transferToken",
+            "eqx_evmDeploy",
+        ] {
+            assert!(is_write_rpc_method(m), "expected {m} to be classified as write");
         }
     }
 }

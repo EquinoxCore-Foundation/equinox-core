@@ -3,12 +3,18 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::CryptoError;
 
 pub const DOMAIN_TX_MAINNET: &[u8] = b"EQX_MAINNET_9333_TX_V1";
 pub const DOMAIN_BFT_VOTE_MAINNET: &[u8] = b"EQX_MAINNET_9333_BFT_V1";
+
+/// Constant-time byte-slice comparison for bearer tokens and authentication secrets.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
 
 /// Double-SHA256 with explicit domain tag and length prefix to block cross-chain replay attacks.
 pub fn domain_hash(domain: &[u8], payload: &[u8]) -> [u8; 32] {

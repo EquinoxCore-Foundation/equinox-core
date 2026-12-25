@@ -946,6 +946,12 @@ fn parse_signature_hex(raw: &str) -> Result<Signature, String> {
     Ok(Signature::from_bytes(&arr))
 }
 
+fn push_lp_str(h: &mut Sha256, s: &str) {
+    let bytes = s.as_bytes();
+    h.update(&(bytes.len() as u32).to_be_bytes());
+    h.update(bytes);
+}
+
 fn user_intent_signing_bytes(
     source_chain_id: u64,
     dest_chain_id: u64,
@@ -961,9 +967,8 @@ fn user_intent_signing_bytes(
     h.update(&dest_chain_id.to_be_bytes());
     h.update(&nonce.to_be_bytes());
     h.update(&expiry_secs.to_be_bytes());
-    h.update(source_addr.as_bytes());
-    h.update(b":");
-    h.update(dest_addr.as_bytes());
+    push_lp_str(&mut h, source_addr);
+    push_lp_str(&mut h, dest_addr);
     h.update(&amount_atomic.to_be_bytes());
     h.finalize().to_vec()
 }
@@ -976,12 +981,9 @@ fn attestation_signing_bytes(
 ) -> Vec<u8> {
     let mut h = Sha256::new();
     h.update(DOMAIN_BRIDGE_ATTEST_V1);
-    h.update(intent_id.as_bytes());
-    h.update(b":");
-    h.update(commitment_digest.as_bytes());
-    h.update(b":");
-    h.update(tx_hash.as_bytes());
-    h.update(b":");
+    push_lp_str(&mut h, intent_id);
+    push_lp_str(&mut h, commitment_digest);
+    push_lp_str(&mut h, tx_hash);
     h.update(&confirmations.to_be_bytes());
     h.finalize().to_vec()
 }

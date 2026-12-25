@@ -13,6 +13,7 @@ use equinox_consensus::{
 };
 use equinox_crypto::pq::{verify_mldsa44, DOMAIN_X402_PAYMENT_V1};
 use equinox_crypto::session::{verify_x402_agent_payment, x402_payment_payload, SessionKeyGrant};
+use equinox_crypto::signer::constant_time_eq;
 use equinox_network::protocol::WireMessage;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -24,15 +25,121 @@ use crate::tx::{OutputPayload, SignedTransaction, TX_VERSION_V3};
 
 const MAX_HTTP_BYTES: usize = 262_144;
 
-fn format_http_response(status: &str, body: &str, include_body: bool) -> String {
+fn extract_header_value<'a>(raw_headers: &'a str, target_name: &str) -> Option<&'a str> {
+    for line in raw_headers.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(target_name) {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn is_valid_optional_port(rest: &str) -> bool {
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(port_str) = rest.strip_prefix(':') else {
+        return false;
+    };
+    !port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn is_origin_allowlisted(origin: &str) -> bool {
+    let clean = origin.trim();
+    if clean.is_empty() || clean.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    if let Ok(extra) = std::env::var("EQX_RPC_ALLOWED_ORIGINS") {
+        if extra
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .any(|allowed| allowed.eq_ignore_ascii_case(clean))
+        {
+            return true;
+        }
+    }
+    let lower = clean.to_ascii_lowercase();
+    let authority = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .or_else(|| lower.strip_prefix("tauri://"));
+    let Some(host_port) = authority else {
+        return false;
+    };
+    if let Some(rest) = host_port.strip_prefix("localhost") {
+        return is_valid_optional_port(rest);
+    }
+    if let Some(rest) = host_port.strip_prefix("127.0.0.1") {
+        return is_valid_optional_port(rest);
+    }
+    if let Some(rest) = host_port.strip_prefix("[::1]") {
+        return is_valid_optional_port(rest);
+    }
+    if let Some(rest) = host_port.strip_prefix("tauri.localhost") {
+        return is_valid_optional_port(rest);
+    }
+    false
+}
+
+fn is_loopback_host_header(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("localhost") {
+        return is_valid_optional_port(rest);
+    }
+    if let Some(rest) = lower.strip_prefix("127.0.0.1") {
+        return is_valid_optional_port(rest);
+    }
+    if let Some(rest) = lower.strip_prefix("[::1]") {
+        return is_valid_optional_port(rest);
+    }
+    lower == "::1"
+}
+
+fn is_json_content_type(content_type: Option<&str>) -> bool {
+    let Some(raw) = content_type else {
+        return false;
+    };
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
+pub(crate) fn validate_bind_policy(bind_addr: &str, has_bearer_token: bool) -> Result<bool, String> {
+    let address: SocketAddr = bind_addr
+        .parse()
+        .map_err(|e| format!("Invalid RPC bind address ({}): {}", bind_addr, e))?;
+    let is_non_loopback = !address.ip().is_loopback();
+    if is_non_loopback && !has_bearer_token {
+        return Err("Non-loopback RPC binds require a non-empty bearer token".to_string());
+    }
+    Ok(is_non_loopback)
+}
+
+fn format_http_response_with_headers(
+    status: &str,
+    content_type: &str,
+    extra_headers: &[(String, String)],
+    body: &str,
+    include_body: bool,
+) -> String {
     let content_len = if include_body { body.len() } else { 0 };
     let body_out = if include_body { body } else { "" };
-    format!(
-        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS, HEAD\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        status,
-        content_len,
-        body_out
-    )
+    let mut raw = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+        status, content_type, content_len
+    );
+    for (name, val) in extra_headers {
+        raw.push_str(&format!("{}: {}\r\n", name, val));
+    }
+    raw.push_str("Connection: close\r\n\r\n");
+    raw.push_str(body_out);
+    raw
+}
+
+fn format_http_response(status: &str, body: &str, include_body: bool) -> String {
+    format_http_response_with_headers(status, "application/json", &[], body, include_body)
 }
 
 fn send_http_response(stream: &mut TcpStream, status: &str, body: &str) {
@@ -41,12 +148,40 @@ fn send_http_response(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
-pub(crate) fn route_http_request(
+pub(crate) fn route_http_request_with_headers(
     head: &str,
     body: &[u8],
     node: &SharedNode,
     broadcaster: &Arc<PeerBroadcaster>,
-) -> (&'static str, String, bool) {
+) -> (&'static str, &'static str, Vec<(String, String)>, String, bool) {
+    let origin_header = extract_header_value(head, "Origin");
+    if let Some(origin) = origin_header {
+        if !is_origin_allowlisted(origin) {
+            let forbidden = json!({
+                "jsonrpc": "2.0",
+                "error": {
+                    "code": -32003,
+                    "message": "Forbidden: cross-site Origin is not allowlisted"
+                },
+                "id": null
+            })
+            .to_string();
+            return (
+                "403 Forbidden",
+                "application/json; charset=utf-8",
+                Vec::new(),
+                forbidden,
+                true,
+            );
+        }
+    }
+
+    let mut cors_headers = Vec::new();
+    if let Some(origin) = origin_header {
+        cors_headers.push(("Access-Control-Allow-Origin".to_string(), origin.to_string()));
+        cors_headers.push(("Vary".to_string(), "Origin".to_string()));
+    }
+
     let request_line = head.lines().next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let http_method = parts.next().unwrap_or("");
@@ -54,11 +189,32 @@ pub(crate) fn route_http_request(
     let path = raw_target.split('?').next().unwrap_or("/");
 
     if http_method == "OPTIONS" {
-        return ("204 No Content", String::new(), false);
+        cors_headers.push((
+            "Access-Control-Allow-Methods".to_string(),
+            "POST, GET, OPTIONS, HEAD".to_string(),
+        ));
+        cors_headers.push((
+            "Access-Control-Allow-Headers".to_string(),
+            "Content-Type, Authorization".to_string(),
+        ));
+        cors_headers.push(("Access-Control-Max-Age".to_string(), "600".to_string()));
+        return (
+            "204 No Content",
+            "text/plain; charset=utf-8",
+            cors_headers,
+            String::new(),
+            false,
+        );
     }
 
     if http_method == "HEAD" {
-        return ("200 OK", String::new(), false);
+        return (
+            "200 OK",
+            "application/json",
+            cors_headers,
+            String::new(),
+            false,
+        );
     }
 
     if http_method == "GET" {
@@ -82,7 +238,13 @@ pub(crate) fn route_http_request(
                     "pending_txns": st.mempool.len()
                 })
             };
-            return ("200 OK", health.to_string(), true);
+            return (
+                "200 OK",
+                "application/json",
+                cors_headers,
+                health.to_string(),
+                true,
+            );
         }
 
         if path == "/api/v1/supply" || path == "/api/v1/circulating_supply" {
@@ -90,11 +252,34 @@ pub(crate) fn route_http_request(
                 let st = node.lock().unwrap();
                 NodeState::format_eqx(st.circulating_supply_atomic())
             };
-            return ("200 OK", supply_txt, true);
+            return (
+                "200 OK",
+                "text/plain; charset=utf-8",
+                cors_headers,
+                supply_txt,
+                true,
+            );
         }
 
         if path == "/api/v1/total_supply" || path == "/api/v1/max_supply" {
-            return ("200 OK", NodeState::format_eqx(MAX_SUPPLY_ATOMIC), true);
+            return (
+                "200 OK",
+                "text/plain; charset=utf-8",
+                cors_headers,
+                NodeState::format_eqx(MAX_SUPPLY_ATOMIC),
+                true,
+            );
+        }
+
+        let auth_check = check_bearer_and_host_auth(head, node);
+        if let Err((status, err_body)) = auth_check {
+            return (
+                status,
+                "application/json; charset=utf-8",
+                cors_headers,
+                err_body,
+                true,
+            );
         }
 
         let info = dispatch_rpc(
@@ -102,11 +287,129 @@ pub(crate) fn route_http_request(
             node,
             broadcaster,
         );
-        return ("200 OK", info.to_string(), true);
+        return (
+            "200 OK",
+            "application/json",
+            cors_headers,
+            info.to_string(),
+            true,
+        );
+    }
+
+    if http_method == "POST" {
+        let content_type = extract_header_value(head, "Content-Type");
+        if !is_json_content_type(content_type) {
+            let unsupported = json!({
+                "jsonrpc": "2.0",
+                "error": {
+                    "code": -32600,
+                    "message": "Unsupported Media Type: Content-Type must be application/json"
+                },
+                "id": null
+            })
+            .to_string();
+            return (
+                "415 Unsupported Media Type",
+                "application/json; charset=utf-8",
+                cors_headers,
+                unsupported,
+                true,
+            );
+        }
+    }
+
+    if let Err((status, err_body)) = check_bearer_and_host_auth(head, node) {
+        return (
+            status,
+            "application/json; charset=utf-8",
+            cors_headers,
+            err_body,
+            true,
+        );
     }
 
     let reply = dispatch_rpc(body, node, broadcaster);
-    ("200 OK", reply.to_string(), true)
+    (
+        "200 OK",
+        "application/json",
+        cors_headers,
+        reply.to_string(),
+        true,
+    )
+}
+
+fn check_bearer_and_host_auth(head: &str, node: &SharedNode) -> Result<(), (&'static str, String)> {
+    let (required_token, non_loopback_bound) = {
+        let st = node.lock().unwrap();
+        (
+            st.required_api_bearer_token.clone(),
+            st.rpc_non_loopback_bound,
+        )
+    };
+    let auth_header = extract_header_value(head, "Authorization");
+    if let Some(expected_token) = required_token {
+        let expected_header = format!("Bearer {}", expected_token);
+        let authorized = auth_header
+            .map(|val| constant_time_eq(val.trim().as_bytes(), expected_header.as_bytes()))
+            .unwrap_or(false);
+        if !authorized {
+            return Err((
+                "401 Unauthorized",
+                json!({
+                    "jsonrpc": "2.0",
+                    "error": {
+                        "code": -32001,
+                        "message": "Unauthorized: valid Authorization Bearer token required"
+                    },
+                    "id": null
+                })
+                .to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    if non_loopback_bound {
+        return Err((
+            "401 Unauthorized",
+            json!({
+                "jsonrpc": "2.0",
+                "error": {
+                    "code": -32001,
+                    "message": "Unauthorized: non-loopback RPC requires Bearer token"
+                },
+                "id": null
+            })
+            .to_string(),
+        ));
+    }
+    if let Some(host_hdr) = extract_header_value(head, "Host") {
+        if !is_loopback_host_header(host_hdr) {
+            return Err((
+                "403 Forbidden",
+                json!({
+                    "jsonrpc": "2.0",
+                    "error": {
+                        "code": -32003,
+                        "message": "Forbidden: non-loopback Host header rejected without Bearer authentication"
+                    },
+                    "id": null
+                })
+                .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn route_http_request(
+    head: &str,
+    body: &[u8],
+    node: &SharedNode,
+    broadcaster: &Arc<PeerBroadcaster>,
+) -> (&'static str, String, bool) {
+    let (status, _ct, _hdrs, reply_body, include_body) =
+        route_http_request_with_headers(head, body, node, broadcaster);
+    (status, reply_body, include_body)
 }
 
 fn extract_first_string_param(params: &Value) -> Option<String> {
@@ -1591,8 +1894,15 @@ fn handle_http_client(
     }
     let head = String::from_utf8_lossy(&buf[..h_end]);
     let body = &buf[h_end..buf.len().min(h_end + content_length)];
-    let (status, reply_body, include_body) = route_http_request(&head, body, &node, &broadcaster);
-    let resp = format_http_response(status, &reply_body, include_body);
+    let (status, content_type, extra_headers, reply_body, include_body) =
+        route_http_request_with_headers(&head, body, &node, &broadcaster);
+    let resp = format_http_response_with_headers(
+        status,
+        content_type,
+        &extra_headers,
+        &reply_body,
+        include_body,
+    );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
 }
@@ -1603,6 +1913,19 @@ pub fn spawn_rpc_server(
     broadcaster: Arc<PeerBroadcaster>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<SocketAddr, String> {
+    let has_bearer_token = {
+        let st = node
+            .lock()
+            .map_err(|_| "RPC state lock poisoned while checking bind policy".to_string())?;
+        st.required_api_bearer_token
+            .as_ref()
+            .map(|t| !t.trim().is_empty())
+            .unwrap_or(false)
+    };
+    let is_non_loopback = validate_bind_policy(bind_addr, has_bearer_token)?;
+    if let Ok(mut st) = node.lock() {
+        st.rpc_non_loopback_bound = is_non_loopback;
+    }
     let listener =
         TcpListener::bind(bind_addr).map_err(|e| format!("RPC bind {} failed: {}", bind_addr, e))?;
     listener
@@ -1685,8 +2008,13 @@ mod tests {
     fn test_get_health_and_root_return_200_ok_json() {
         let (node, bc, wal) = test_node("health_root");
 
-        let (status_health, body_health, inc_health) =
-            route_http_request("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", b"", &node, &bc);
+        let (status_health, ct_health, hdrs_health, body_health, inc_health) =
+            route_http_request_with_headers(
+                "GET /health HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n\r\n",
+                b"",
+                &node,
+                &bc,
+            );
         assert_eq!(status_health, "200 OK");
         assert!(inc_health);
         let json_health: Value = serde_json::from_str(&body_health).unwrap();
@@ -1695,19 +2023,37 @@ mod tests {
         assert_eq!(json_health["chain_id"], 9333);
         assert_eq!(json_health["faucet_enabled"], true);
 
-        let raw_health = format_http_response(status_health, &body_health, inc_health);
+        let raw_health = format_http_response_with_headers(
+            status_health,
+            ct_health,
+            &hdrs_health,
+            &body_health,
+            inc_health,
+        );
         assert!(raw_health.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(raw_health.contains("Content-Type: application/json\r\n"));
-        assert!(raw_health.contains("Access-Control-Allow-Origin: *\r\n"));
-        assert!(raw_health.contains("Access-Control-Allow-Methods: POST, GET, OPTIONS, HEAD\r\n"));
-        assert!(raw_health.contains("Access-Control-Allow-Headers: Content-Type, Authorization\r\n"));
+        assert!(!raw_health.contains("Access-Control-Allow-Origin: *"));
+        assert!(raw_health.contains("Access-Control-Allow-Origin: http://localhost:3000\r\n"));
+        assert!(raw_health.contains("Vary: Origin\r\n"));
 
-        let (status_opts, body_opts, inc_opts) =
-            route_http_request("OPTIONS / HTTP/1.1\r\nHost: localhost\r\n\r\n", b"", &node, &bc);
+        let (status_opts, ct_opts, hdrs_opts, body_opts, inc_opts) =
+            route_http_request_with_headers(
+                "OPTIONS / HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:8080\r\n\r\n",
+                b"",
+                &node,
+                &bc,
+            );
         assert_eq!(status_opts, "204 No Content");
         assert!(!inc_opts);
-        let raw_opts = format_http_response(status_opts, &body_opts, inc_opts);
-        assert!(raw_opts.contains("Access-Control-Allow-Origin: *\r\n"));
+        let raw_opts = format_http_response_with_headers(
+            status_opts,
+            ct_opts,
+            &hdrs_opts,
+            &body_opts,
+            inc_opts,
+        );
+        assert!(!raw_opts.contains("Access-Control-Allow-Origin: *"));
+        assert!(raw_opts.contains("Access-Control-Allow-Origin: http://127.0.0.1:8080\r\n"));
         assert!(raw_opts.contains("Access-Control-Allow-Methods: POST, GET, OPTIONS, HEAD\r\n"));
         assert!(raw_opts.contains("Access-Control-Allow-Headers: Content-Type, Authorization\r\n"));
 
@@ -1727,7 +2073,7 @@ mod tests {
         assert!(body_head.is_empty());
 
         let (status_post, body_post, inc_post) = route_http_request(
-            "POST / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\r\n",
             br#"{"jsonrpc":"2.0","method":"eqx_getChainInfo","params":[],"id":1}"#,
             &node,
             &bc,
@@ -1763,7 +2109,7 @@ mod tests {
         let rpc = |payload: Value| -> Value {
             let body = payload.to_string();
             let (_, resp_str, _) = route_http_request(
-                "POST / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\r\n",
                 body.as_bytes(),
                 &node,
                 &bc,
@@ -1934,7 +2280,7 @@ mod tests {
         let rpc = |payload: Value| -> Value {
             let body = payload.to_string();
             let (_, resp_str, _) = route_http_request(
-                "POST / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\r\n",
                 body.as_bytes(),
                 &node,
                 &bc,
@@ -2100,7 +2446,7 @@ mod tests {
         let reopened_node = Arc::new(Mutex::new(reopened));
         let replay_body = valid_x402_payload.to_string();
         let (_, replay_str, _) = route_http_request(
-            "POST / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\r\n",
             replay_body.as_bytes(),
             &reopened_node,
             &bc,
@@ -2335,5 +2681,135 @@ mod tests {
         // 7. Cleanup temporary data directory
         cleanup(&wal);
         assert!(!std::path::Path::new(&wal).exists());
+    }
+
+    #[test]
+    fn test_issue_19_non_loopback_http_bind_origin_allowlist_and_bearer_auth() {
+        use equinox_crypto::address::{encode_address_for_network, AddressNetwork};
+        use equinox_crypto::signer::SecretSeed;
+
+        let (node, bc, wal) = test_node("issue19_http_hardening");
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // 1. Bind policy: non-loopback without Bearer token MUST fail; loopback allowed
+        assert!(validate_bind_policy("127.0.0.1:18545", false).is_ok());
+        assert!(validate_bind_policy("[::1]:18545", false).is_ok());
+        assert!(validate_bind_policy("0.0.0.0:18545", false).is_err());
+        assert!(validate_bind_policy("0.0.0.0:18545", true).is_ok());
+        assert!(
+            spawn_rpc_server("0.0.0.0:0", Arc::clone(&node), Arc::clone(&bc), Arc::clone(&shutdown))
+                .is_err(),
+            "Non-loopback RPC server without bearer token must refuse to start"
+        );
+
+        // 2. Origin allowlist checks
+        assert!(is_origin_allowlisted("http://localhost:3000"));
+        assert!(is_origin_allowlisted("http://127.0.0.1:8080"));
+        assert!(is_origin_allowlisted("https://[::1]:8443"));
+        assert!(is_origin_allowlisted("tauri://localhost"));
+        assert!(!is_origin_allowlisted("null"));
+        assert!(!is_origin_allowlisted("https://evil.example"));
+        assert!(!is_origin_allowlisted("http://localhost.evil.com"));
+
+        // 3. Configure non-loopback mode + Bearer token on node
+        {
+            let mut st = node.lock().unwrap();
+            st.required_api_bearer_token = Some("issue19-secret-bearer".to_string());
+            st.rpc_non_loopback_bound = true;
+        }
+
+        let seed = SecretSeed::generate();
+        let addr = encode_address_for_network(&seed.public_key_bytes(), AddressNetwork::Testnet);
+        {
+            let mut st = node.lock().unwrap();
+            st.credit_dex_token_balance("EQX", &addr, 1_000 * ATOMIC_UNITS_PER_EQX).unwrap();
+            st.credit_dex_token_balance("USDT", &addr, 1_000 * ATOMIC_UNITS_PER_EQX).unwrap();
+        }
+        let expiry = crate::runtime::now_secs() + 600;
+        let payload = crate::dex_hooks::TestnetDexEngine::defi_add_liquidity_payload(
+            9333,
+            "EQX_USDT",
+            &addr,
+            100 * ATOMIC_UNITS_PER_EQX,
+            50 * ATOMIC_UNITS_PER_EQX,
+            None,
+            1,
+            expiry,
+        );
+        let sig = seed.sign_domain(crate::dex_hooks::DOMAIN_DEFI_AUTH_V1, &payload);
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "eqx_addLiquidity",
+            "params": {
+                "pool_id": "EQX_USDT",
+                "provider": addr,
+                "amount_a_atomic": (100 * ATOMIC_UNITS_PER_EQX).to_string(),
+                "amount_b_atomic": (50 * ATOMIC_UNITS_PER_EQX).to_string(),
+                "nonce": 1,
+                "expiry": expiry,
+                "owner_pubkey": to_hex(&seed.public_key_bytes()),
+                "owner_signature": to_hex(&sig)
+            }
+        })
+        .to_string();
+
+        // 4. Unauthorized non-loopback HTTP call (missing Authorization header) -> 401 Unauthorized
+        let no_auth_head = format!(
+            "POST / HTTP/1.1\r\nHost: 0.0.0.0:18545\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let (status_no_auth, _, _, resp_no_auth, _) =
+            route_http_request_with_headers(&no_auth_head, body.as_bytes(), &node, &bc);
+        assert_eq!(status_no_auth, "401 Unauthorized");
+        assert!(resp_no_auth.contains("Unauthorized"));
+
+        // 5. Wrong Bearer token -> 401 Unauthorized
+        let bad_auth_head = format!(
+            "POST / HTTP/1.1\r\nHost: 0.0.0.0:18545\r\nContent-Type: application/json\r\nAuthorization: Bearer wrong-token\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let (status_bad_auth, _, _, _, _) =
+            route_http_request_with_headers(&bad_auth_head, body.as_bytes(), &node, &bc);
+        assert_eq!(status_bad_auth, "401 Unauthorized");
+
+        // 6. Disallowed cross-site Origin -> 403 Forbidden (even with valid Bearer token)
+        let evil_origin_head = format!(
+            "POST / HTTP/1.1\r\nHost: 0.0.0.0:18545\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nAuthorization: Bearer issue19-secret-bearer\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let (status_evil, _, hdrs_evil, _, _) =
+            route_http_request_with_headers(&evil_origin_head, body.as_bytes(), &node, &bc);
+        assert_eq!(status_evil, "403 Forbidden");
+        assert!(hdrs_evil.is_empty());
+
+        // 7. text/plain CSRF bypass attempt -> 415 Unsupported Media Type
+        let plain_head = format!(
+            "POST / HTTP/1.1\r\nHost: 0.0.0.0:18545\r\nOrigin: http://localhost:3000\r\nContent-Type: text/plain\r\nAuthorization: Bearer issue19-secret-bearer\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let (status_plain, _, _, _, _) =
+            route_http_request_with_headers(&plain_head, body.as_bytes(), &node, &bc);
+        assert_eq!(status_plain, "415 Unsupported Media Type");
+
+        // Ensure none of the rejected HTTP calls mutated LP shares
+        assert!(
+            node.lock().unwrap().dex.pools.get("EQX_USDT").unwrap().lp_balances.get(&addr).is_none(),
+            "Rejected HTTP calls must not mutate DEX pool"
+        );
+
+        // 8. Valid non-loopback call with Bearer token + allowlisted Origin + application/json + signed DeFi payload -> 200 OK
+        let valid_head = format!(
+            "POST / HTTP/1.1\r\nHost: 0.0.0.0:18545\r\nOrigin: http://localhost:3000\r\nContent-Type: application/json\r\nAuthorization: Bearer issue19-secret-bearer\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let (status_ok, _, hdrs_ok, resp_ok, _) =
+            route_http_request_with_headers(&valid_head, body.as_bytes(), &node, &bc);
+        assert_eq!(status_ok, "200 OK");
+        assert!(hdrs_ok.iter().any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "http://localhost:3000"));
+        let parsed_ok: Value = serde_json::from_str(&resp_ok).unwrap();
+        assert_eq!(parsed_ok["result"]["ok"], true);
+
+        cleanup(&wal);
     }
 }

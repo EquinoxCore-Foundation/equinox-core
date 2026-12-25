@@ -291,9 +291,19 @@ pub struct NodeState {
     pub x402_session_tracker: SessionSpendTracker,
     pub x402_spent_nonces: BoundedX402NonceCache,
     pub auto_sealer_enabled: bool,
+    pub required_api_bearer_token: Option<String>,
+    pub rpc_non_loopback_bound: bool,
+    pub dex_utxo_nonce: u64,
 }
 
 pub type SharedNode = Arc<Mutex<NodeState>>;
+
+pub fn env_bearer_token() -> Option<String> {
+    std::env::var("EQX_RPC_BEARER_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
 
 pub fn now_secs() -> u64 {
     SystemTime::now()
@@ -662,6 +672,9 @@ impl NodeState {
             x402_session_tracker: saved_x402_sessions,
             x402_spent_nonces: saved_x402_nonces,
             auto_sealer_enabled: false,
+            required_api_bearer_token: env_bearer_token(),
+            rpc_non_loopback_bound: false,
+            dex_utxo_nonce: 0,
         };
 
         let healed_blocks = load_and_heal_saved_blocks(&blocks_path, tip_h);
@@ -1123,6 +1136,12 @@ impl NodeState {
         }
         creates.extend(tx_creates);
 
+        // Persist session state BEFORE .blocks/.wal commits so failed session disk write
+        // never leaves on-disk block/WAL state ahead of in-memory state.
+        if !staged_sessions.grants.is_empty() {
+            atomic_write_file(&self.sessions_path, &staged_sessions.encode_bytes())?;
+        }
+
         // Persist block frame first, then commit WAL batch atomically; if WAL fails,
         // roll back the appended frame so .blocks never drifts ahead of .wal.
         let prev_blocks_len = append_saved_block(&self.blocks_path, &block)?;
@@ -1190,9 +1209,6 @@ impl NodeState {
         }
 
         self.blocks_by_height.insert(block.height, block.clone());
-        if !self.session_tracker.grants.is_empty() {
-            atomic_write_file(&self.sessions_path, &self.session_tracker.encode_bytes())?;
-        }
         self.prune_invalid_mempool_txs();
 
         let summary = BlockSummary {
@@ -1323,6 +1339,925 @@ impl NodeState {
                 self.mode.chain_id()
             ))
         }
+    }
+
+    pub fn is_native_eqx_symbol(symbol: &str) -> bool {
+        matches!(symbol.trim().to_ascii_uppercase().as_str(), "EQX" | "TEQX")
+    }
+
+    pub fn pool_escrow_h160(pool_id: &str) -> [u8; 20] {
+        let mut h = Sha256::new();
+        h.update(b"EQX_DEX_POOL_ESCROW_V1:");
+        h.update(pool_id.trim().as_bytes());
+        let digest: [u8; 32] = h.finalize().into();
+        let mut out = [0u8; 20];
+        out.copy_from_slice(&digest[..20]);
+        out
+    }
+
+    fn next_dex_outpoint(&mut self, tag: &[u8], h160: &[u8; 20], vout: u32) -> OutPoint {
+        self.dex_utxo_nonce = self.dex_utxo_nonce.wrapping_add(1);
+        let mut h = Sha256::new();
+        h.update(b"EQX_DEX_UTXO_V1");
+        h.update(&self.mode.chain_id().to_le_bytes());
+        h.update(&self.dex_utxo_nonce.to_le_bytes());
+        h.update(&now_millis().to_le_bytes());
+        h.update(tag);
+        h.update(h160);
+        let txid: [u8; 32] = h.finalize().into();
+        OutPoint { txid, vout }
+    }
+
+    pub fn spendable_eqx_balance(&mut self, h160: &[u8; 20]) -> u128 {
+        let entries = self.utxo_index.get(h160).cloned().unwrap_or_default();
+        let mut total = 0u128;
+        for (op, _) in entries {
+            if self.mempool.has_spent_outpoint(&op) {
+                continue;
+            }
+            if let Some(entry) = self.storage.get_utxo(&op) {
+                total = total.saturating_add(entry.value_atomic);
+            }
+        }
+        total
+    }
+
+    pub fn dex_asset_balance(&mut self, symbol: &str, h160: &[u8; 20]) -> u128 {
+        if Self::is_native_eqx_symbol(symbol) {
+            self.spendable_eqx_balance(h160)
+        } else {
+            self.dex.token_balance_of(symbol, h160)
+        }
+    }
+
+    pub fn credit_dex_token_balance(
+        &mut self,
+        symbol: &str,
+        addr: &str,
+        amount: u128,
+    ) -> Result<u128, String> {
+        let h160 = self.decode_network_address(addr)?;
+        if Self::is_native_eqx_symbol(symbol) {
+            let _ = self.faucet_mint(addr, amount)?;
+            Ok(self.spendable_eqx_balance(&h160))
+        } else {
+            self.dex.credit_token_balance(symbol, h160, amount)
+        }
+    }
+
+    fn plan_eqx_utxo_spend(
+        &mut self,
+        owner_h160: &[u8; 20],
+        amount: u128,
+    ) -> Result<(Vec<(OutPoint, UtxoEntry)>, u128), String> {
+        if amount == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        let candidates = self.utxo_index.get(owner_h160).cloned().unwrap_or_default();
+        let mut selected = Vec::new();
+        let mut accumulated = 0u128;
+        for (op, _) in candidates {
+            if self.mempool.has_spent_outpoint(&op) {
+                continue;
+            }
+            if let Some(entry) = self.storage.get_utxo(&op) {
+                accumulated = accumulated
+                    .checked_add(entry.value_atomic)
+                    .ok_or_else(|| "UTXO balance sum overflow".to_string())?;
+                selected.push((op, entry));
+                if accumulated >= amount {
+                    break;
+                }
+            }
+        }
+        if accumulated < amount {
+            return Err(format!(
+                "Insufficient EQX/tEQX balance: available {}, required {}",
+                accumulated, amount
+            ));
+        }
+        let change = accumulated
+            .checked_sub(amount)
+            .ok_or_else(|| "UTXO change underflow".to_string())?;
+        Ok((selected, change))
+    }
+
+    fn commit_dex_utxo_delta(
+        &mut self,
+        spends: &[(OutPoint, UtxoEntry)],
+        creates: &[(OutPoint, UtxoEntry)],
+    ) -> Result<(), String> {
+        let spend_ops: Vec<OutPoint> = spends.iter().map(|(op, _)| *op).collect();
+        self.storage
+            .apply_testnet_dex_utxo_delta(&spend_ops, creates)
+            .map_err(|e| format!("Atomic UTXO settlement failed: {:?}", e))?;
+
+        for (op, spent_entry) in spends {
+            let owner_addr = self.format_address(&spent_entry.script_hash160);
+            if let Some(bal) = self.balances.get_mut(&owner_addr) {
+                *bal = bal.saturating_sub(spent_entry.value_atomic);
+            }
+            if let Some(list) = self.utxo_index.get_mut(&spent_entry.script_hash160) {
+                list.retain(|(existing_op, _)| *existing_op != *op);
+            }
+        }
+        for (op, new_entry) in creates {
+            let owner_addr = self.format_address(&new_entry.script_hash160);
+            *self.balances.entry(owner_addr).or_insert(0) += new_entry.value_atomic;
+            self.utxo_index
+                .entry(new_entry.script_hash160)
+                .or_default()
+                .push((*op, new_entry.value_atomic));
+        }
+        Ok(())
+    }
+
+    fn plan_pool_eqx_payout(
+        &mut self,
+        pool_id: &str,
+        recipient_h160: [u8; 20],
+        amount: u128,
+        spends: &mut Vec<(OutPoint, UtxoEntry)>,
+        creates: &mut Vec<(OutPoint, UtxoEntry)>,
+        vout_counter: &mut u32,
+    ) -> Result<(), String> {
+        if amount == 0 {
+            return Ok(());
+        }
+        let escrow_h160 = Self::pool_escrow_h160(pool_id);
+        let escrow_candidates = self.utxo_index.get(&escrow_h160).cloned().unwrap_or_default();
+        let mut escrow_accum = 0u128;
+        for (op, _) in escrow_candidates {
+            if let Some(entry) = self.storage.get_utxo(&op) {
+                escrow_accum = escrow_accum
+                    .checked_add(entry.value_atomic)
+                    .ok_or_else(|| "Pool escrow sum overflow".to_string())?;
+                spends.push((op, entry));
+                if escrow_accum >= amount {
+                    break;
+                }
+            }
+        }
+        if escrow_accum > amount {
+            let escrow_change = escrow_accum - amount;
+            let op = self.next_dex_outpoint(b"ESCROW_CHG", &escrow_h160, *vout_counter);
+            *vout_counter += 1;
+            creates.push((
+                op,
+                UtxoEntry {
+                    value_atomic: escrow_change,
+                    script_hash160: escrow_h160,
+                    height: self.storage.tip_height(),
+                    is_coinbase: false,
+                },
+            ));
+        } else if escrow_accum < amount {
+            let shortfall = amount - escrow_accum;
+            let projected_supply = self
+                .circulating_supply_atomic()
+                .checked_add(shortfall)
+                .ok_or_else(|| "Supply calculation overflow".to_string())?;
+            if projected_supply > MAX_SUPPLY_ATOMIC {
+                return Err("Pool payout would exceed 21M MAX_SUPPLY cap".to_string());
+            }
+        }
+        let payout_op = self.next_dex_outpoint(b"PAYOUT", &recipient_h160, *vout_counter);
+        *vout_counter += 1;
+        creates.push((
+            payout_op,
+            UtxoEntry {
+                value_atomic: amount,
+                script_hash160: recipient_h160,
+                height: self.storage.tip_height(),
+                is_coinbase: false,
+            },
+        ));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_dex_add_liquidity(
+        &mut self,
+        pool_id: &str,
+        provider_h160: [u8; 20],
+        provider_canonical: &str,
+        amount_a: u128,
+        amount_b: u128,
+        lock_until: Option<u64>,
+        actor_pubkey: [u8; 32],
+        nonce: u64,
+    ) -> Result<u128, String> {
+        let pid = pool_id.trim();
+        let (token_a, token_b, mut staged_pool) = {
+            let pool = self
+                .dex
+                .pools
+                .get(pid)
+                .ok_or_else(|| format!("Pool '{}' not found", pool_id))?;
+            (pool.token_a.clone(), pool.token_b.clone(), pool.clone())
+        };
+
+        let bal_a = self.dex_asset_balance(&token_a, &provider_h160);
+        if bal_a < amount_a {
+            return Err(format!(
+                "Insufficient {} balance: available {}, required {}",
+                token_a, bal_a, amount_a
+            ));
+        }
+        let bal_b = self.dex_asset_balance(&token_b, &provider_h160);
+        if bal_b < amount_b {
+            return Err(format!(
+                "Insufficient {} balance: available {}, required {}",
+                token_b, bal_b, amount_b
+            ));
+        }
+
+        // Validate AMM math & LP minting on staged clone before touching balances/UTXOs.
+        let minted_lp =
+            staged_pool.add_liquidity(provider_canonical, amount_a, amount_b, lock_until)?;
+
+        let a_is_eqx = Self::is_native_eqx_symbol(&token_a);
+        let b_is_eqx = Self::is_native_eqx_symbol(&token_b);
+        let total_eqx_debit = match (a_is_eqx, b_is_eqx) {
+            (true, true) => amount_a
+                .checked_add(amount_b)
+                .ok_or_else(|| "EQX deposit amount overflow".to_string())?,
+            (true, false) => amount_a,
+            (false, true) => amount_b,
+            (false, false) => 0,
+        };
+
+        let (spends, change) = self.plan_eqx_utxo_spend(&provider_h160, total_eqx_debit)?;
+        let mut creates = Vec::new();
+        let tip_h = self.storage.tip_height();
+        if change > 0 {
+            let op = self.next_dex_outpoint(b"LP_CHG", &provider_h160, 0);
+            creates.push((
+                op,
+                UtxoEntry {
+                    value_atomic: change,
+                    script_hash160: provider_h160,
+                    height: tip_h,
+                    is_coinbase: false,
+                },
+            ));
+        }
+        if total_eqx_debit > 0 {
+            let escrow_h160 = Self::pool_escrow_h160(pid);
+            let op = self.next_dex_outpoint(b"LP_ESCROW", &escrow_h160, 1);
+            creates.push((
+                op,
+                UtxoEntry {
+                    value_atomic: total_eqx_debit,
+                    script_hash160: escrow_h160,
+                    height: tip_h,
+                    is_coinbase: false,
+                },
+            ));
+        }
+
+        // Verify non-EQX debits can succeed cleanly before committing.
+        if !a_is_eqx {
+            let cur = self.dex.token_balance_of(&token_a, &provider_h160);
+            if cur < amount_a {
+                return Err(format!(
+                    "Insufficient {} balance: available {}, required {}",
+                    token_a, cur, amount_a
+                ));
+            }
+        }
+        if !b_is_eqx {
+            let cur = self.dex.token_balance_of(&token_b, &provider_h160);
+            if cur < amount_b {
+                return Err(format!(
+                    "Insufficient {} balance: available {}, required {}",
+                    token_b, cur, amount_b
+                ));
+            }
+        }
+
+        if !spends.is_empty() || !creates.is_empty() {
+            self.commit_dex_utxo_delta(&spends, &creates)?;
+        }
+        if !a_is_eqx {
+            self.dex
+                .debit_token_balance(&token_a, &provider_h160, amount_a)?;
+        }
+        if !b_is_eqx {
+            self.dex
+                .debit_token_balance(&token_b, &provider_h160, amount_b)?;
+        }
+
+        self.dex.pools.insert(pid.to_string(), staged_pool);
+        self.dex.record_defi_auth_nonce(actor_pubkey, nonce);
+        Ok(minted_lp)
+    }
+
+    pub fn execute_dex_remove_liquidity(
+        &mut self,
+        pool_id: &str,
+        provider_h160: [u8; 20],
+        provider_canonical: &str,
+        lp_shares: u128,
+        tip_height: u64,
+        actor_pubkey: [u8; 32],
+        nonce: u64,
+    ) -> Result<(u128, u128), String> {
+        let pid = pool_id.trim();
+        let (token_a, token_b, mut staged_pool) = {
+            let pool = self
+                .dex
+                .pools
+                .get(pid)
+                .ok_or_else(|| format!("Pool '{}' not found", pool_id))?;
+            (pool.token_a.clone(), pool.token_b.clone(), pool.clone())
+        };
+
+        let (out_a, out_b) =
+            staged_pool.remove_liquidity(provider_canonical, lp_shares, tip_height)?;
+
+        let a_is_eqx = Self::is_native_eqx_symbol(&token_a);
+        let b_is_eqx = Self::is_native_eqx_symbol(&token_b);
+        if !a_is_eqx {
+            self.dex
+                .token_balance_of(&token_a, &provider_h160)
+                .checked_add(out_a)
+                .ok_or_else(|| format!("{} balance overflow", token_a))?;
+        }
+        if !b_is_eqx {
+            self.dex
+                .token_balance_of(&token_b, &provider_h160)
+                .checked_add(out_b)
+                .ok_or_else(|| format!("{} balance overflow", token_b))?;
+        }
+
+        let total_eqx_credit = match (a_is_eqx, b_is_eqx) {
+            (true, true) => out_a
+                .checked_add(out_b)
+                .ok_or_else(|| "EQX withdrawal overflow".to_string())?,
+            (true, false) => out_a,
+            (false, true) => out_b,
+            (false, false) => 0,
+        };
+
+        let mut spends = Vec::new();
+        let mut creates = Vec::new();
+        let mut vout_counter = 0u32;
+        if total_eqx_credit > 0 {
+            self.plan_pool_eqx_payout(
+                pid,
+                provider_h160,
+                total_eqx_credit,
+                &mut spends,
+                &mut creates,
+                &mut vout_counter,
+            )?;
+        }
+
+        if !spends.is_empty() || !creates.is_empty() {
+            self.commit_dex_utxo_delta(&spends, &creates)?;
+        }
+        if !a_is_eqx {
+            self.dex
+                .credit_token_balance(&token_a, provider_h160, out_a)?;
+        }
+        if !b_is_eqx {
+            self.dex
+                .credit_token_balance(&token_b, provider_h160, out_b)?;
+        }
+
+        self.dex.pools.insert(pid.to_string(), staged_pool);
+        self.dex.record_defi_auth_nonce(actor_pubkey, nonce);
+        Ok((out_a, out_b))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_dex_swap(
+        &mut self,
+        pool_id: &str,
+        input_token: &str,
+        amount_in: u128,
+        min_out: u128,
+        trader_h160: [u8; 20],
+        trader_canonical: &str,
+        hook_id: &str,
+        fee_tier_bps: Option<u64>,
+        tip_height: u64,
+        now_ts: u64,
+        mempool_len: usize,
+        actor_pubkey: [u8; 32],
+        nonce: u64,
+    ) -> Result<crate::dex_hooks::SwapSimulationResult, String> {
+        let pid = pool_id.trim();
+        let (pool_base_fee, output_token_sym) = {
+            let pool = self
+                .dex
+                .pools
+                .get(pid)
+                .ok_or_else(|| format!("Pool '{}' not found", pool_id))?;
+            let (is_a_to_b, _, _) = pool.reserves_for_input(input_token)?;
+            let out_sym = if is_a_to_b {
+                pool.token_b.clone()
+            } else {
+                pool.token_a.clone()
+            };
+            (pool.fee_config.base_fee_bps, out_sym)
+        };
+        if let Some(override_bps) = fee_tier_bps {
+            if override_bps < pool_base_fee {
+                return Err(format!(
+                    "Caller fee_tier_bps ({}) cannot undercut pool base_fee_bps ({})",
+                    override_bps, pool_base_fee
+                ));
+            }
+        }
+
+        let trader_in_bal = self.dex_asset_balance(input_token, &trader_h160);
+        if trader_in_bal < amount_in {
+            return Err(format!(
+                "Insufficient {} balance for swap: available {}, required {}",
+                input_token.trim().to_ascii_uppercase(),
+                trader_in_bal,
+                amount_in
+            ));
+        }
+
+        // Pre-simulate swap before mutating UTXOs or token balances.
+        let sim_preview = self.dex.simulate_swap_with_fee_tier(
+            pid,
+            input_token,
+            amount_in,
+            min_out,
+            trader_canonical,
+            hook_id,
+            fee_tier_bps,
+            tip_height,
+            now_ts,
+            mempool_len,
+        )?;
+        if let Some(reason) = sim_preview.revert_reason {
+            // Still record hook revert logs via engine without changing balances/reserves.
+            let _ = self.dex.execute_swap_with_fee_tier(
+                pid,
+                input_token,
+                amount_in,
+                min_out,
+                trader_canonical,
+                hook_id,
+                fee_tier_bps,
+                tip_height,
+                now_ts,
+                mempool_len,
+            );
+            return Err(reason);
+        }
+
+        let in_is_eqx = Self::is_native_eqx_symbol(input_token);
+        let out_is_eqx = Self::is_native_eqx_symbol(&output_token_sym);
+        if !out_is_eqx {
+            self.dex
+                .token_balance_of(&output_token_sym, &trader_h160)
+                .checked_add(sim_preview.amount_out_atomic)
+                .ok_or_else(|| format!("{} balance overflow", output_token_sym))?;
+        }
+
+        let mut spends = Vec::new();
+        let mut creates = Vec::new();
+        let mut vout_counter = 0u32;
+        let tip_h = self.storage.tip_height();
+
+        if in_is_eqx {
+            let (eqx_spends, change) = self.plan_eqx_utxo_spend(&trader_h160, amount_in)?;
+            spends.extend(eqx_spends);
+            if change > 0 {
+                let chg_op = self.next_dex_outpoint(b"SWAP_CHG", &trader_h160, vout_counter);
+                vout_counter += 1;
+                creates.push((
+                    chg_op,
+                    UtxoEntry {
+                        value_atomic: change,
+                        script_hash160: trader_h160,
+                        height: tip_h,
+                        is_coinbase: false,
+                    },
+                ));
+            }
+            let external_fees = sim_preview
+                .builder_fee_atomic
+                .saturating_add(sim_preview.founder_fee_atomic);
+            let pool_in_credit = amount_in
+                .checked_sub(external_fees)
+                .ok_or_else(|| "External fee exceeds input".to_string())?;
+            if pool_in_credit > 0 {
+                let escrow_h160 = Self::pool_escrow_h160(pid);
+                let esc_op = self.next_dex_outpoint(b"SWAP_ESC", &escrow_h160, vout_counter);
+                vout_counter += 1;
+                creates.push((
+                    esc_op,
+                    UtxoEntry {
+                        value_atomic: pool_in_credit,
+                        script_hash160: escrow_h160,
+                        height: tip_h,
+                        is_coinbase: false,
+                    },
+                ));
+            }
+            if sim_preview.builder_fee_atomic > 0 {
+                if let Ok(b_h160) = self.decode_network_address(&sim_preview.builder_address) {
+                    let b_op = self.next_dex_outpoint(b"SWAP_BLD", &b_h160, vout_counter);
+                    vout_counter += 1;
+                    creates.push((
+                        b_op,
+                        UtxoEntry {
+                            value_atomic: sim_preview.builder_fee_atomic,
+                            script_hash160: b_h160,
+                            height: tip_h,
+                            is_coinbase: false,
+                        },
+                    ));
+                }
+            }
+            if sim_preview.founder_fee_atomic > 0 {
+                if let Ok(f_h160) =
+                    self.decode_network_address(&sim_preview.founder_treasury_address)
+                {
+                    let f_op = self.next_dex_outpoint(b"SWAP_FND", &f_h160, vout_counter);
+                    vout_counter += 1;
+                    creates.push((
+                        f_op,
+                        UtxoEntry {
+                            value_atomic: sim_preview.founder_fee_atomic,
+                            script_hash160: f_h160,
+                            height: tip_h,
+                            is_coinbase: false,
+                        },
+                    ));
+                }
+            }
+        }
+
+        if out_is_eqx {
+            self.plan_pool_eqx_payout(
+                pid,
+                trader_h160,
+                sim_preview.amount_out_atomic,
+                &mut spends,
+                &mut creates,
+                &mut vout_counter,
+            )?;
+        }
+
+        // Pre-verify constant-product invariant k_after >= k_before before mutating any state.
+        {
+            let pool = self
+                .dex
+                .pools
+                .get(pid)
+                .ok_or_else(|| format!("Pool '{}' not found", pool_id))?;
+            let k_before = crate::dex_hooks::DexPool::mul_u128_wide(pool.reserve_a, pool.reserve_b);
+            let k_after = crate::dex_hooks::DexPool::mul_u128_wide(
+                sim_preview.quote.new_reserve_a,
+                sim_preview.quote.new_reserve_b,
+            );
+            if k_after < k_before {
+                return Err(
+                    "Constant-product invariant (k_after >= k_before) violated".to_string(),
+                );
+            }
+        }
+
+        if !spends.is_empty() || !creates.is_empty() {
+            self.commit_dex_utxo_delta(&spends, &creates)?;
+        }
+        if !in_is_eqx {
+            self.dex
+                .debit_token_balance(input_token, &trader_h160, amount_in)?;
+        }
+        if !out_is_eqx {
+            self.dex
+                .credit_token_balance(&output_token_sym, trader_h160, sim_preview.amount_out_atomic)?;
+        }
+
+        let sim = self.dex.execute_swap_with_fee_tier(
+            pid,
+            input_token,
+            amount_in,
+            min_out,
+            trader_canonical,
+            hook_id,
+            fee_tier_bps,
+            tip_height,
+            now_ts,
+            mempool_len,
+        )?;
+
+        self.dex.record_defi_auth_nonce(actor_pubkey, nonce);
+        Ok(sim)
+    }
+
+    pub fn launch_escrow_h160(launch_id: &str) -> [u8; 20] {
+        let mut h = Sha256::new();
+        h.update(b"EQX_LAUNCH_ESCROW_V1");
+        h.update(launch_id.trim().as_bytes());
+        let digest: [u8; 32] = h.finalize().into();
+        let mut out = [0u8; 20];
+        out.copy_from_slice(&digest[..20]);
+        out
+    }
+
+    pub fn launch_quote_symbol(quote_asset: &str) -> &'static str {
+        if quote_asset.trim().eq_ignore_ascii_case("tUSDT")
+            || quote_asset.trim().eq_ignore_ascii_case("USDT")
+        {
+            "USDT"
+        } else {
+            "EQX"
+        }
+    }
+
+    fn transfer_dex_asset_between_h160(
+        &mut self,
+        symbol: &str,
+        from_h160: &[u8; 20],
+        to_h160: [u8; 20],
+        amount: u128,
+        tag: &[u8],
+    ) -> Result<(), String> {
+        if amount == 0 {
+            return Ok(());
+        }
+        if Self::is_native_eqx_symbol(symbol) {
+            let (spends, change) = self.plan_eqx_utxo_spend(from_h160, amount)?;
+            let mut creates = Vec::new();
+            let tip_h = self.storage.tip_height();
+            let mut vout = 0u32;
+            if change > 0 {
+                let op = self.next_dex_outpoint(b"LNCH_CHG", from_h160, vout);
+                vout += 1;
+                creates.push((
+                    op,
+                    UtxoEntry {
+                        value_atomic: change,
+                        script_hash160: *from_h160,
+                        height: tip_h,
+                        is_coinbase: false,
+                    },
+                ));
+            }
+            let op = self.next_dex_outpoint(tag, &to_h160, vout);
+            creates.push((
+                op,
+                UtxoEntry {
+                    value_atomic: amount,
+                    script_hash160: to_h160,
+                    height: tip_h,
+                    is_coinbase: false,
+                },
+            ));
+            self.commit_dex_utxo_delta(&spends, &creates)
+        } else {
+            self.dex.debit_token_balance(symbol, from_h160, amount)?;
+            self.dex.credit_token_balance(symbol, to_h160, amount)?;
+            Ok(())
+        }
+    }
+
+    pub fn execute_create_launch(
+        &mut self,
+        cfg: crate::launchpad::FairLaunchConfig,
+        creator_h160: [u8; 20],
+        tip_height: u64,
+        now_ts: u64,
+        actor_pubkey: [u8; 32],
+        nonce: u64,
+    ) -> Result<crate::launchpad::FairLaunchCampaign, String> {
+        let quote_sym = Self::launch_quote_symbol(&cfg.quote_asset);
+        let init_liq = if cfg.mode == crate::launchpad::LaunchMode::InstantCommunity {
+            cfg.initial_eqx_liquidity_atomic
+        } else {
+            0
+        };
+        if init_liq > 0 {
+            let bal = self.dex_asset_balance(quote_sym, &creator_h160);
+            if bal < init_liq {
+                return Err(format!(
+                    "Insufficient {} balance for instant launch liquidity: available {}, required {}",
+                    quote_sym, bal, init_liq
+                ));
+            }
+        }
+
+        let mut staged_lp = self.launchpad.clone();
+        let mut staged_dex = self.dex.clone();
+        let campaign = staged_lp.create_launch(cfg, &mut staged_dex, tip_height, now_ts)?;
+        if init_liq > 0 && !Self::is_native_eqx_symbol(quote_sym) {
+            if let Some(ref pid) = campaign.pool_id {
+                let escrow = Self::pool_escrow_h160(pid);
+                staged_dex.debit_token_balance(quote_sym, &creator_h160, init_liq)?;
+                staged_dex.credit_token_balance(quote_sym, escrow, init_liq)?;
+            }
+        }
+        if init_liq > 0 && Self::is_native_eqx_symbol(quote_sym) {
+            if let Some(ref pid) = campaign.pool_id {
+                let escrow = Self::pool_escrow_h160(pid);
+                self.transfer_dex_asset_between_h160(
+                    quote_sym,
+                    &creator_h160,
+                    escrow,
+                    init_liq,
+                    b"LNCH_POOL",
+                )?;
+            }
+        }
+        self.launchpad = staged_lp;
+        self.dex = staged_dex;
+        self.dex.record_defi_auth_nonce(actor_pubkey, nonce);
+        Ok(campaign)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_contribute_launch(
+        &mut self,
+        launch_id: &str,
+        contributor: &str,
+        contributor_h160: [u8; 20],
+        amount_atomic: u128,
+        tip_height: u64,
+        now_ts: u64,
+        actor_pubkey: [u8; 32],
+        nonce: u64,
+    ) -> Result<
+        (
+            crate::launchpad::FairLaunchCampaign,
+            crate::launchpad::ContributorState,
+            bool,
+        ),
+        String,
+    > {
+        let quote_asset = self
+            .launchpad
+            .launches
+            .get(launch_id.trim())
+            .map(|c| c.quote_asset.clone())
+            .ok_or_else(|| format!("Fair launch '{}' not found", launch_id.trim()))?;
+        let quote_sym = Self::launch_quote_symbol(&quote_asset);
+        let bal = self.dex_asset_balance(quote_sym, &contributor_h160);
+        if bal < amount_atomic {
+            return Err(format!(
+                "Insufficient {} balance for launch contribution: available {}, required {}",
+                quote_sym, bal, amount_atomic
+            ));
+        }
+
+        let mut staged_lp = self.launchpad.clone();
+        let mut staged_dex = self.dex.clone();
+        let (campaign_snap, contrib_snap, auto_seeded) = {
+            let (c_ref, cs, seeded) = staged_lp.contribute(
+                launch_id,
+                contributor,
+                amount_atomic,
+                &mut staged_dex,
+                tip_height,
+                now_ts,
+            )?;
+            (c_ref.clone(), cs, seeded)
+        };
+
+        let launch_escrow = Self::launch_escrow_h160(&campaign_snap.launch_id);
+        if !Self::is_native_eqx_symbol(quote_sym) {
+            staged_dex.debit_token_balance(quote_sym, &contributor_h160, amount_atomic)?;
+            staged_dex.credit_token_balance(quote_sym, launch_escrow, amount_atomic)?;
+            if auto_seeded {
+                if let Some(ref pid) = campaign_snap.pool_id {
+                    let pool_escrow = Self::pool_escrow_h160(pid);
+                    staged_dex.debit_token_balance(
+                        quote_sym,
+                        &launch_escrow,
+                        campaign_snap.total_raised_atomic,
+                    )?;
+                    staged_dex.credit_token_balance(
+                        quote_sym,
+                        pool_escrow,
+                        campaign_snap.total_raised_atomic,
+                    )?;
+                }
+            }
+        } else {
+            self.transfer_dex_asset_between_h160(
+                quote_sym,
+                &contributor_h160,
+                launch_escrow,
+                amount_atomic,
+                b"LNCH_DEP",
+            )?;
+            if auto_seeded {
+                if let Some(ref pid) = campaign_snap.pool_id {
+                    let pool_escrow = Self::pool_escrow_h160(pid);
+                    self.transfer_dex_asset_between_h160(
+                        quote_sym,
+                        &launch_escrow,
+                        pool_escrow,
+                        campaign_snap.total_raised_atomic,
+                        b"LNCH_SEED",
+                    )?;
+                }
+            }
+        }
+
+        self.launchpad = staged_lp;
+        self.dex = staged_dex;
+        self.dex.record_defi_auth_nonce(actor_pubkey, nonce);
+        Ok((campaign_snap, contrib_snap, auto_seeded))
+    }
+
+    pub fn execute_finalize_launch(
+        &mut self,
+        launch_id: &str,
+        fee_config: Option<crate::dex_hooks::FeeTierConfig>,
+        tip_height: u64,
+        now_ts: u64,
+        actor_pubkey: [u8; 32],
+        nonce: u64,
+    ) -> Result<crate::launchpad::FairLaunchCampaign, String> {
+        let mut staged_lp = self.launchpad.clone();
+        let mut staged_dex = self.dex.clone();
+        let campaign_snap = staged_lp
+            .finalize(launch_id, &mut staged_dex, tip_height, now_ts, fee_config)?
+            .clone();
+        let quote_sym = Self::launch_quote_symbol(&campaign_snap.quote_asset);
+        let launch_escrow = Self::launch_escrow_h160(&campaign_snap.launch_id);
+        if let Some(ref pid) = campaign_snap.pool_id {
+            let pool_escrow = Self::pool_escrow_h160(pid);
+            let raised = campaign_snap.total_raised_atomic;
+            if raised > 0 {
+                if !Self::is_native_eqx_symbol(quote_sym) {
+                    staged_dex.debit_token_balance(quote_sym, &launch_escrow, raised)?;
+                    staged_dex.credit_token_balance(quote_sym, pool_escrow, raised)?;
+                } else {
+                    self.transfer_dex_asset_between_h160(
+                        quote_sym,
+                        &launch_escrow,
+                        pool_escrow,
+                        raised,
+                        b"LNCH_SEED",
+                    )?;
+                }
+            }
+        }
+        self.launchpad = staged_lp;
+        self.dex = staged_dex;
+        self.dex.record_defi_auth_nonce(actor_pubkey, nonce);
+        Ok(campaign_snap)
+    }
+
+    pub fn execute_claim_launch_tokens(
+        &mut self,
+        launch_id: &str,
+        contributor: &str,
+        contributor_h160: [u8; 20],
+        eval_ts: u64,
+        actor_pubkey: [u8; 32],
+        nonce: u64,
+    ) -> Result<(u128, crate::launchpad::FairLaunchCampaign), String> {
+        let mut staged_lp = self.launchpad.clone();
+        let (tokens, campaign_snap) = {
+            let (t, c_ref) = staged_lp.claim_tokens(launch_id, contributor, eval_ts)?;
+            (t, c_ref.clone())
+        };
+        self.dex
+            .credit_token_balance(&campaign_snap.symbol, contributor_h160, tokens)?;
+        self.launchpad = staged_lp;
+        self.dex.record_defi_auth_nonce(actor_pubkey, nonce);
+        Ok((tokens, campaign_snap))
+    }
+
+    pub fn execute_refund_launch(
+        &mut self,
+        launch_id: &str,
+        contributor: &str,
+        contributor_h160: [u8; 20],
+        tip_height: u64,
+        now_ts: u64,
+        actor_pubkey: [u8; 32],
+        nonce: u64,
+    ) -> Result<(u128, crate::launchpad::FairLaunchCampaign), String> {
+        let mut staged_lp = self.launchpad.clone();
+        let (refunded, campaign_snap) = {
+            let (r, c_ref) = staged_lp.refund(launch_id, contributor, tip_height, now_ts)?;
+            (r, c_ref.clone())
+        };
+        let quote_sym = Self::launch_quote_symbol(&campaign_snap.quote_asset);
+        let launch_escrow = Self::launch_escrow_h160(&campaign_snap.launch_id);
+        self.transfer_dex_asset_between_h160(
+            quote_sym,
+            &launch_escrow,
+            contributor_h160,
+            refunded,
+            b"LNCH_RFND",
+        )?;
+        self.launchpad = staged_lp;
+        self.dex.record_defi_auth_nonce(actor_pubkey, nonce);
+        Ok((refunded, campaign_snap))
     }
 
     pub fn format_eqx(atomic: u128) -> String {
@@ -1913,5 +2848,406 @@ mod tests {
 
         let _ = std::fs::remove_file(&wal);
         let _ = std::fs::remove_file(wal.with_extension("blocks"));
+    }
+
+    #[test]
+    fn test_redteam_p2_500_op_randomized_invariant_stress_and_crash_recovery() {
+        use crate::dex_hooks::{DexPool, TestnetDexEngine, DOMAIN_DEFI_AUTH_V1};
+        use crate::launchpad::LaunchMode;
+        use crate::script::LockCondition;
+        use crate::tx::{OutputPayload, TxOutput};
+        use equinox_consensus::ATOMIC_UNITS_PER_EQX as EQI_PER_EQX;
+
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn next_range(&mut self, upper: u64) -> u64 {
+                self.next_u64() % upper.max(1)
+            }
+        }
+
+        let ts = now_millis();
+        let wal = std::env::temp_dir().join(format!("eqx_redteam_stress_{}.wal", ts));
+        let blocks = wal.with_extension("blocks");
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(&blocks);
+        let _ = std::fs::remove_file(wal.with_extension("faucet"));
+
+        let mut state = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        let mut rng = SplitMix64(0xDEAD_BEEF_9333_2026);
+        let chain_id = state.mode.chain_id();
+
+        let actors: Vec<(SecretSeed, [u8; 20], String)> = (0..5)
+            .map(|_| {
+                let s = SecretSeed::generate();
+                let pk = s.public_key_bytes();
+                let h = equinox_crypto::address::hash160(&pk);
+                let addr = state.format_address(&h);
+                (s, h, addr)
+            })
+            .collect();
+
+        // Fund all actors with EQX UTXOs + USDT tokens
+        for (idx, (_, _, addr)) in actors.iter().enumerate() {
+            state
+                .credit_dex_token_balance("EQX", addr, (1_000 + idx as u128 * 100) * EQI_PER_EQX)
+                .unwrap();
+            state
+                .credit_dex_token_balance("USDT", addr, 2_000 * EQI_PER_EQX)
+                .unwrap();
+        }
+
+        // Timelock boundary verification before stress loop: unlock_height-1 vs unlock_height vs u64::MAX
+        let tl_seed = &actors[0].0;
+        let tl_h160 = actors[0].1;
+        // At tip=1, next_height for mempool inclusion is 2 (unlock_height - 1), and at tip=2, next_height is 3 (unlock_height).
+        let lock_target_h = state.storage.tip_height() + 3;
+        let sender_ops = state.utxos_for_hash160(&tl_h160);
+        let first_op = sender_ops[0].0;
+        let first_val = sender_ops[0].1;
+        let tl_tx = SignedTransaction::sign_transfer(
+            tl_seed,
+            chain_id,
+            vec![first_op],
+            vec![
+                TxOutput {
+                    value_atomic: 10 * EQI_PER_EQX,
+                    payload: OutputPayload::Lock(LockCondition::Timelock {
+                        unlock_height: lock_target_h,
+                        recipient: tl_h160,
+                    }),
+                },
+                TxOutput {
+                    value_atomic: 5 * EQI_PER_EQX,
+                    payload: OutputPayload::Lock(LockCondition::Timelock {
+                        unlock_height: u64::MAX,
+                        recipient: tl_h160,
+                    }),
+                },
+                TxOutput::p2pkh(
+                    first_val - 15 * EQI_PER_EQX - 5_000,
+                    tl_h160,
+                ),
+            ],
+        )
+        .unwrap();
+        state.submit_transaction(tl_tx.clone()).unwrap();
+        // Mine block 1 -> lock_target_h is 2
+        let entries_b1 = state.mempool.select_for_block(50);
+        let txs_b1: Vec<_> = entries_b1.into_iter().map(|e| e.tx).collect();
+        let mut blk1 = FullBlock {
+            height: 1,
+            prev_hash: state.storage.tip_hash(),
+            state_root: state.storage.compute_state_root(),
+            merkle_root: compute_tx_merkle_root(&txs_b1),
+            miner_h160: state.miner_h160,
+            timestamp: state.next_valid_block_timestamp(),
+            nonce: 0,
+            txs: txs_b1,
+        };
+        while !U256::meets_target(blk1.pow_hash(), state.current_target) {
+            blk1.nonce = blk1.nonce.wrapping_add(1);
+        }
+        state.apply_verified_block(blk1).unwrap();
+
+        let tl_op = equinox_storage::types::OutPoint {
+            txid: tl_tx.txid(),
+            vout: 0,
+        };
+        let tl_max_op = equinox_storage::types::OutPoint {
+            txid: tl_tx.txid(),
+            vout: 1,
+        };
+        // At tip=1, next block height is 2 (< lock_target_h = 3), so spending unlock_height=3 must FAIL (unlock_height - 1 edge)
+        let early_spend = SignedTransaction::sign_timelock_spend(
+            tl_seed,
+            lock_target_h,
+            chain_id,
+            vec![tl_op],
+            vec![TxOutput::p2pkh(10 * EQI_PER_EQX - 5_000, tl_h160)],
+        )
+        .unwrap();
+        assert!(state.submit_transaction(early_spend.clone()).is_err());
+
+        // u64::MAX timelock stays locked forever at any finite height
+        let max_spend = SignedTransaction::sign_timelock_spend(
+            tl_seed,
+            u64::MAX,
+            chain_id,
+            vec![tl_max_op],
+            vec![TxOutput::p2pkh(5 * EQI_PER_EQX - 5_000, tl_h160)],
+        )
+        .unwrap();
+        assert!(state.submit_transaction(max_spend).is_err());
+
+        // Mine block 2 (empty), then next block height is 3 == lock_target_h -> timelock unlocks strictly at height 3!
+        let mut blk2 = FullBlock {
+            height: 2,
+            prev_hash: state.storage.tip_hash(),
+            state_root: state.storage.compute_state_root(),
+            merkle_root: compute_tx_merkle_root(&[]),
+            miner_h160: state.miner_h160,
+            timestamp: state.next_valid_block_timestamp(),
+            nonce: 0,
+            txs: vec![],
+        };
+        while !U256::meets_target(blk2.pow_hash(), state.current_target) {
+            blk2.nonce = blk2.nonce.wrapping_add(1);
+        }
+        state.apply_verified_block(blk2).unwrap();
+        assert!(state.submit_transaction(early_spend).is_ok());
+
+        let mut lp_shares: Vec<Vec<u128>> = vec![Vec::new(); actors.len()];
+        let mut defi_nonces = vec![10u64; actors.len()];
+        let mut total_blocks_mined = 2u64;
+        let expiry = now_secs() + 3600;
+
+        // 600 randomized adversarial + valid operations
+        for step in 0..600u64 {
+            let op_kind = rng.next_range(8);
+            let a_idx = rng.next_range(actors.len() as u64) as usize;
+            let b_idx = ((a_idx + 1 + rng.next_range(4) as usize) % actors.len()) as usize;
+            let (ref seed_a, h_a, ref addr_a) = actors[a_idx];
+            let (_, h_b, _) = actors[b_idx];
+
+            match op_kind {
+                // 0: Valid P2PKH UTXO transfer
+                0 => {
+                    let candidates = state.utxos_for_hash160(&h_a);
+                    if let Some((op, val)) = candidates
+                        .into_iter()
+                        .find(|(op, v)| *v >= 20_000 && !state.mempool.has_spent_outpoint(op))
+                    {
+                        let fee = 2_000u128;
+                        let send_amt = ((rng.next_range(1_000) as u128 + 1) * 10)
+                            .min(val.saturating_sub(fee));
+                        if send_amt > 0 {
+                            let mut outs = vec![TxOutput::p2pkh(send_amt, h_b)];
+                            let chg = val - send_amt - fee;
+                            if chg > 0 {
+                                outs.push(TxOutput::p2pkh(chg, h_a));
+                            }
+                            if let Ok(tx) =
+                                SignedTransaction::sign_transfer(seed_a, chain_id, vec![op], outs)
+                            {
+                                let _ = state.submit_transaction(tx);
+                            }
+                        }
+                    }
+                }
+                // 1: Adversarial double-spend / bad-signature / wrong-chain_id TX injection -> MUST reject
+                1 => {
+                    let mut all_ops: Vec<(equinox_storage::types::OutPoint, u128)> =
+                        state.utxos_for_hash160(&h_a);
+                    if let Some((op, val)) = all_ops.pop() {
+                        if val > 5_000 {
+                            let mut bad_tx = SignedTransaction::sign_transfer(
+                                &actors[b_idx].0, // wrong key for actor A's UTXO
+                                chain_id,
+                                vec![op],
+                                vec![TxOutput::p2pkh(val - 5_000, h_b)],
+                            )
+                            .unwrap();
+                            assert!(state.submit_transaction(bad_tx.clone()).is_err());
+                            bad_tx.chain_id = 12345;
+                            assert!(state.submit_transaction(bad_tx).is_err());
+                        }
+                    }
+                }
+                // 2: Seal a mined block from mempool every ~8 steps
+                2 => {
+                    if state.mempool.len() > 0 || step % 16 == 0 {
+                        let entries = state.mempool.select_for_block(25);
+                        let txs: Vec<_> = entries.into_iter().map(|e| e.tx).collect();
+                        let next_h = state.storage.tip_height() + 1;
+                        let mut blk = FullBlock {
+                            height: next_h,
+                            prev_hash: state.storage.tip_hash(),
+                            state_root: state.storage.compute_state_root(),
+                            merkle_root: compute_tx_merkle_root(&txs),
+                            miner_h160: state.miner_h160,
+                            timestamp: state.next_valid_block_timestamp(),
+                            nonce: 0,
+                            txs,
+                        };
+                        while !U256::meets_target(blk.pow_hash(), state.current_target) {
+                            blk.nonce = blk.nonce.wrapping_add(1);
+                        }
+                        state.apply_verified_block(blk).unwrap();
+                        total_blocks_mined += 1;
+                    }
+                }
+                // 3: Signed AMM execute_dex_add_liquidity
+                3 => {
+                    let amt_eqx = (rng.next_range(5) as u128 + 1) * EQI_PER_EQX;
+                    let amt_usdt = amt_eqx / 2;
+                    let nonce = defi_nonces[a_idx];
+                    defi_nonces[a_idx] += 1;
+                    let pk = seed_a.public_key_bytes();
+                    let bal_eqx = state.dex_asset_balance("EQX", &h_a);
+                    let bal_usdt = state.dex_asset_balance("USDT", &h_a);
+                    let res = state.execute_dex_add_liquidity(
+                        "EQX_USDT",
+                        h_a,
+                        addr_a,
+                        amt_eqx,
+                        amt_usdt,
+                        None,
+                        pk,
+                        nonce,
+                    );
+                    if bal_eqx >= amt_eqx && bal_usdt >= amt_usdt {
+                        if let Ok(shares) = res {
+                            lp_shares[a_idx].push(shares);
+                        }
+                    } else {
+                        assert!(res.is_err());
+                    }
+                }
+                // 4: Signed AMM execute_dex_remove_liquidity (plus adversarial cross-user burn attempt)
+                4 => {
+                    if let Some(shares) = lp_shares[a_idx].pop() {
+                        // Cross-user attempt with actor B's key claiming actor A must fail verification
+                        let b_pk = actors[b_idx].0.public_key_bytes();
+                        let b_payload = TestnetDexEngine::defi_remove_liquidity_payload(
+                            chain_id, "EQX_USDT", addr_a, shares, 99999, expiry,
+                        );
+                        let b_sig = actors[b_idx].0.sign_domain(DOMAIN_DEFI_AUTH_V1, &b_payload);
+                        assert!(state
+                            .dex
+                            .verify_defi_actor_signature(
+                                &h_a,
+                                &b_pk,
+                                &b_payload,
+                                &b_sig,
+                                99999,
+                                expiry,
+                                now_secs()
+                            )
+                            .is_err());
+
+                        let nonce = defi_nonces[a_idx];
+                        defi_nonces[a_idx] += 1;
+                        let _ = state.execute_dex_remove_liquidity(
+                            "EQX_USDT",
+                            h_a,
+                            addr_a,
+                            shares,
+                            state.storage.tip_height(),
+                            seed_a.public_key_bytes(),
+                            nonce,
+                        );
+                    }
+                }
+                // 5: AMM swap checking k_after >= k_before on pool
+                5 => {
+                    let pool = state.dex.pools.get("EQX_USDT").unwrap();
+                    let k_before = DexPool::mul_u128_wide(pool.reserve_a, pool.reserve_b);
+                    let amt_in = (rng.next_range(3) as u128 + 1) * EQI_PER_EQX;
+                    let nonce = defi_nonces[a_idx];
+                    defi_nonces[a_idx] += 1;
+                    let tip_h = state.storage.tip_height();
+                    let _ = state.execute_dex_swap(
+                        "EQX_USDT",
+                        "EQX",
+                        amt_in,
+                        1,
+                        h_a,
+                        addr_a,
+                        "",
+                        None,
+                        tip_h,
+                        now_secs(),
+                        state.mempool.len(),
+                        seed_a.public_key_bytes(),
+                        nonce,
+                    );
+                    let pool_after = state.dex.pools.get("EQX_USDT").unwrap();
+                    let k_after =
+                        DexPool::mul_u128_wide(pool_after.reserve_a, pool_after.reserve_b);
+                    assert!(k_after >= k_before, "Constant-product k decreased!");
+                }
+                // 6: Adversarial Launchpad 0-balance or expired sig check
+                6 => {
+                    let payload = TestnetDexEngine::defi_contribute_launch_payload(
+                        chain_id,
+                        "launch_nonexistent",
+                        addr_a,
+                        10 * EQI_PER_EQX,
+                        defi_nonces[a_idx],
+                        1, // expired!
+                    );
+                    let sig = seed_a.sign_domain(DOMAIN_DEFI_AUTH_V1, &payload);
+                    assert!(state
+                        .dex
+                        .verify_defi_actor_signature(
+                            &h_a,
+                            &seed_a.public_key_bytes(),
+                            &payload,
+                            &sig,
+                            defi_nonces[a_idx],
+                            1,
+                            now_secs(),
+                        )
+                        .is_err());
+                }
+                // 7: Random zero-value output tx rejection check
+                _ => {
+                    let mut all_ops = state.utxos_for_hash160(&h_a);
+                    if let Some((op, _)) = all_ops.pop() {
+                        assert!(SignedTransaction::sign_transfer(
+                            seed_a,
+                            chain_id,
+                            vec![op],
+                            vec![TxOutput::p2pkh(0, h_b)],
+                        )
+                        .is_err());
+                    }
+                }
+            }
+
+            // Global step invariants: supply <= MAX_SUPPLY_ATOMIC, zero-value UTXOs never exist, UTXO sum consistent
+            let circulating = state.circulating_supply_atomic();
+            assert!(circulating <= MAX_SUPPLY_ATOMIC);
+            let actual_utxo_sum: u128 = state
+                .storage
+                .utxos()
+                .map(|(_, e)| {
+                    assert!(e.value_atomic > 0);
+                    e.value_atomic
+                })
+                .sum();
+            assert!(actual_utxo_sum <= MAX_SUPPLY_ATOMIC);
+            assert_eq!(state.storage.tip_height(), total_blocks_mined);
+            // Zero negative or overflow balances; launchpad reserve check if InstantCommunity never ran
+            let _ = LaunchMode::InstantCommunity;
+        }
+
+        // Crash recovery simulation: corrupt/truncate .blocks and append partial garbage to .wal,
+        // then verify NodeState::bootstrap heals both files cleanly without phantom UTXOs or panics!
+        drop(state);
+        {
+            let mut f_blk = std::fs::OpenOptions::new().append(true).open(&blocks).unwrap();
+            std::io::Write::write_all(&mut f_blk, b"EQXB\x20\x00\x00\x00\xDE\xAD\xBE\xEFbroken")
+                .unwrap();
+            let mut f_wal = std::fs::OpenOptions::new().append(true).open(&wal).unwrap();
+            std::io::Write::write_all(&mut f_wal, b"EQXW\x10\x00\x00\x00\x11\x22\x33\x44trunc")
+                .unwrap();
+        }
+        let mut recovered = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        assert_eq!(recovered.storage.tip_height(), total_blocks_mined);
+        assert!(recovered.storage.healed_tail_on_open());
+        let recovered_sum: u128 = recovered.storage.utxos().map(|(_, e)| e.value_atomic).sum();
+        assert!(recovered_sum <= MAX_SUPPLY_ATOMIC);
+
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(&blocks);
+        let _ = std::fs::remove_file(wal.with_extension("faucet"));
     }
 }

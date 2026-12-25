@@ -1,7 +1,10 @@
 use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use revm::primitives::{Address, U256};
 use serde_json::{json, Value};
 use crate::config::{Network, NetworkConfig};
+use crate::crypto::hash::{hash160, sha256d};
+use crate::crypto::keys::{verify_signature, PublicKeyBytes, SignatureBytes};
 use crate::evm_engine::EquinoxEvmEngine;
 
 /// Maximum gas limit permitted for `eqx_evmDeploy` and `eth_call` RPC requests.
@@ -13,6 +16,38 @@ static GLOBAL_EVM: OnceLock<Mutex<EquinoxEvmEngine>> = OnceLock::new();
 
 fn evm_engine() -> &'static Mutex<EquinoxEvmEngine> {
     GLOBAL_EVM.get_or_init(|| Mutex::new(EquinoxEvmEngine::new(9333)))
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Builds a deterministic domain-, network-, and chain-separated signing payload for `eqx_evmDeploy`.
+pub fn build_evm_deploy_message(
+    network: Network,
+    chain_id: u64,
+    from: &Address,
+    bytecode: &[u8],
+    gas_limit: u64,
+    nonce: u64,
+    expiry: u64,
+) -> Vec<u8> {
+    let code_hash = sha256d(bytecode);
+    let mut msg = Vec::with_capacity(112);
+    msg.extend_from_slice(b"EQX_EVM_DEPLOY_V1:");
+    let net_bytes = network.as_str().as_bytes();
+    msg.extend_from_slice(&(net_bytes.len() as u32).to_le_bytes());
+    msg.extend_from_slice(net_bytes);
+    msg.extend_from_slice(&chain_id.to_le_bytes());
+    msg.extend_from_slice(from.as_slice());
+    msg.extend_from_slice(&code_hash);
+    msg.extend_from_slice(&gas_limit.to_le_bytes());
+    msg.extend_from_slice(&nonce.to_le_bytes());
+    msg.extend_from_slice(&expiry.to_le_bytes());
+    msg
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
@@ -154,12 +189,109 @@ pub fn handle_evm_rpc_with_config(
                 Ok(b) => b,
                 Err(e) => return Some(Err((-32602, format!("Invalid params: {}", e)))),
             };
+
+            let pubkey_hex = params
+                .get("owner_pubkey")
+                .or_else(|| params.get("public_key"))
+                .or_else(|| params.get("pubkey"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let sig_hex = params
+                .get("owner_signature")
+                .or_else(|| params.get("signature"))
+                .or_else(|| params.get("sig"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let nonce = params
+                .get("nonce")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .unwrap_or(0);
+            let expiry = params
+                .get("expiry")
+                .or_else(|| params.get("expiry_unix"))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .unwrap_or(0);
+            if pubkey_hex.is_empty() || sig_hex.is_empty() || nonce == 0 || expiry == 0 {
+                return Some(Err((
+                    -32001,
+                    "Unauthorized: eqx_evmDeploy requires owner_pubkey, owner_signature, non-zero nonce, and expiry".to_string(),
+                )));
+            }
+            if now_unix_secs() > expiry {
+                return Some(Err((
+                    -32001,
+                    "Unauthorized: eqx_evmDeploy authorization expired".to_string(),
+                )));
+            }
+            let pk_bytes = match decode_hex(pubkey_hex) {
+                Ok(b) => b,
+                Err(e) => return Some(Err((-32001, format!("Unauthorized: {}", e)))),
+            };
+            let pubkey: PublicKeyBytes = match pk_bytes.try_into() {
+                Ok(a) => a,
+                Err(_) => {
+                    return Some(Err((
+                        -32001,
+                        "Unauthorized: owner_pubkey must be 32 bytes".to_string(),
+                    )))
+                }
+            };
+            let sig_bytes = match decode_hex(sig_hex) {
+                Ok(b) => b,
+                Err(e) => return Some(Err((-32001, format!("Unauthorized: {}", e)))),
+            };
+            let signature: SignatureBytes = match sig_bytes.try_into() {
+                Ok(a) => a,
+                Err(_) => {
+                    return Some(Err((
+                        -32001,
+                        "Unauthorized: owner_signature must be 64 bytes".to_string(),
+                    )))
+                }
+            };
+            if hash160(&pubkey) != caller.0 {
+                return Some(Err((
+                    -32001,
+                    "Unauthorized: owner_pubkey does not derive 'from' EVM address".to_string(),
+                )));
+            }
+            if eng.is_deploy_nonce_used(&pubkey, nonce) {
+                return Some(Err((
+                    -32001,
+                    "Unauthorized: eqx_evmDeploy nonce already consumed".to_string(),
+                )));
+            }
+            let auth_msg = build_evm_deploy_message(
+                config.network,
+                config.chain_id,
+                &caller,
+                &bytecode,
+                gas_limit,
+                nonce,
+                expiry,
+            );
+            if !verify_signature(&pubkey, &auth_msg, &signature) {
+                return Some(Err((
+                    -32001,
+                    "Unauthorized: invalid Ed25519 signature for eqx_evmDeploy".to_string(),
+                )));
+            }
+
             match eng.deploy_contract(caller, bytecode, gas_limit) {
-                Ok((contract_addr, gas_used)) => Some(Ok(json!({
-                    "ok": true,
-                    "contract_address": encode_hex(contract_addr.as_slice()),
-                    "gas_used": gas_used
-                }))),
+                Ok((contract_addr, gas_used)) => {
+                    eng.record_deploy_nonce(pubkey, nonce);
+                    Some(Ok(json!({
+                        "ok": true,
+                        "contract_address": encode_hex(contract_addr.as_slice()),
+                        "gas_used": gas_used
+                    })))
+                }
                 Err(e) => Some(Ok(json!({"ok": false, "error": e}))),
             }
         }
@@ -199,7 +331,7 @@ pub fn handle_evm_rpc_with_config(
                 Err(e) => return Some(Err((-32602, format!("Invalid params: {}", e)))),
             };
 
-            match eng.call_contract(caller, contract, calldata, U256::ZERO, MAX_EVM_DEPLOY_GAS_LIMIT) {
+            match eng.call_contract_readonly(caller, contract, calldata, U256::ZERO, MAX_EVM_DEPLOY_GAS_LIMIT) {
                 Ok((ret_bytes, _gas_used)) => Some(Ok(Value::String(encode_hex(&ret_bytes)))),
                 Err(e) => Some(Ok(json!({"ok": false, "error": e}))),
             }
@@ -232,15 +364,49 @@ mod tests {
 
     #[test]
     fn test_evm_rpc_deploy_and_eth_call() {
-        let caller = "0x2222222222222222222222222222222222222222";
+        use crate::crypto::keys::KeyPair;
+
+        let kp = KeyPair::generate();
+        let caller_bytes = hash160(&kp.public_key());
+        let caller_addr = Address::from_slice(&caller_bytes);
+        let caller = encode_hex(caller_addr.as_slice());
         let fund = handle_evm_rpc("eqx_evmFund", &json!({ "address": caller })).unwrap();
         assert_eq!(fund["ok"], true);
+
+        let bytecode_hex = "0x69602a60005260206000f3600052600a6016f3";
+        let bytecode = decode_hex(bytecode_hex).unwrap();
+        let expiry = now_unix_secs() + 300;
+        let msg = build_evm_deploy_message(
+            Network::Testnet,
+            9333,
+            &caller_addr,
+            &bytecode,
+            MAX_EVM_DEPLOY_GAS_LIMIT,
+            1,
+            expiry,
+        );
+        let sig = kp.sign(&msg);
+
+        // Unsigned eqx_evmDeploy must fail
+        let unsigned = handle_evm_rpc(
+            "eqx_evmDeploy",
+            &json!({
+                "from": caller,
+                "bytecode": bytecode_hex
+            }),
+        )
+        .unwrap();
+        assert_eq!(unsigned["ok"], false);
 
         let deploy = handle_evm_rpc(
             "eqx_evmDeploy",
             &json!({
                 "from": caller,
-                "bytecode": "0x69602a60005260206000f3600052600a6016f3"
+                "bytecode": bytecode_hex,
+                "nonce": 1,
+                "expiry": expiry,
+                "owner_pubkey": encode_hex(&kp.public_key()),
+                "owner_signature": encode_hex(&sig)
             }),
         )
         .unwrap();
@@ -461,5 +627,109 @@ mod tests {
             .deploy_contract(Address::from([0x55; 20]), vec![0x5b, 0x60, 0x00, 0x56], u64::MAX)
             .unwrap_err();
         assert!(direct_err.contains("gas_limit"));
+    }
+
+    #[test]
+    fn test_adversarial_evm_auth_replay_and_eth_call_readonly() {
+        use crate::crypto::keys::KeyPair;
+
+        let testnet = NetworkConfig::testnet();
+        let mut eng = EquinoxEvmEngine::new(testnet.chain_id);
+        let alice = KeyPair::generate();
+        let bob = KeyPair::generate();
+        let alice_addr = Address::from_slice(&hash160(&alice.public_key()));
+        let bob_addr = Address::from_slice(&hash160(&bob.public_key()));
+        let alice_hex = encode_hex(alice_addr.as_slice());
+        let bob_hex = encode_hex(bob_addr.as_slice());
+        let expiry = now_unix_secs() + 300;
+        let bytecode_hex = "0x69602a60005260206000f3600052600a6016f3";
+        let bytecode = decode_hex(bytecode_hex).unwrap();
+
+        // 1. Cross-user impersonation (Bob signs claiming `from = alice`) rejected
+        let spoof_msg = build_evm_deploy_message(
+            Network::Testnet,
+            testnet.chain_id,
+            &alice_addr,
+            &bytecode,
+            MAX_EVM_DEPLOY_GAS_LIMIT,
+            1,
+            expiry,
+        );
+        let spoof_err = handle_evm_rpc_with_config(
+            "eqx_evmDeploy",
+            &json!({
+                "from": alice_hex,
+                "bytecode": bytecode_hex,
+                "nonce": 1,
+                "expiry": expiry,
+                "owner_pubkey": encode_hex(&bob.public_key()),
+                "owner_signature": encode_hex(&bob.sign(&spoof_msg))
+            }),
+            &testnet,
+            &mut eng,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(spoof_err.0, -32001);
+        assert!(eng.journal.is_empty());
+
+        // 2. Valid signed deploy succeeds; replay of same nonce fails; eth_call does NOT mutate journal
+        let ok_msg = build_evm_deploy_message(
+            Network::Testnet,
+            testnet.chain_id,
+            &alice_addr,
+            &bytecode,
+            MAX_EVM_DEPLOY_GAS_LIMIT,
+            1,
+            expiry,
+        );
+        let sig_hex = encode_hex(&alice.sign(&ok_msg));
+        let ok_res = handle_evm_rpc_with_config(
+            "eqx_evmDeploy",
+            &json!({
+                "from": alice_hex,
+                "bytecode": bytecode_hex,
+                "nonce": 1,
+                "expiry": expiry,
+                "owner_pubkey": encode_hex(&alice.public_key()),
+                "owner_signature": sig_hex
+            }),
+            &testnet,
+            &mut eng,
+        )
+        .unwrap()
+        .unwrap();
+        let contract_addr = ok_res["contract_address"].as_str().unwrap().to_string();
+        assert_eq!(eng.journal.len(), 1);
+
+        // Replay must fail
+        let replay_err = handle_evm_rpc_with_config(
+            "eqx_evmDeploy",
+            &json!({
+                "from": alice_hex,
+                "bytecode": bytecode_hex,
+                "nonce": 1,
+                "expiry": expiry,
+                "owner_pubkey": encode_hex(&alice.public_key()),
+                "owner_signature": sig_hex
+            }),
+            &testnet,
+            &mut eng,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(replay_err.0, -32001);
+
+        // Read-only eth_call must NOT append to journal or mutate DB
+        let call_res = handle_evm_rpc_with_config(
+            "eth_call",
+            &json!([{ "from": bob_hex, "to": contract_addr, "data": "0x" }, "latest"]),
+            &testnet,
+            &mut eng,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(call_res.as_str().unwrap().ends_with("2a"));
+        assert_eq!(eng.journal.len(), 1, "eth_call must remain strictly read-only");
     }
 }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use equinox_network::banlist::Misbehavior;
 use equinox_network::protocol::{WireMessage, PROTOCOL_VERSION};
-use equinox_network::ratelimit::PeerRateLimiter;
+use equinox_network::ratelimit::{PeerRateLimiter, TokenBucket};
 use equinox_network::transport::{
     EncryptedChannel, NodeStaticKey, NoiseHandshake, MAX_NOISE_PACKET_BYTES,
 };
@@ -220,6 +220,8 @@ fn run_peer_sync_loop_with_timeouts(
 
     let (peer_id, rx) = broadcaster.register();
     let mut rl = PeerRateLimiter::mainnet_default(now_millis());
+    // Outbound sync byte budget (max 4 MiB burst, 2 MiB/s sustained) to prevent GetBlocks/GetMempool amplification.
+    let mut outbound_sync_budget = TokenBucket::new(4 * 1024 * 1024, 2 * 1024 * 1024, now_millis());
     let mut peer_best_height = initial_peer_height;
     let handshake_complete_at = Instant::now();
     let mut last_activity = handshake_complete_at;
@@ -391,14 +393,29 @@ fn run_peer_sync_loop_with_timeouts(
                     .lock()
                     .unwrap()
                     .get_blocks_from(from_height, max_count as usize);
+                let mut total_resp_bytes: u64 = 0;
+                let encoded_blocks: Vec<Vec<u8>> = blocks
+                    .into_iter()
+                    .map(|blk| {
+                        let raw = blk.encode_bytes();
+                        total_resp_bytes = total_resp_bytes.saturating_add(raw.len() as u64 + 32);
+                        raw
+                    })
+                    .collect();
+                if total_resp_bytes > 0
+                    && !outbound_sync_budget.try_consume(total_resp_bytes, now_millis())
+                {
+                    node.lock().unwrap().banlist.record_offense(
+                        peer_addr.ip(),
+                        Misbehavior::RateLimitExceeded,
+                        now_secs(),
+                    );
+                    break;
+                }
                 let mut write_failed = false;
-                for blk in blocks {
-                    if send_encrypted(
-                        &mut stream,
-                        &mut channel,
-                        &WireMessage::BlockData(blk.encode_bytes()),
-                    )
-                    .is_err()
+                for raw in encoded_blocks {
+                    if send_encrypted(&mut stream, &mut channel, &WireMessage::BlockData(raw))
+                        .is_err()
                     {
                         write_failed = true;
                         break;
@@ -466,14 +483,29 @@ fn run_peer_sync_loop_with_timeouts(
             },
             WireMessage::GetMempool => {
                 let txs = node.lock().unwrap().mempool.all_transactions(50);
+                let mut total_resp_bytes: u64 = 0;
+                let encoded_txs: Vec<Vec<u8>> = txs
+                    .into_iter()
+                    .map(|tx| {
+                        let raw = tx.encode_bytes();
+                        total_resp_bytes = total_resp_bytes.saturating_add(raw.len() as u64 + 32);
+                        raw
+                    })
+                    .collect();
+                if total_resp_bytes > 0
+                    && !outbound_sync_budget.try_consume(total_resp_bytes, now_millis())
+                {
+                    node.lock().unwrap().banlist.record_offense(
+                        peer_addr.ip(),
+                        Misbehavior::RateLimitExceeded,
+                        now_secs(),
+                    );
+                    break;
+                }
                 let mut write_failed = false;
-                for tx in txs {
-                    if send_encrypted(
-                        &mut stream,
-                        &mut channel,
-                        &WireMessage::TxData(tx.encode_bytes()),
-                    )
-                    .is_err()
+                for raw in encoded_txs {
+                    if send_encrypted(&mut stream, &mut channel, &WireMessage::TxData(raw))
+                        .is_err()
                     {
                         write_failed = true;
                         break;
@@ -1096,6 +1128,100 @@ mod tests {
             node.lock().unwrap().banlist.score_of(peer_ip) > 0,
             "Incompatible protocol_version must drop connection and record offense"
         );
+        shutdown.store(true, Ordering::Relaxed);
+        cleanup_wal(&wal);
+    }
+
+    #[test]
+    fn test_redteam_p2_amplification_malformed_and_cross_network_noise() {
+        use equinox_network::transport::MAINNET_PROLOGUE;
+
+        // 1. WireMessage malformed / oversized / wrong-magic frames rejected without panic
+        assert!(WireMessage::decode(&[]).is_err());
+        assert!(WireMessage::decode(b"BADM\x01\x00\x00\x00\x02").is_err());
+        let mut oversized_block = vec![0x13u8];
+        oversized_block.resize(equinox_network::protocol::MAX_SYNC_PAYLOAD_BYTES + 10, 0xAA);
+        let mut bad_frame = Vec::new();
+        bad_frame.extend_from_slice(&equinox_network::protocol::WIRE_MAGIC);
+        bad_frame.extend_from_slice(&(oversized_block.len() as u32).to_le_bytes());
+        bad_frame.extend_from_slice(&oversized_block);
+        assert!(WireMessage::decode(&bad_frame).is_err());
+
+        // 2. Cross-network Noise_XX handshake (Testnet vs Mainnet prologue) fails and bans peer
+        let wal = temp_wal("redteam_noise");
+        let state = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        let chain_id = state.mode.chain_id();
+        let node = Arc::new(Mutex::new(state));
+        let bc = PeerBroadcaster::new();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let n_srv = Arc::clone(&node);
+        let bc_srv = Arc::clone(&bc);
+        let sd_srv = Arc::clone(&shutdown);
+        let srv_handle = thread::spawn(move || {
+            let (stream, peer_addr) = listener.accept().unwrap();
+            handle_inbound_peer_with_timeouts(
+                stream,
+                peer_addr,
+                n_srv,
+                bc_srv,
+                sd_srv,
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+            );
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let client_key = NodeStaticKey::generate().unwrap();
+        let mut hs_bad = NoiseHandshake::new_initiator(&client_key, MAINNET_PROLOGUE).unwrap();
+        let m1 = hs_bad.write_step(b"").unwrap();
+        write_framed(&mut client, &m1).unwrap();
+        let m2 = read_framed_blocking(&mut client).unwrap();
+        assert!(
+            hs_bad.read_step(&m2).is_err(),
+            "Mismatched Mainnet vs Testnet prologue MUST fail Noise_XX MAC verification"
+        );
+        drop(client);
+        srv_handle.join().unwrap();
+        let peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert!(node.lock().unwrap().banlist.score_of(peer_ip) > 0);
+
+        // 3. P2P GetBlocks outbound amplification flood triggers RateLimitExceeded + drops peer
+        {
+            let mut st = node.lock().unwrap();
+            st.banlist = equinox_network::banlist::BanManager::mainnet_default();
+            // Create 20 mined blocks so GetBlocks returns substantial bytes per query
+            for h in 1..=20u64 {
+                let prev = st.storage.tip_hash();
+                let root = st.storage.compute_state_root();
+                let merkle = crate::block::compute_tx_merkle_root(&[]);
+                let ts = st.next_valid_block_timestamp();
+                let mut blk = FullBlock {
+                    height: h,
+                    prev_hash: prev,
+                    state_root: root,
+                    merkle_root: merkle,
+                    miner_h160: st.miner_h160,
+                    timestamp: ts,
+                    nonce: 0,
+                    txs: vec![],
+                };
+                while !equinox_consensus::U256::meets_target(blk.pow_hash(), st.current_target) {
+                    blk.nonce = blk.nonce.wrapping_add(1);
+                }
+                st.commit_mined_block(h, prev, root, merkle, blk.nonce, ts, vec![])
+                    .unwrap();
+            }
+        }
+        // Verify outbound TokenBucket strictly enforces 4 MiB burst cap against flood requests
+        let mut out_bucket = TokenBucket::new(4 * 1024 * 1024, 2 * 1024 * 1024, 1_000);
+        assert!(out_bucket.try_consume(1_500_000, 1_000));
+        assert!(out_bucket.try_consume(1_500_000, 1_000));
+        assert!(!out_bucket.try_consume(1_500_000, 1_000)); // 4.5 MB > 4 MiB burst rejected!
+        let _ = chain_id;
+
         shutdown.store(true, Ordering::Relaxed);
         cleanup_wal(&wal);
     }

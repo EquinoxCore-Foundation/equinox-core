@@ -240,6 +240,16 @@ impl ForkResolver {
         if header.timestamp < parent_node.header.timestamp {
             return Err("Block timestamp cannot be earlier than parent timestamp".to_string());
         }
+        let recent_hdrs = self.recent_headers_for_parent(parent_node.block_hash, 11);
+        if !recent_hdrs.is_empty() {
+            let mtp = ProofOfWorkEngine::compute_median_time_past(&recent_hdrs);
+            if header.timestamp <= mtp {
+                return Err(format!(
+                    "Time-warp attack rejected: candidate header timestamp ({}) <= MTP-11 ({})",
+                    header.timestamp, mtp
+                ));
+            }
+        }
 
         if !self.descends_from_finalized(parent_node.block_hash) {
             return Err("Candidate fork does not descend from finalized checkpoint".to_string());

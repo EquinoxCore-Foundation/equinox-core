@@ -29,7 +29,7 @@ impl RpcSecurityGuard {
             refill_per_sec,
             max_tracked_ips: 10_000,
             buckets: HashMap::new(),
-            admin_token,
+            admin_token: admin_token.filter(|t| !t.trim().is_empty()),
         }
     }
 
@@ -69,7 +69,9 @@ impl RpcSecurityGuard {
 
     pub fn verify_admin_token(&self, provided: Option<&str>) -> bool {
         match (&self.admin_token, provided) {
-            (Some(expected), Some(got)) => bool::from(expected.as_bytes().ct_eq(got.as_bytes())),
+            (Some(expected), Some(got)) if !expected.is_empty() && !got.is_empty() => {
+                bool::from(expected.as_bytes().ct_eq(got.as_bytes()))
+            }
             _ => false,
         }
     }

@@ -1183,4 +1183,94 @@ mod tests {
         }
         assert!(tampered_tx.verify_signatures_for_chain(CHAIN_ID).is_err());
     }
+
+    #[test]
+    fn test_redteam_p2_consensus_headers_timelock_u64max_supply_and_reorg_guard() {
+        use crate::consensus::fork_choice::ForkResolver;
+        use crate::crypto::keys::KeyPair;
+        use crate::primitives::block::Block;
+        use crate::primitives::transaction::{Transaction, TxInput, TxOutput};
+        use crate::wallet::address::pubkey_to_address;
+
+        let addr = pubkey_to_address(&KeyPair::generate().public_key());
+        let mut genesis = Block::genesis(&addr, &addr, &addr, &addr);
+        genesis.mine(Some(100_000));
+        let gen_hash = genesis.hash();
+
+        let mut utxo_set = UtxoSet::new();
+        let mut spent_images = HashSet::new();
+        let gen_out = ConsensusValidator::validate_and_apply_block(
+            &genesis,
+            None,
+            &mut utxo_set,
+            &mut spent_images,
+            0,
+        )
+        .unwrap();
+
+        // 1. Coinbase over-minting (+1 atomic above allowed subsidy) rejected
+        let allowed_sub = calculate_capped_block_reward(1, gen_out.new_total_supply_atomic);
+        let inflated_cb = Transaction::new_coinbase(1, addr.clone(), allowed_sub + 1, 1_729_468_815);
+        let mut bad_cb_blk = Block::new(1, gen_hash, vec![inflated_cb], genesis.header.difficulty_target, 1_729_468_815);
+        bad_cb_blk.mine(Some(50_000));
+        assert!(ConsensusValidator::validate_and_apply_block_with_context(
+            &bad_cb_blk,
+            Some(&genesis.header),
+            Some(&genesis.header),
+            &[genesis.header.clone()],
+            1_729_468_820,
+            &mut utxo_set.clone(),
+            &mut spent_images.clone(),
+            gen_out.new_total_supply_atomic,
+            None,
+        )
+        .is_err());
+
+        // 2. Future timestamp manipulation (> now + 120s) and MTP time-warp (<= MTP) rejected
+        let valid_cb = Transaction::new_coinbase(1, addr.clone(), allowed_sub, 1_729_468_950);
+        let mut future_blk = Block::new(1, gen_hash, vec![valid_cb], genesis.header.difficulty_target, 1_729_468_950);
+        future_blk.mine(Some(50_000));
+        assert!(ConsensusValidator::validate_and_apply_block_with_context(
+            &future_blk,
+            Some(&genesis.header),
+            Some(&genesis.header),
+            &[genesis.header.clone()],
+            1_729_468_800, // now + 120 = 1_729_468_920 < 1_729_468_950
+            &mut utxo_set.clone(),
+            &mut spent_images.clone(),
+            gen_out.new_total_supply_atomic,
+            None,
+        )
+        .is_err());
+
+        // 3. ForkResolver rejects MTP-11 time-warp headers before body staging
+        let mut resolver = ForkResolver::new(genesis.header.clone());
+        let mut timewarp_hdr = Block::new(
+            1,
+            gen_hash,
+            vec![Transaction::new_coinbase(1, addr.clone(), 0, genesis.header.timestamp)],
+            genesis.header.difficulty_target,
+            genesis.header.timestamp, // equal to MTP-11 -> must reject!
+        );
+        timewarp_hdr.mine(Some(50_000));
+        assert!(resolver.stage_candidate_header(timewarp_hdr.header).is_err());
+
+        // 4. Timelock edge cases: unlock_height - 1 (locked), unlock_height (unlocked), u64::MAX (locked)
+        let alice = KeyPair::generate();
+        let alice_addr = pubkey_to_address(&alice.public_key());
+        let op_exact = OutPoint::new([0xAA; 32], 0);
+        let op_max = OutPoint::new([0xBB; 32], 0);
+        utxo_set
+            .add_utxo_checked(op_exact.clone(), TxOutput::new_timelocked(1_000_000, alice_addr.clone(), 5))
+            .unwrap();
+        utxo_set
+            .add_utxo_checked(op_max.clone(), TxOutput::new_timelocked(1_000_000, alice_addr, u64::MAX))
+            .unwrap();
+        assert!(utxo_set.verify_utxo_spendable(&op_exact, &alice.public_key(), 4).is_err());
+        assert!(utxo_set.verify_utxo_spendable(&op_exact, &alice.public_key(), 5).is_ok());
+        assert!(utxo_set
+            .verify_utxo_spendable(&op_max, &alice.public_key(), u64::MAX - 1)
+            .is_err());
+        let _ = TxInput::new(op_exact, alice.public_key());
+    }
 }

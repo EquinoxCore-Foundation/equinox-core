@@ -39,3 +39,12 @@ cargo run --release
 
 ## Public Address Labels (GitOps Read-Only)
 EquinoxScan and `equinox_gateway` (`GET /api/v1/labels`) serve verified public address labels in 100% Read-Only mode with no admin panel or HTTP write endpoints. The only way to add or update public address labels is by submitting a GitHub Pull Request updating [`config/labels.json`](config/labels.json).
+
+## 悬赏任务
+
+我们正在为早期节点运行者和 Rust 测试者提供 **1,000 EQX**（主网创世块 #0 分配）！
+
+1. Star ⭐ 和 Fork 本仓库。
+2. 从 Releases 下载 `Equinox-Core-v0.2.0-Windows-x64.zip`（或运行 `cargo test` & `cargo run --release -- --testnet`）。
+3. 在 `Chain ID: 9333` 上挖矿 10+ 块（`mine 10`）。
+4. 在下方回复你的终端截图/日志和你的 Equinox (`E...`) 钱包地址！

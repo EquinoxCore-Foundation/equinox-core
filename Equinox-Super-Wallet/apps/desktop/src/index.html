@@ -2563,12 +2563,20 @@ EQX_EXCHANGE_GATEWAY.startAutoDepositWatcher();
 </body>
 </html>
 
+<div id="dex-swap">
+  <h2>Micro-LP Swap & Earn</h2>
+  <input type="number" id="amount-eqx" placeholder="Amount EQX" />
+  <input type="number" id="amount-usdt" placeholder="Amount USDT" />
+  <button id="deposit-button">Deposit Liquidity</button>
 
+  <input type="number" id="lp-tokens" placeholder="LP Tokens" />
+  <button id="withdraw-button">Withdraw Liquidity</button>
 
+  <div id="pool-analytics">
+    <p id="pool-reserves">Pool Reserves: EQX / USDT</p>
+    <p id="price-impact">Price Impact: %</p>
+    <p id="lp-share">LP Share: %</p>
+  </div>
 
-
-
-
-
-
-
+  <button id="claim-button">Claim/Compound Dividends</button>
+</div>

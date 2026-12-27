@@ -6,5 +6,6 @@ license = "MIT"
 description = "Zero-floating-point deterministic ASERT3-2d PoW, 120-year emission, and 10-block confirmation depth finality checkpoint engine for Equinox Core (EQX)."
 
 [dependencies]
+blake3 = "1"
 
 [workspace]

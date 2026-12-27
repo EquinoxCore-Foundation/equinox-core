@@ -4,8 +4,8 @@
 // Features: Canonical OutPoint Tie-Breaking, Single-Coin Optimal Match, Max-Input DoS Cap,
 // 21M Supply Overflow Protection & Anti-Dust Change Calculation.
 
-use crate::config::{MAX_SUPPLY, MIN_RELAY_TX_FEE};
-use crate::primitives::transaction::TxOutput;
+use crate::config::{MAX_SUPPLY, MIN_RELAY_TX_FEE, MIN_UTXO_DUST_EQI};
+use crate::primitives::transaction::{ScriptVersion, TxOutput};
 use crate::state::outpoint::OutPoint;
 use crate::wallet::address::is_valid_address;
 use std::collections::HashMap;
@@ -15,7 +15,7 @@ pub const MAX_INPUTS_PER_TX: usize = 256;
 
 /// ডাস্ট (Dust) আউটপুট প্রতিরোধ সীমা: ১,০০০ অ্যাটমিক ইউনিট (০.০০০০১০০০ EQX)।
 /// ভাংতি (Change) এর চেয়ে কম হলে তা নতুন UTXO না বানিয়ে মাইনার ফি হিসেবে যুক্ত হবে।
-pub const DUST_CHANGE_THRESHOLD: u64 = 1_000;
+pub const DUST_CHANGE_THRESHOLD: u64 = MIN_UTXO_DUST_EQI as u64;
 
 /// কয়েন সিলেকশন ও ভাংতি হিসাবের পূর্ণাঙ্গ ফলাফল
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,8 +61,11 @@ impl CoinSelection {
             return Err("প্রেরকের ওয়ালেট অ্যাড্রেস বৈধ নয়".to_string());
         }
 
-        if target_amount == 0 {
-            return Err("পাঠানোর কয়েন পরিমাণ শূন্য (0) হতে পারবে না".to_string());
+        if target_amount == 0 || (target_amount as u128) < MIN_UTXO_DUST_EQI {
+            return Err(format!(
+                "পাঠানোর কয়েন পরিমাণ ডাস্ট সীমার ({}) নিচে হতে পারবে না",
+                MIN_UTXO_DUST_EQI
+            ));
         }
 
         if target_amount > MAX_SUPPLY || fee > MAX_SUPPLY {
@@ -82,7 +85,8 @@ impl CoinSelection {
             .iter()
             .filter(|(op, out)| {
                 !op.is_null()
-                    && out.amount > 0
+                    && ScriptVersion::from_u8(out.script_version).is_ok()
+                    && (out.amount as u128) >= MIN_UTXO_DUST_EQI
                     && out.amount <= MAX_SUPPLY
                     && out.recipient_address == sender_trimmed
                     && out.is_spendable_at(current_block_height)
@@ -192,9 +196,11 @@ impl CoinSelection {
         }
 
         let raw_change = accumulated - required;
-        if raw_change > 0 && raw_change < DUST_CHANGE_THRESHOLD {
-            // ডাস্ট ভাংতি নতুন আউটপুট হিসেবে না বানিয়ে মাইনার ফি হিসেবে যুক্ত করা হলো
-            let adjusted_fee = effective_base_fee.saturating_add(raw_change);
+        if raw_change > 0 && (raw_change as u128) < MIN_UTXO_DUST_EQI {
+            // ডাস্ট ভাংতি নতুন আউটপুট হিসেবে না বানিয়ে মাইনার ফি হিসেবে যুক্ত করা হলো (কোনো কয়েন বার্ন হবে না)
+            let adjusted_fee = effective_base_fee
+                .checked_add(raw_change)
+                .ok_or_else(|| "ফি ও ডাস্ট ভাংতি যোগফলে গাণিতিক ওভারফ্লো".to_string())?;
             Ok((0, adjusted_fee))
         } else {
             Ok((raw_change, effective_base_fee))
@@ -226,6 +232,7 @@ mod tests {
                 amount: 50 * COIN,
                 recipient_address: sender.clone(),
                 unlock_height: 0,
+                script_version: 1,
             },
         );
         pool.insert(
@@ -234,6 +241,7 @@ mod tests {
                 amount: 50 * COIN,
                 recipient_address: sender.clone(),
                 unlock_height: 0,
+                script_version: 1,
             },
         );
         pool.insert(
@@ -242,6 +250,7 @@ mod tests {
                 amount: 1_000 * COIN,
                 recipient_address: sender.clone(),
                 unlock_height: 0,
+                script_version: 1,
             },
         );
 
@@ -273,6 +282,7 @@ mod tests {
                 amount: 500 * COIN,
                 recipient_address: sender.clone(),
                 unlock_height: 100,
+                script_version: 1,
             },
         );
         // আনলকড কয়েন
@@ -282,6 +292,7 @@ mod tests {
                 amount: 10 * COIN + 10_500, // পাঠানোর পর মাত্র 500 অ্যাটমিক ইউনিট (Dust) বাঁচবে
                 recipient_address: sender.clone(),
                 unlock_height: 0,
+                script_version: 1,
             },
         );
 

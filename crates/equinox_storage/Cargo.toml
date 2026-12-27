@@ -6,6 +6,7 @@ license = "MIT"
 description = "Crash-safe WAL, atomic UTXO batch engine, bounded LRU cache, and deterministic state snapshots for Equinox Core (EQX)."
 
 [dependencies]
+equinox_consensus = { path = "../equinox_consensus" }
 crc32fast = "1.4"
 sha2 = "0.10"
 

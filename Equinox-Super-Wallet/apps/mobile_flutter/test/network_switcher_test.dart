@@ -607,22 +607,36 @@ void main() {
       ),
     );
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
-    expect(find.text('0.00000000'), findsWidgets);
+    await tester.pump(const Duration(milliseconds: 100));
+    final dualUnitFinder = find.byKey(const ValueKey('dashboard-dual-unit-eqx'));
+    expect(dualUnitFinder, findsOneWidget);
+    expect(
+      tester.widget<Text>(dualUnitFinder).data,
+      startsWith('0.00000000 tEQX ('),
+    );
 
     // Simulate a faucet claim via RPC console / notifyBalanceUpdated.
     balanceAtomic = 1000000000;
     controller.notifyBalanceUpdated();
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
-    expect(find.text('10.00000000'), findsOneWidget);
-    expect(find.text('0.00000000'), findsNothing);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(
+      tester.widget<Text>(dualUnitFinder).data,
+      startsWith('10.00000000 tEQX ('),
+    );
+    expect(find.text('0.00000000 tEQX (0 teqi)'), findsNothing);
 
     // Claim directly from the Dashboard Testnet Faucet button.
-    await tester.tap(find.byKey(const ValueKey('wallet-testnet-faucet-btn')));
+    final faucetBtn = find.byKey(const ValueKey('wallet-testnet-faucet-btn'));
+    await tester.ensureVisible(faucetBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(faucetBtn);
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
-    expect(find.text('20.00000000'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(
+      tester.widget<Text>(dualUnitFinder).data,
+      startsWith('20.00000000 tEQX ('),
+    );
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
@@ -735,23 +749,32 @@ void main() {
       ),
     );
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
-    expect(find.text('0.00000000'), findsWidgets);
+    await tester.pump(const Duration(milliseconds: 100));
+    final dualUnitFinder = find.byKey(const ValueKey('dashboard-dual-unit-eqx'));
+    expect(dualUnitFinder, findsOneWidget);
+    expect(
+      tester.widget<Text>(dualUnitFinder).data,
+      startsWith('0.00000000 tEQX ('),
+    );
 
     await tester.tap(find.byKey(const ValueKey('open-rpc-sheet-test-btn')));
     await tester.pumpAndSettle();
 
     final faucetBtn = find.byKey(const ValueKey('rpc-testnet-faucet-btn'));
     await tester.ensureVisible(faucetBtn);
+    await tester.pumpAndSettle();
     await tester.tap(faucetBtn);
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 100));
 
     // Close the RPC sheet popup and verify Dashboard already reflects 20.00000000.
     Navigator.of(tester.element(faucetBtn)).pop();
     await tester.pumpAndSettle();
-    expect(find.text('20.00000000'), findsOneWidget);
-    expect(find.text('0.00000000'), findsNothing);
+    expect(
+      tester.widget<Text>(dualUnitFinder).data,
+      startsWith('20.00000000 tEQX ('),
+    );
+    expect(find.text('0.00000000 tEQX (0 teqi)'), findsNothing);
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
@@ -875,16 +898,24 @@ void main() {
       ),
     );
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
-    expect(find.text('20.00000000'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 100));
+    final dualUnitFinder = find.byKey(const ValueKey('dashboard-dual-unit-eqx'));
+    expect(dualUnitFinder, findsOneWidget);
+    expect(
+      tester.widget<Text>(dualUnitFinder).data,
+      startsWith('20.00000000 tEQX ('),
+    );
 
     // Open Dashboard Send sheet (defaults to tEQX on Testnet).
-    await tester.tap(find.text('Send').first);
+    final sendBtn = find.byKey(const ValueKey('hero-quick-Send'));
+    await tester.ensureVisible(sendBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(sendBtn);
     await tester.pumpAndSettle();
 
     expect(find.text('Send unavailable — preview only'), findsNothing);
     expect(find.text('Estimated Network Fee'), findsOneWidget);
-    expect(find.text('0.00001000 tEQX (1000 atomic)'), findsOneWidget);
+    expect(find.text('0.00001000 tEQX (1,000 teqi)'), findsOneWidget);
     expect(find.text('Send tEQX'), findsOneWidget);
 
     // Enter recipient & amount and broadcast live transaction.
@@ -900,6 +931,7 @@ void main() {
 
     final submitBtn = find.byKey(const ValueKey('easy-pay-submit-btn'));
     await tester.ensureVisible(submitBtn);
+    await tester.pumpAndSettle();
     await tester.tap(submitBtn);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
@@ -911,7 +943,10 @@ void main() {
     // Close Send sheet and confirm Dashboard already displays updated 14.99999000 tEQX balance.
     Navigator.of(tester.element(submitBtn)).pop();
     await tester.pumpAndSettle();
-    expect(find.text('14.99999000'), findsOneWidget);
+    expect(
+      tester.widget<Text>(dualUnitFinder).data,
+      startsWith('14.99999000 tEQX ('),
+    );
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();

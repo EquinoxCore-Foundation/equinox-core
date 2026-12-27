@@ -1011,6 +1011,29 @@ impl EquinoxNodeEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn apply_synced_block_with_peer_penalty(
+        block: Block,
+        chainstate_path: &Path,
+        network_config: &NetworkConfig,
+        st: &mut RpcSharedState,
+        fr: &mut ForkResolver,
+        ki: &mut HashSet<Hash256>,
+        peer_addr: &str,
+        pm: &mut PeerManager,
+        now: u64,
+    ) -> Result<(), String> {
+        Self::apply_synced_block_atomically(block, chainstate_path, network_config, st, fr, ki)
+            .map_err(|e| {
+                pm.penalize_peer(
+                    peer_addr,
+                    crate::network::banman::MisbehaviorReason::InvalidBlockHeaderOrPoW,
+                    now,
+                );
+                e
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn sync_with_peer_once(
         peer_addr: &str,
         local_node_id: Hash256,
@@ -1128,13 +1151,17 @@ impl EquinoxNodeEngine {
             let mut st = shared_state.lock().map_err(|_| "SS lock")?;
             let mut fr = fork_resolver.lock().map_err(|_| "FR lock")?;
             let mut ki = spent_key_images.lock().map_err(|_| "KI lock")?;
-            Self::apply_synced_block_atomically(
+            let mut pm = peer_manager.lock().map_err(|_| "PM lock")?;
+            Self::apply_synced_block_with_peer_penalty(
                 block,
                 chainstate_path,
                 network_config,
                 &mut st,
                 &mut fr,
                 &mut ki,
+                peer_addr,
+                &mut pm,
+                now,
             )?;
             applied += 1;
         }
@@ -1353,13 +1380,16 @@ impl EquinoxNodeEngine {
                         now,
                     ) {
                         Ok(Some(reconstructed_block)) => {
-                            Self::apply_synced_block_atomically(
+                            Self::apply_synced_block_with_peer_penalty(
                                 reconstructed_block,
                                 &chainstate_path,
                                 &network_config,
                                 &mut st,
                                 &mut fr,
                                 &mut ki,
+                                &peer_addr,
+                                &mut pm,
+                                now,
                             )?;
                             None
                         }
@@ -1432,13 +1462,16 @@ impl EquinoxNodeEngine {
                         &mut pm,
                         now,
                     )?;
-                    Self::apply_synced_block_atomically(
+                    Self::apply_synced_block_with_peer_penalty(
                         completed,
                         &chainstate_path,
                         &network_config,
                         &mut st,
                         &mut fr,
                         &mut ki,
+                        &peer_addr,
+                        &mut pm,
+                        now,
                     )?;
                     None
                 }
@@ -1472,13 +1505,17 @@ impl EquinoxNodeEngine {
                     let mut st = shared_state.lock().map_err(|_| "SS lock")?;
                     let mut fr = fork_resolver.lock().map_err(|_| "FR lock")?;
                     let mut ki = spent_key_images.lock().map_err(|_| "KI lock")?;
-                    Self::apply_synced_block_atomically(
+                    let mut pm = peer_manager.lock().map_err(|_| "PM lock")?;
+                    Self::apply_synced_block_with_peer_penalty(
                         block,
                         &chainstate_path,
                         &network_config,
                         &mut st,
                         &mut fr,
                         &mut ki,
+                        &peer_addr,
+                        &mut pm,
+                        now,
                     )?;
                     None
                 }
@@ -1585,7 +1622,7 @@ impl EquinoxNodeEngine {
             .ok_or_else(|| "Parent timestamp overflow".to_string())?;
         let now_ts = Self::current_unix_timestamp().max(parent_min_timestamp);
 
-        let (selected_txs, live_supply) = {
+        let (selected_txs, live_supply, base_utxos) = {
             let state = self
                 .shared_state
                 .lock()
@@ -1594,6 +1631,7 @@ impl EquinoxNodeEngine {
             (
                 state.mempool.select_transactions_for_block(500),
                 verified_supply,
+                state.utxo_set.clone(),
             )
         };
         self.current_total_supply = live_supply;
@@ -1670,6 +1708,8 @@ impl EquinoxNodeEngine {
             next_difficulty,
             now_ts,
         );
+        candidate_block.header.utxo_root =
+            candidate_block.compute_post_block_utxo_root(&base_utxos)?;
 
         if !candidate_block.mine(Some(10_000_000)) {
             return Err("নির্ধারিত ইটারেশনের মধ্যে ব্লক মাইনিং সম্পন্ন হয়নি".to_string());
@@ -2282,6 +2322,25 @@ mod tests {
         let genesis_hash = genesis_hdr.hash();
         let diff = genesis_hdr.difficulty_target;
 
+        let mut utxo_a = node.shared_state.lock().unwrap().utxo_set.clone();
+        let mut utxo_b = utxo_a.clone();
+        let apply_utxo_preview = |utxos: &mut UtxoSet, blk: &mut Block| {
+            blk.header.utxo_root = blk.compute_post_block_utxo_root(utxos).unwrap();
+            for (idx, tx) in blk.transactions.iter().enumerate() {
+                if idx > 0 {
+                    for inp in &tx.inputs {
+                        utxos.remove_utxo(&inp.prev_out);
+                    }
+                }
+                let txid = tx.txid();
+                for (vout, out) in tx.outputs.iter().enumerate() {
+                    utxos
+                        .add_utxo_checked(OutPoint::new(txid, vout as u32), out.clone())
+                        .unwrap();
+                }
+            }
+        };
+
         // Branch A: Block A1 pays miner_a, plus a tx from miner_a -> alice in A2
         let cb_a1 = Transaction::new_coinbase_for_chain(
             1,
@@ -2299,6 +2358,7 @@ mod tests {
             diff,
             genesis_hdr.timestamp + 15,
         );
+        apply_utxo_preview(&mut utxo_a, &mut blk_a1);
         assert!(blk_a1.mine(Some(100_000)));
 
         let mut spend_a1 = Transaction::new_for_chain(
@@ -2332,6 +2392,7 @@ mod tests {
             diff_a2,
             genesis_hdr.timestamp + 30,
         );
+        apply_utxo_preview(&mut utxo_a, &mut blk_a2);
         assert!(blk_a2.mine(Some(100_000)));
 
         // Branch B (fork from Genesis): B1 -> B2 -> B3 paying miner_b (strictly higher cumulative work!)
@@ -2349,6 +2410,7 @@ mod tests {
             diff,
             genesis_hdr.timestamp + 16,
         );
+        apply_utxo_preview(&mut utxo_b, &mut blk_b1);
         assert!(blk_b1.mine(Some(100_000)));
         // Ensure blk_b1 doesn't win tie-break at height 1 so we test multi-block overtaking fork
         if blk_b1.hash() < blk_a1.hash() {
@@ -2373,6 +2435,7 @@ mod tests {
             diff_b2,
             genesis_hdr.timestamp + 31,
         );
+        apply_utxo_preview(&mut utxo_b, &mut blk_b2);
         assert!(blk_b2.mine(Some(100_000)));
         if blk_b2.hash() < blk_a2.hash() {
             blk_b2.header.nonce = blk_b2.header.nonce.wrapping_add(1);
@@ -2396,6 +2459,7 @@ mod tests {
             diff_b3,
             genesis_hdr.timestamp + 46,
         );
+        apply_utxo_preview(&mut utxo_b, &mut blk_b3);
         assert!(blk_b3.mine(Some(100_000)));
 
         // 1. Apply A1 and A2 onto canonical chain

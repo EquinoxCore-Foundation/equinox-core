@@ -6,6 +6,7 @@ license = "MIT"
 description = "DDoS-hardened JSON-RPC 2.0 router, explorer metrics, and bounded WebSocket pub/sub hub for Equinox Core (EQX)."
 
 [dependencies]
+equinox_consensus = { path = "../equinox_consensus" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 subtle = "2.6"

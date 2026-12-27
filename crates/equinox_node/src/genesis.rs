@@ -1,7 +1,8 @@
 ﻿#![forbid(unsafe_code)]
 
 use equinox_consensus::{
-    ATOMIC_UNITS_PER_EQX, CHAIN_ID_MAINNET, GENESIS_PREMINE_ATOMIC, TARGET_BLOCK_SPACING_SECS,
+    compute_utxo_root, ScriptVersion, ATOMIC_UNITS_PER_EQX, CHAIN_ID_MAINNET,
+    GENESIS_PREMINE_ATOMIC, TARGET_BLOCK_SPACING_SECS,
 };
 use equinox_crypto::address::{
     decode_and_verify_address_for_network, encode_from_hash160, AddressNetwork,
@@ -59,6 +60,7 @@ pub struct GenesisVaultSpec {
 #[derive(Debug, Clone)]
 pub struct GenesisAllocationResult {
     pub block_hash: [u8; 32],
+    pub utxo_root: [u8; 32],
     pub write_batch: WriteBatch,
     pub total_premine_atomic: u128,
 }
@@ -144,12 +146,20 @@ pub fn build_genesis_batch_for_chain(
                 script_hash160: script_hashes[idx],
                 height: 0,
                 is_coinbase: true,
+                script_version: ScriptVersion::V1Ed25519 as u8,
             },
         ));
     }
 
+    let utxo_root = compute_utxo_root(
+        creates
+            .iter()
+            .map(|(op, entry)| (op.txid, op.vout, entry.to_canonical_bytes())),
+    );
+
     Ok(GenesisAllocationResult {
         block_hash,
+        utxo_root,
         write_batch: WriteBatch {
             height: 0,
             block_hash,
@@ -236,6 +246,7 @@ mod tests {
                 0,
                 &p2pkh_tx.sighash(),
                 founder_entry.script_hash160,
+                founder_entry.script_version,
                 FOUNDER_TIMELOCK_5Y_BLOCKS,
             )
             .is_err());
@@ -254,6 +265,7 @@ mod tests {
                 0,
                 &tl_tx.sighash(),
                 founder_entry.script_hash160,
+                founder_entry.script_version,
                 FOUNDER_TIMELOCK_5Y_BLOCKS - 1,
             )
             .unwrap_err();
@@ -265,6 +277,7 @@ mod tests {
                 0,
                 &tl_tx.sighash(),
                 founder_entry.script_hash160,
+                founder_entry.script_version,
                 FOUNDER_TIMELOCK_5Y_BLOCKS,
             )
             .is_ok());

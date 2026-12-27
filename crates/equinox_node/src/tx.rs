@@ -2,14 +2,15 @@
 
 use std::collections::HashSet;
 
-use equinox_consensus::MAX_SUPPLY_ATOMIC;
+use equinox_consensus::{ScriptVersion, MAX_SUPPLY_ATOMIC, MIN_UTXO_DUST_EQI};
 use equinox_crypto::address::hash160;
 use equinox_crypto::pq::{
-    compute_hybrid_hash160, verify_hybrid_signatures, verify_mldsa44, HybridKeyPair,
-    MlDsa44KeyPair, DOMAIN_PQ_HYBRID_TX_V3, ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES,
+    compute_hybrid_hash160, verify_hybrid_signatures_for_script, verify_mldsa44_for_script,
+    HybridKeyPair, MlDsa44KeyPair, DOMAIN_PQ_HYBRID_TX_V3, ML_DSA_44_PK_BYTES,
+    ML_DSA_44_SIG_BYTES,
 };
 use equinox_crypto::session::{SessionKeyGrant, SESSION_GRANT_ENCODED_LEN};
-use equinox_crypto::signer::{verify_canonical, SecretSeed, DOMAIN_TX_MAINNET};
+use equinox_crypto::signer::{verify_canonical_for_script, SecretSeed, DOMAIN_TX_MAINNET};
 use equinox_storage::types::OutPoint;
 use sha2::{Digest, Sha256};
 
@@ -300,6 +301,7 @@ pub enum OutputPayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxOutput {
     pub value_atomic: u128,
+    pub script_version: u8,
     pub payload: OutputPayload,
 }
 
@@ -307,6 +309,7 @@ impl TxOutput {
     pub fn p2pkh(value_atomic: u128, script_hash160: [u8; 20]) -> Self {
         Self {
             value_atomic,
+            script_version: ScriptVersion::V1Ed25519 as u8,
             payload: OutputPayload::Lock(LockCondition::P2PKH(script_hash160)),
         }
     }
@@ -314,13 +317,19 @@ impl TxOutput {
     pub fn hybrid_p2pkh(value_atomic: u128, hybrid_script_hash160: [u8; 20]) -> Self {
         Self {
             value_atomic,
+            script_version: ScriptVersion::V2HybridPq as u8,
             payload: OutputPayload::Lock(LockCondition::HybridP2PKH(hybrid_script_hash160)),
         }
     }
 
     pub fn locked(value_atomic: u128, condition: LockCondition) -> Self {
+        let script_version = match &condition {
+            LockCondition::HybridP2PKH(_) => ScriptVersion::V2HybridPq as u8,
+            _ => ScriptVersion::V1Ed25519 as u8,
+        };
         Self {
             value_atomic,
+            script_version,
             payload: OutputPayload::Lock(condition),
         }
     }
@@ -328,6 +337,7 @@ impl TxOutput {
     pub fn anchor(data: DataAnchor) -> Self {
         Self {
             value_atomic: 0,
+            script_version: ScriptVersion::V1Ed25519 as u8,
             payload: OutputPayload::Anchor(data),
         }
     }
@@ -366,8 +376,14 @@ fn verify_multisig_signatures(
         if !used_signers.insert(signer_h160) {
             return Err("Duplicate signature from the same signer rejected".to_string());
         }
-        verify_canonical(pk, DOMAIN_TX_MAINNET, sighash, sig)
-            .map_err(|_| "Invalid Ed25519 signature in MultiSig/Escrow".to_string())?;
+        verify_canonical_for_script(
+            pk,
+            DOMAIN_TX_MAINNET,
+            ScriptVersion::V1Ed25519,
+            sighash,
+            sig,
+        )
+        .map_err(|_| "Invalid Ed25519 signature in MultiSig/Escrow".to_string())?;
     }
     Ok(())
 }
@@ -396,6 +412,7 @@ impl SignedTransaction {
         h.update(&(outputs.len() as u16).to_le_bytes());
         for out in outputs {
             h.update(&out.value_atomic.to_le_bytes());
+            h.update([out.script_version]);
             match &out.payload {
                 OutputPayload::Lock(cond) => {
                     h.update([0x01]);
@@ -433,6 +450,7 @@ impl SignedTransaction {
         h.update(&(self.outputs.len() as u16).to_le_bytes());
         for out in &self.outputs {
             h.update(&out.value_atomic.to_le_bytes());
+            h.update([out.script_version]);
             match &out.payload {
                 OutputPayload::Lock(cond) => {
                     h.update([0x01]);
@@ -467,7 +485,8 @@ impl SignedTransaction {
         }
         let sighash = Self::sighash_from_parts(TX_VERSION_V2, chain_id, &inputs, &outputs);
         let pubkey = seed.public_key_bytes();
-        let signature = seed.sign_domain(DOMAIN_TX_MAINNET, &sighash);
+        let signature =
+            seed.sign_domain_for_script(DOMAIN_TX_MAINNET, ScriptVersion::V1Ed25519, &sighash);
 
         let signed_inputs = inputs
             .into_iter()
@@ -511,7 +530,11 @@ impl SignedTransaction {
             .map(|s| {
                 (
                     s.public_key_bytes(),
-                    s.sign_domain(DOMAIN_TX_MAINNET, &sighash),
+                    s.sign_domain_for_script(
+                        DOMAIN_TX_MAINNET,
+                        ScriptVersion::V1Ed25519,
+                        &sighash,
+                    ),
                 )
             })
             .collect();
@@ -557,7 +580,8 @@ impl SignedTransaction {
         }
         let sighash = Self::sighash_from_parts(TX_VERSION_V2, chain_id, &inputs, &outputs);
         let pubkey = seed.public_key_bytes();
-        let signature = seed.sign_domain(DOMAIN_TX_MAINNET, &sighash);
+        let signature =
+            seed.sign_domain_for_script(DOMAIN_TX_MAINNET, ScriptVersion::V1Ed25519, &sighash);
 
         let signed_inputs = inputs
             .into_iter()
@@ -599,7 +623,8 @@ impl SignedTransaction {
 
         let sighash = Self::sighash_from_parts(TX_VERSION_V2, chain_id, &inputs, &outputs);
         let pubkey = seed.public_key_bytes();
-        let signature = seed.sign_domain(DOMAIN_TX_MAINNET, &sighash);
+        let signature =
+            seed.sign_domain_for_script(DOMAIN_TX_MAINNET, ScriptVersion::V1Ed25519, &sighash);
 
         let signed_inputs = inputs
             .into_iter()
@@ -685,9 +710,17 @@ impl SignedTransaction {
         let sighash = Self::sighash_from_parts(TX_VERSION_V3, chain_id, &inputs, &outputs);
         let mldsa44_pubkey = agent_pq_kp.public_key_bytes().to_vec();
         let bound_digest = Self::session_spend_signing_digest(&sighash, &mldsa44_pubkey);
-        let agent_signature = agent_ed_seed.sign_domain(DOMAIN_PQ_HYBRID_TX_V3, &bound_digest);
+        let agent_signature = agent_ed_seed.sign_domain_for_script(
+            DOMAIN_PQ_HYBRID_TX_V3,
+            ScriptVersion::V2HybridPq,
+            &bound_digest,
+        );
         let mldsa44_signature = agent_pq_kp
-            .sign_domain(DOMAIN_PQ_HYBRID_TX_V3, &bound_digest)
+            .sign_domain_for_script(
+                DOMAIN_PQ_HYBRID_TX_V3,
+                ScriptVersion::V2HybridPq,
+                &bound_digest,
+            )
             .map_err(|_| "Failed to generate session ML-DSA-44 signature".to_string())?;
 
         let signed_inputs = inputs
@@ -782,10 +815,19 @@ impl SignedTransaction {
         let mut anchor_count = 0usize;
         let mut total_out: u128 = 0;
         for out in &self.outputs {
+            let sv = ScriptVersion::from_u8(out.script_version).map_err(|_| {
+                format!(
+                    "Unsupported output script_version {} (fail-closed reject)",
+                    out.script_version
+                )
+            })?;
             match &out.payload {
                 OutputPayload::Lock(cond) => {
-                    if out.value_atomic == 0 {
-                        return Err("Zero-value spendable output rejected".to_string());
+                    if out.value_atomic < MIN_UTXO_DUST_EQI {
+                        return Err(format!(
+                            "Output value {} below MIN_UTXO_DUST_EQI ({})",
+                            out.value_atomic, MIN_UTXO_DUST_EQI
+                        ));
                     }
                     if out.value_atomic > MAX_SUPPLY_ATOMIC {
                         return Err("Output value exceeds 21,000,000 EQX hard supply cap".to_string());
@@ -795,6 +837,27 @@ impl SignedTransaction {
                         .ok_or_else(|| "Transaction output sum overflow".to_string())?;
                     if total_out > MAX_SUPPLY_ATOMIC {
                         return Err("Total transaction output exceeds 21,000,000 EQX hard supply cap".to_string());
+                    }
+                    match cond {
+                        LockCondition::HybridP2PKH(_) => {
+                            if sv != ScriptVersion::V2HybridPq {
+                                return Err(
+                                    "HybridP2PKH output requires script_version = 2 (V2HybridPq)"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        LockCondition::P2PKH(_)
+                        | LockCondition::MultiSig { .. }
+                        | LockCondition::Timelock { .. }
+                        | LockCondition::Escrow { .. } => {
+                            if sv != ScriptVersion::V1Ed25519 {
+                                return Err(
+                                    "Classical Ed25519 output requires script_version = 1 (V1Ed25519)"
+                                        .to_string(),
+                                );
+                            }
+                        }
                     }
                     cond.validate()?;
                 }
@@ -813,14 +876,21 @@ impl SignedTransaction {
         Ok(())
     }
 
-    /// Cryptographically verifies an input's UnlockProof against the UTXO commitment & block height.
+    /// Cryptographically verifies an input's UnlockProof against the UTXO commitment, `ScriptVersion`, & block height.
     pub fn verify_input_proof(
         &self,
         input_idx: usize,
         sighash: &[u8; 32],
         utxo_script_hash160: [u8; 20],
+        utxo_script_version: u8,
         eval_height: u64,
     ) -> Result<(), String> {
+        let utxo_sv = ScriptVersion::from_u8(utxo_script_version).map_err(|_| {
+            format!(
+                "Unsupported UTXO script_version {} (fail-closed reject)",
+                utxo_script_version
+            )
+        })?;
         let inp = self
             .inputs
             .get(input_idx)
@@ -828,16 +898,28 @@ impl SignedTransaction {
 
         match &inp.proof {
             UnlockProof::P2PKH { pubkey, signature } => {
+                if utxo_sv != ScriptVersion::V1Ed25519 {
+                    return Err("V1 P2PKH proof cannot spend non-V1 UTXO".to_string());
+                }
                 if hash160(pubkey) != utxo_script_hash160 {
                     return Err("Input pubkey does not match P2PKH UTXO owner".to_string());
                 }
-                verify_canonical(pubkey, DOMAIN_TX_MAINNET, sighash, signature)
-                    .map_err(|_| "Invalid P2PKH Ed25519 signature".to_string())
+                verify_canonical_for_script(
+                    pubkey,
+                    DOMAIN_TX_MAINNET,
+                    ScriptVersion::V1Ed25519,
+                    sighash,
+                    signature,
+                )
+                .map_err(|_| "Invalid P2PKH Ed25519 signature".to_string())
             }
             UnlockProof::MultiSig {
                 condition,
                 signatures,
             } => {
+                if utxo_sv != ScriptVersion::V1Ed25519 {
+                    return Err("V1 MultiSig proof cannot spend non-V1 UTXO".to_string());
+                }
                 condition.validate()?;
                 let LockCondition::MultiSig { threshold, signers } = condition else {
                     return Err("MultiSig proof requires MultiSig LockCondition".to_string());
@@ -852,6 +934,9 @@ impl SignedTransaction {
                 pubkey,
                 signature,
             } => {
+                if utxo_sv != ScriptVersion::V1Ed25519 {
+                    return Err("V1 Timelock proof cannot spend non-V1 UTXO".to_string());
+                }
                 if eval_height < *unlock_height {
                     return Err(format!(
                         "Timelock not yet matured: current height {} < unlock height {}",
@@ -866,13 +951,22 @@ impl SignedTransaction {
                 if cond.script_hash160() != utxo_script_hash160 {
                     return Err("Timelock condition hash does not match UTXO lock".to_string());
                 }
-                verify_canonical(pubkey, DOMAIN_TX_MAINNET, sighash, signature)
-                    .map_err(|_| "Invalid Timelock Ed25519 signature".to_string())
+                verify_canonical_for_script(
+                    pubkey,
+                    DOMAIN_TX_MAINNET,
+                    ScriptVersion::V1Ed25519,
+                    sighash,
+                    signature,
+                )
+                .map_err(|_| "Invalid Timelock Ed25519 signature".to_string())
             }
             UnlockProof::EscrowRelease {
                 condition,
                 signatures,
             } => {
+                if utxo_sv != ScriptVersion::V1Ed25519 {
+                    return Err("V1 EscrowRelease proof cannot spend non-V1 UTXO".to_string());
+                }
                 condition.validate()?;
                 let LockCondition::Escrow {
                     threshold, signers, ..
@@ -890,6 +984,9 @@ impl SignedTransaction {
                 pubkey,
                 signature,
             } => {
+                if utxo_sv != ScriptVersion::V1Ed25519 {
+                    return Err("V1 EscrowRefund proof cannot spend non-V1 UTXO".to_string());
+                }
                 condition.validate()?;
                 let LockCondition::Escrow {
                     refund_height,
@@ -911,8 +1008,14 @@ impl SignedTransaction {
                 if hash160(pubkey) != *refund_recipient {
                     return Err("Refund signer does not match Escrow refund_recipient".to_string());
                 }
-                verify_canonical(pubkey, DOMAIN_TX_MAINNET, sighash, signature)
-                    .map_err(|_| "Invalid EscrowRefund Ed25519 signature".to_string())
+                verify_canonical_for_script(
+                    pubkey,
+                    DOMAIN_TX_MAINNET,
+                    ScriptVersion::V1Ed25519,
+                    sighash,
+                    signature,
+                )
+                .map_err(|_| "Invalid EscrowRefund Ed25519 signature".to_string())
             }
             UnlockProof::HybridP2PKH {
                 ed25519_pubkey,
@@ -922,16 +1025,23 @@ impl SignedTransaction {
             } => {
                 let hybrid_h160 = compute_hybrid_hash160(ed25519_pubkey, mldsa44_pubkey);
                 let legacy_h160 = hash160(ed25519_pubkey);
-                if utxo_script_hash160 != hybrid_h160 && utxo_script_hash160 != legacy_h160 {
+                let hash_ok = match utxo_sv {
+                    ScriptVersion::V2HybridPq => utxo_script_hash160 == hybrid_h160,
+                    ScriptVersion::V1Ed25519 => {
+                        utxo_script_hash160 == hybrid_h160 || utxo_script_hash160 == legacy_h160
+                    }
+                };
+                if !hash_ok {
                     return Err(
-                        "HybridP2PKH public keys do not match UTXO owner commitment".to_string()
+                        "HybridP2PKH public keys do not match UTXO owner commitment".to_string(),
                     );
                 }
-                verify_hybrid_signatures(
+                verify_hybrid_signatures_for_script(
                     ed25519_pubkey,
                     ed25519_signature,
                     mldsa44_pubkey,
                     mldsa44_signature,
+                    ScriptVersion::V2HybridPq,
                     sighash,
                 )
                 .map_err(|_| {
@@ -959,16 +1069,18 @@ impl SignedTransaction {
                     );
                 }
                 let bound_digest = Self::session_spend_signing_digest(sighash, mldsa44_pubkey);
-                verify_canonical(
+                verify_canonical_for_script(
                     &grant.agent_pubkey,
                     DOMAIN_PQ_HYBRID_TX_V3,
+                    ScriptVersion::V2HybridPq,
                     &bound_digest,
                     agent_signature,
                 )
                 .map_err(|_| "Invalid SessionSpend agent Ed25519 signature".to_string())?;
-                verify_mldsa44(
+                verify_mldsa44_for_script(
                     mldsa44_pubkey,
                     DOMAIN_PQ_HYBRID_TX_V3,
+                    ScriptVersion::V2HybridPq,
                     &bound_digest,
                     mldsa44_signature,
                 )
@@ -1059,6 +1171,7 @@ impl SignedTransaction {
         buf.extend_from_slice(&(self.outputs.len() as u16).to_le_bytes());
         for out in &self.outputs {
             buf.extend_from_slice(&out.value_atomic.to_le_bytes());
+            buf.push(out.script_version);
             match &out.payload {
                 OutputPayload::Lock(cond) => {
                     buf.push(0x01);
@@ -1116,28 +1229,43 @@ impl SignedTransaction {
 
         let mut outputs = Vec::with_capacity(out_count);
         for _ in 0..out_count {
-            if raw.len() < offset + 17 {
+            let need_end = offset
+                .checked_add(18)
+                .ok_or_else(|| "Output offset overflow".to_string())?;
+            if raw.len() < need_end {
                 return Err("Truncated transaction output".to_string());
             }
             let value_atomic =
                 u128::from_le_bytes(raw[offset..offset + 16].try_into().unwrap());
-            let payload_tag = raw[offset + 16];
-            offset += 17;
+            let script_version = raw[offset + 16];
+            if ScriptVersion::from_u8(script_version).is_err() {
+                return Err(format!(
+                    "Unsupported output script_version {} in decode (fail-closed)",
+                    script_version
+                ));
+            }
+            let payload_tag = raw[offset + 17];
+            offset = need_end;
             let payload = match payload_tag {
                 0x01 => {
                     let (cond, consumed) = LockCondition::decode_bytes(&raw[offset..])?;
-                    offset += consumed;
+                    offset = offset
+                        .checked_add(consumed)
+                        .ok_or_else(|| "Output payload offset overflow".to_string())?;
                     OutputPayload::Lock(cond)
                 }
                 0x02 => {
                     let (anchor, consumed) = DataAnchor::decode_bytes(&raw[offset..])?;
-                    offset += consumed;
+                    offset = offset
+                        .checked_add(consumed)
+                        .ok_or_else(|| "Output anchor offset overflow".to_string())?;
                     OutputPayload::Anchor(anchor)
                 }
                 _ => return Err("Unknown output payload tag".to_string()),
             };
             outputs.push(TxOutput {
                 value_atomic,
+                script_version,
                 payload,
             });
         }
@@ -1229,7 +1357,7 @@ mod tests {
         };
         assert!(u128_overflow_tx.verify_structure_and_outputs().is_err());
 
-        // 4. Zero-value spendable Lock output spam must be rejected
+        // 4. Zero-value and sub-dust spendable Lock output spam must be rejected
         let zero_lock_tx = SignedTransaction {
             version: TX_VERSION_V2,
             chain_id: 9333,
@@ -1244,5 +1372,33 @@ mod tests {
             outputs: vec![TxOutput::p2pkh(0, owner_h160)],
         };
         assert!(zero_lock_tx.verify_structure_and_outputs().is_err());
+
+        let dust_lock_tx = SignedTransaction {
+            version: TX_VERSION_V2,
+            chain_id: 9333,
+            inputs: vec![TxInput {
+                prev_txid: dummy_op.txid,
+                prev_vout: dummy_op.vout,
+                proof: UnlockProof::P2PKH {
+                    pubkey: seed.public_key_bytes(),
+                    signature: [0u8; 64],
+                },
+            }],
+            outputs: vec![TxOutput::p2pkh(MIN_UTXO_DUST_EQI - 1, owner_h160)],
+        };
+        assert!(dust_lock_tx.verify_structure_and_outputs().is_err());
+
+        // 5. Unsupported script_version (0 or 3) MUST fail-closed
+        for bad_ver in [0u8, 3u8, 255u8] {
+            let mut bad_ver_tx = dust_lock_tx.clone();
+            bad_ver_tx.outputs[0] = TxOutput {
+                value_atomic: MIN_UTXO_DUST_EQI,
+                script_version: bad_ver,
+                payload: OutputPayload::Lock(LockCondition::P2PKH(owner_h160)),
+            };
+            assert!(bad_ver_tx.verify_structure_and_outputs().is_err());
+            let raw = bad_ver_tx.encode_bytes();
+            assert!(SignedTransaction::decode_bytes(&raw).is_err());
+        }
     }
 }

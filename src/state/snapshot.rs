@@ -4,9 +4,9 @@
 // Features: Instant O(1) Fast-Boot without Genesis Replay, Spent Key-Image Nullifier Persistence,
 // Canonical Sorting, State Merkle Root Binding, SHA-256d Checksum & .bak Crash Recovery.
 
-use crate::config::MAX_SUPPLY;
+use crate::config::{MAX_SUPPLY, MIN_UTXO_DUST_EQI};
 use crate::crypto::hash::{constant_time_eq, sha256d, Hash256};
-use crate::primitives::transaction::TxOutput;
+use crate::primitives::transaction::{ScriptVersion, TxOutput};
 use crate::state::outpoint::OutPoint;
 use crate::state::utxo_set::UtxoSet;
 use crate::wallet::address::is_valid_address;
@@ -319,7 +319,13 @@ impl ChainstateSnapshot {
             if op.is_null() {
                 return Err("স্ন্যাপশটে অবৈধ নাল (Null) OutPoint পাওয়া গেছে".to_string());
             }
-            if out.amount == 0 || out.amount > MAX_SUPPLY {
+            if ScriptVersion::from_u8(out.script_version).is_err() {
+                return Err(format!(
+                    "স্ন্যাপশটে অসমর্থিত script_version: {}",
+                    out.script_version
+                ));
+            }
+            if (out.amount as u128) < MIN_UTXO_DUST_EQI || out.amount > MAX_SUPPLY {
                 return Err(format!("স্ন্যাপশটে অবৈধ UTXO অ্যামাউন্ট: {}", out.amount));
             }
             if !is_valid_address(&out.recipient_address) {

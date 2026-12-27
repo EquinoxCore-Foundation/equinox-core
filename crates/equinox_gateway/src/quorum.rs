@@ -141,17 +141,54 @@ impl RpcTransport for DemoRpcTransport {
             );
             let spec = chain.spec();
             let res = match (chain, method) {
-                (ChainId::Equinox, "eqx_getChainInfo" | "eqx_getMetrics") => json!({
-                    "network": "equinox-mainnet",
-                    "chain_id": equinox_consensus::CHAIN_ID_MAINNET,
-                    "symbol": "EQX",
-                    "height": h,
-                    "tip_height": h,
-                    "tip_hash": tip_hash,
-                    "finalized_height": h.saturating_sub(spec.required_confirmations),
-                    "peers": 12,
-                    "mode": "demo"
-                }),
+                (ChainId::Equinox, "eqx_getChainInfo" | "eqx_getMetrics") => {
+                    let demo_utxo_root = equinox_consensus::compute_utxo_root(
+                        core::iter::empty::<([u8; 32], u32, &[u8])>(),
+                    );
+                    json!({
+                        "network": "equinox-mainnet",
+                        "chain_id": equinox_consensus::CHAIN_ID_MAINNET,
+                        "symbol": "EQX",
+                        "height": h,
+                        "tip_height": h,
+                        "tip_hash": tip_hash,
+                        "utxo_root": hex::encode(demo_utxo_root),
+                        "min_utxo_dust_eqi": equinox_consensus::MIN_UTXO_DUST_EQI as u64,
+                        "script_versions": [
+                            equinox_consensus::ScriptVersion::V1Ed25519.as_u8(),
+                            equinox_consensus::ScriptVersion::V2HybridPq.as_u8()
+                        ],
+                        "finalized_height": h.saturating_sub(spec.required_confirmations),
+                        "peers": 12,
+                        "mode": "demo"
+                    })
+                }
+                (ChainId::Equinox, "getblockheader" | "eqx_getBlockHeader" | "eqx_getBlockByHeight") => {
+                    let target_h = params
+                        .get(0)
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| params.get("height").and_then(|v| v.as_u64()))
+                        .unwrap_or(h);
+                    let demo_utxo_root = equinox_consensus::compute_utxo_root(
+                        core::iter::empty::<([u8; 32], u32, &[u8])>(),
+                    );
+                    let blk_hash = format!(
+                        "0x{}",
+                        blake3::hash(format!("equinox:{}", target_h).as_bytes()).to_hex()
+                    );
+                    json!({
+                        "height": target_h,
+                        "hash": blk_hash,
+                        "utxo_root": hex::encode(demo_utxo_root),
+                        "min_utxo_dust_eqi": equinox_consensus::MIN_UTXO_DUST_EQI as u64,
+                        "script_versions": [
+                            equinox_consensus::ScriptVersion::V1Ed25519.as_u8(),
+                            equinox_consensus::ScriptVersion::V2HybridPq.as_u8()
+                        ],
+                        "tx_count": 1,
+                        "demo": true
+                    })
+                }
                 (ChainId::Equinox, "getblockcount" | "eqx_blockNumber" | "eth_blockNumber") => {
                     if method == "getblockcount" {
                         json!(h)
@@ -313,6 +350,7 @@ pub struct ChainHealthSnapshot {
     pub quorum_threshold: usize,
     pub consensus_tip_height: u64,
     pub consensus_tip_hash: Option<String>,
+    pub consensus_utxo_root: Option<String>,
     pub finalized_height: u64,
     pub healthy_nodes: usize,
     pub quarantined_nodes: usize,
@@ -493,6 +531,7 @@ struct ChainPoolRuntime {
     nodes: Vec<NodeRuntime>,
     consensus_tip_height: u64,
     consensus_tip_hash: Option<String>,
+    consensus_utxo_root: Option<String>,
 }
 
 pub struct QuorumRpcEngine {
@@ -529,6 +568,7 @@ impl QuorumRpcEngine {
                     nodes,
                     consensus_tip_height: 0,
                     consensus_tip_hash: None,
+                    consensus_utxo_root: None,
                 },
             );
         }
@@ -990,7 +1030,13 @@ impl QuorumRpcEngine {
             let transport = Arc::clone(&transport);
             async move {
                 let t0 = Instant::now();
-                let res = probe_node_height_and_hash(&*transport, &node_cfg, chain, timeout).await;
+                let res = probe_node_height_hash_and_utxo_root(
+                    &*transport,
+                    &node_cfg,
+                    chain,
+                    timeout,
+                )
+                .await;
                 let elapsed = t0.elapsed().as_millis() as u64;
                 (idx, elapsed, res)
             }
@@ -1004,16 +1050,16 @@ impl QuorumRpcEngine {
             return;
         };
 
-        let mut live_tips: Vec<(usize, u64, Option<String>)> = Vec::new();
+        let mut live_tips: Vec<(usize, u64, Option<String>, Option<String>)> = Vec::new();
         for (idx, elapsed_ms, res) in results {
             match res {
-                Ok((h, maybe_hash)) => {
+                Ok((h, maybe_hash, maybe_utxo_root)) => {
                     if let Some(n) = pool.nodes.get_mut(idx) {
                         n.record_success(elapsed_ms);
                         n.last_tip_height = h;
                         n.last_tip_hash = maybe_hash.clone();
                     }
-                    live_tips.push((idx, h, maybe_hash));
+                    live_tips.push((idx, h, maybe_hash, maybe_utxo_root));
                 }
                 Err(e) => {
                     if let Some(n) = pool.nodes.get_mut(idx) {
@@ -1029,7 +1075,7 @@ impl QuorumRpcEngine {
 
         // Determine highest valid chain with Quorum agreement, or highest tip if ties.
         let mut height_counts: HashMap<u64, usize> = HashMap::new();
-        for (_, h, _) in &live_tips {
+        for (_, h, _, _) in &live_tips {
             *height_counts.entry(*h).or_insert(0) += 1;
         }
 
@@ -1043,17 +1089,21 @@ impl QuorumRpcEngine {
             .unwrap_or_else(|| {
                 live_tips
                     .iter()
-                    .max_by_key(|(_, h, _)| (height_counts.get(h).copied().unwrap_or(0), *h))
-                    .map(|(_, h, _)| *h)
+                    .max_by_key(|(_, h, _, _)| (height_counts.get(h).copied().unwrap_or(0), *h))
+                    .map(|(_, h, _, _)| *h)
                     .unwrap_or(0)
             });
 
         // Majority tip hash among nodes at consensus_height.
         let mut hash_counts: HashMap<String, usize> = HashMap::new();
-        for (_, h, maybe_hash) in &live_tips {
+        let mut utxo_root_counts: HashMap<String, usize> = HashMap::new();
+        for (_, h, maybe_hash, maybe_utxo_root) in &live_tips {
             if *h == consensus_height {
                 if let Some(hh) = maybe_hash {
                     *hash_counts.entry(hh.clone()).or_insert(0) += 1;
+                }
+                if let Some(ur) = maybe_utxo_root {
+                    *utxo_root_counts.entry(ur.clone()).or_insert(0) += 1;
                 }
             }
         }
@@ -1061,12 +1111,17 @@ impl QuorumRpcEngine {
             .into_iter()
             .max_by(|(h1, c1), (h2, c2)| c1.cmp(c2).then_with(|| h1.cmp(h2)))
             .map(|(h, _)| h);
+        let consensus_utxo_root = utxo_root_counts
+            .into_iter()
+            .max_by(|(u1, c1), (u2, c2)| c1.cmp(c2).then_with(|| u1.cmp(u2)))
+            .map(|(u, _)| u);
 
         pool.consensus_tip_height = consensus_height;
         pool.consensus_tip_hash = consensus_hash.clone();
+        pool.consensus_utxo_root = consensus_utxo_root;
 
         // Anti-Fork Shield: Quarantine lagging or forked nodes!
-        for (idx, h, maybe_hash) in live_tips {
+        for (idx, h, maybe_hash, _) in live_tips {
             let Some(n) = pool.nodes.get_mut(idx) else {
                 continue;
             };
@@ -1118,6 +1173,7 @@ impl QuorumRpcEngine {
                     quorum_threshold: pool.config.quorum_threshold,
                     consensus_tip_height: pool.consensus_tip_height,
                     consensus_tip_hash: pool.consensus_tip_hash.clone(),
+                    consensus_utxo_root: pool.consensus_utxo_root.clone(),
                     finalized_height: pool
                         .consensus_tip_height
                         .saturating_sub(spec.required_confirmations),
@@ -1132,15 +1188,15 @@ impl QuorumRpcEngine {
     }
 }
 
-async fn probe_node_height_and_hash(
+async fn probe_node_height_hash_and_utxo_root(
     transport: &dyn RpcTransport,
     node: &UpstreamNodeConfig,
     chain: ChainId,
     timeout: Duration,
-) -> Result<(u64, Option<String>), String> {
+) -> Result<(u64, Option<String>, Option<String>), String> {
     match chain {
         ChainId::Equinox => {
-            // Try eqx_getChainInfo first (contains both height and tip_hash); fallback to getblockcount.
+            // Try eqx_getChainInfo first (contains height, tip_hash, and utxo_root); fallback to getblockcount.
             if let Ok(info) = transport
                 .call(node, chain, "eqx_getChainInfo", &json!([]), timeout)
                 .await
@@ -1150,7 +1206,11 @@ async fn probe_node_height_and_hash(
                         .get("tip_hash")
                         .and_then(|v| v.as_str())
                         .map(String::from);
-                    return Ok((h, hash));
+                    let utxo_root = info
+                        .get("utxo_root")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    return Ok((h, hash, utxo_root));
                 }
             }
             let cnt_val = transport
@@ -1163,7 +1223,7 @@ async fn probe_node_height_and_hash(
                 .await
                 .ok()
                 .and_then(|v| v.as_str().map(String::from));
-            Ok((h, hash))
+            Ok((h, hash, None))
         }
         ChainId::Bitcoin => {
             let cnt_val = transport
@@ -1176,7 +1236,7 @@ async fn probe_node_height_and_hash(
                 .await
                 .ok()
                 .and_then(|v| v.as_str().map(String::from));
-            Ok((h, hash))
+            Ok((h, hash, None))
         }
         ChainId::Ethereum | ChainId::Arbitrum => {
             let bn = transport
@@ -1195,7 +1255,7 @@ async fn probe_node_height_and_hash(
                 .await
                 .ok()
                 .and_then(|v| v.get("hash").and_then(|x| x.as_str()).map(String::from));
-            Ok((h, hash))
+            Ok((h, hash, None))
         }
         ChainId::Solana => {
             let slot_val = transport
@@ -1213,7 +1273,7 @@ async fn probe_node_height_and_hash(
                         .and_then(|x| x.as_str())
                         .map(String::from)
                 });
-            Ok((h, hash))
+            Ok((h, hash, None))
         }
     }
 }

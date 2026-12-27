@@ -148,4 +148,64 @@ mod tests {
             serde_json::from_str(&router.handle_raw(test_ip(), 1001, None, &deep_json)).unwrap();
         assert!(r_deep.error.is_some());
     }
+
+    #[test]
+    fn test_health_and_getblockheader_expose_utxo_root_and_consensus_params() {
+        use crate::router::BlockHeaderInfo;
+
+        let mut router = RpcRouter::new(None);
+        router.metrics.block_height = 5;
+        router.metrics.utxo_root = "aa".repeat(32);
+        router.headers_by_height.insert(
+            5,
+            BlockHeaderInfo {
+                height: 5,
+                hash: "bb".repeat(32),
+                prev_block_hash: "cc".repeat(32),
+                merkle_root: "dd".repeat(32),
+                utxo_root: "aa".repeat(32),
+                timestamp: 1_795_000_075,
+                nonce: 42,
+                tx_count: 2,
+            },
+        );
+
+        let health = router.health_json();
+        assert_eq!(health["utxo_root"], "aa".repeat(32));
+        assert_eq!(
+            health["min_utxo_dust_eqi"],
+            equinox_consensus::MIN_UTXO_DUST_EQI as u64
+        );
+        assert_eq!(health["script_versions"], json!([1, 2]));
+
+        let hdr_raw = router.handle_raw(
+            test_ip(),
+            1000,
+            None,
+            r#"{"jsonrpc":"2.0","method":"getblockheader","params":[5],"id":1}"#,
+        );
+        let hdr_resp: JsonRpcResponse = serde_json::from_str(&hdr_raw).unwrap();
+        let res = hdr_resp.result.unwrap();
+        assert_eq!(res["utxo_root"], "aa".repeat(32));
+        assert_eq!(
+            res["min_utxo_dust_eqi"],
+            equinox_consensus::MIN_UTXO_DUST_EQI as u64
+        );
+        assert_eq!(res["script_versions"], json!([1, 2]));
+
+        let info_raw = router.handle_raw(
+            test_ip(),
+            1001,
+            None,
+            r#"{"jsonrpc":"2.0","method":"eqx_getChainInfo","params":[],"id":2}"#,
+        );
+        let info_resp: JsonRpcResponse = serde_json::from_str(&info_raw).unwrap();
+        let info_res = info_resp.result.unwrap();
+        assert_eq!(info_res["utxo_root"], "aa".repeat(32));
+        assert_eq!(
+            info_res["min_utxo_dust_eqi"],
+            equinox_consensus::MIN_UTXO_DUST_EQI as u64
+        );
+        assert_eq!(info_res["script_versions"], json!([1, 2]));
+    }
 }

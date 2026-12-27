@@ -1,6 +1,7 @@
 ﻿#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
+use std::collections::BTreeMap;
 
 pub const CHAIN_ID_MAINNET: u64 = 9333;
 pub const CHAIN_ID_TESTNET: u64 = 9333;
@@ -11,6 +12,127 @@ pub const ATOMIC_UNITS_PER_EQX: u128 = EQI_PER_EQX;
 pub const MAX_SUPPLY_ATOMIC: u128 = MAX_SUPPLY_EQI;
 pub const GENESIS_PREMINE_ATOMIC: u128 = 2_000_000 * EQI_PER_EQX;
 pub const MINEABLE_SUPPLY_ATOMIC: u128 = 19_000_000 * EQI_PER_EQX;
+/// State-bloat protection floor: minimum spendable output value (`0.00001000 EQX` = `1,000 eqi`).
+/// Preserves x402 micro-payments while blocking 1-eqi UTXO state-bloat spam.
+pub const MIN_UTXO_DUST_EQI: u128 = 1_000;
+pub const MIN_UTXO_DUST_ATOMIC: u128 = MIN_UTXO_DUST_EQI;
+
+pub const DOMAIN_UTXO_EMPTY_V1: &[u8] = b"EQX_UTXO_EMPTY_V1";
+pub const DOMAIN_UTXO_LEAF_V1: &[u8] = b"EQX_UTXO_LEAF_V1";
+pub const DOMAIN_UTXO_NODE_V1: &[u8] = b"EQX_UTXO_NODE_V1";
+
+/// Consensus script execution versions for post-quantum crypto-agility.
+/// Versions `0` and `3..=255` MUST be fail-closed rejected in mempool & block consensus.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScriptVersion {
+    /// Classical Ed25519 (P2PKH, MultiSig, Timelock, Escrow).
+    V1Ed25519 = 1,
+    /// Hybrid Post-Quantum Ed25519 + NIST FIPS 204 ML-DSA-44.
+    V2HybridPq = 2,
+}
+
+impl ScriptVersion {
+    /// Strict fail-closed parser: rejects `0` and all reserved versions `3..=255`.
+    pub const fn from_u8(version: u8) -> Result<Self, ConsensusError> {
+        match version {
+            1 => Ok(Self::V1Ed25519),
+            2 => Ok(Self::V2HybridPq),
+            other => Err(ConsensusError::UnsupportedScriptVersion(other)),
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn is_supported(version: u8) -> bool {
+        matches!(version, 1 | 2)
+    }
+}
+
+/// Consensus block header committing deterministically to the post-block UTXO state (`utxo_root`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockHeader {
+    pub version: u32,
+    pub height: u64,
+    pub prev_block_hash: [u8; 32],
+    pub merkle_root: [u8; 32],
+    pub utxo_root: [u8; 32],
+    pub timestamp: u64,
+    pub target_bits: u64,
+    pub nonce: u64,
+}
+
+impl BlockHeader {
+    /// Canonical header serialization committed to PoW sealing and header hashing.
+    pub fn serialize_for_hash(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(132);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&self.prev_block_hash);
+        out.extend_from_slice(&self.merkle_root);
+        out.extend_from_slice(&self.utxo_root);
+        out.extend_from_slice(&self.timestamp.to_le_bytes());
+        out.extend_from_slice(&self.target_bits.to_le_bytes());
+        out.extend_from_slice(&self.nonce.to_le_bytes());
+        out
+    }
+
+    pub fn header_hash(&self) -> [u8; 32] {
+        *blake3::hash(&self.serialize_for_hash()).as_bytes()
+    }
+}
+
+/// Encodes an outpoint in canonical `(txid, vout_be_bytes)` order for deterministic sorting & hashing.
+pub fn encode_outpoint_canonical(txid: &[u8; 32], vout: u32) -> [u8; 36] {
+    let mut out = [0u8; 36];
+    out[..32].copy_from_slice(txid);
+    out[32..36].copy_from_slice(&vout.to_be_bytes());
+    out
+}
+
+/// 100% deterministic BLAKE3 UTXO commitment root independent of HashMap iteration order.
+/// Sorts every UTXO canonically by `(txid, vout_be_bytes)` via `BTreeMap` before Merkle reduction.
+pub fn compute_utxo_root<I, B>(utxo_set: I) -> [u8; 32]
+where
+    I: IntoIterator<Item = ([u8; 32], u32, B)>,
+    B: AsRef<[u8]>,
+{
+    let mut sorted: BTreeMap<([u8; 32], [u8; 4]), B> = BTreeMap::new();
+    for (txid, vout, output_canonical_bytes) in utxo_set {
+        sorted.insert((txid, vout.to_be_bytes()), output_canonical_bytes);
+    }
+    if sorted.is_empty() {
+        return *blake3::hash(DOMAIN_UTXO_EMPTY_V1).as_bytes();
+    }
+
+    let mut level: Vec<[u8; 32]> = Vec::with_capacity(sorted.len());
+    for ((txid, vout_be), output_bytes) in sorted {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(DOMAIN_UTXO_LEAF_V1);
+        hasher.update(&txid);
+        hasher.update(&vout_be);
+        hasher.update(output_bytes.as_ref());
+        level.push(*hasher.finalize().as_bytes());
+    }
+
+    while level.len() > 1 {
+        let mut next_level = Vec::with_capacity(level.len().div_ceil(2));
+        for chunk in level.chunks(2) {
+            let left = chunk[0];
+            let right = if chunk.len() == 2 { chunk[1] } else { chunk[0] };
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(DOMAIN_UTXO_NODE_V1);
+            hasher.update(&left);
+            hasher.update(&right);
+            next_level.push(*hasher.finalize().as_bytes());
+        }
+        level = next_level;
+    }
+
+    level[0]
+}
 
 /// Returns the canonical atomic unit symbol (`"teqi"` on Testnet, `"eqi"` on Mainnet).
 pub const fn atomic_unit_symbol(is_testnet: bool) -> &'static str {
@@ -165,6 +287,11 @@ pub enum ConsensusError {
         finalized_height: u64,
     },
     SupplyCapViolation,
+    UnsupportedScriptVersion(u8),
+    DustOutputViolation {
+        amount: u128,
+        min_dust: u128,
+    },
 }
 
 /// Deterministic 256-bit unsigned integer (little-endian limbs) for PoW target arithmetic.
@@ -369,10 +496,9 @@ pub struct BlockRewardSplit {
 
 /// Strictly hard-capped 120-year smooth geometric emission (90% PoW Miner / 10% DAO Treasury).
 pub fn calculate_block_subsidy(already_mined_atomic: u128) -> Result<BlockRewardSplit, ConsensusError> {
-    if already_mined_atomic > MINEABLE_SUPPLY_ATOMIC {
-        return Err(ConsensusError::SupplyCapViolation);
-    }
-    let remaining = MINEABLE_SUPPLY_ATOMIC - already_mined_atomic;
+    let remaining = MINEABLE_SUPPLY_ATOMIC
+        .checked_sub(already_mined_atomic)
+        .ok_or(ConsensusError::SupplyCapViolation)?;
     if remaining == 0 {
         return Ok(BlockRewardSplit {
             total_subsidy: 0,
@@ -384,7 +510,9 @@ pub fn calculate_block_subsidy(already_mined_atomic: u128) -> Result<BlockReward
     let raw = remaining / EMISSION_SPEED_FACTOR;
     let total_subsidy = if raw == 0 { 1 } else { raw }.min(remaining);
     let dao_treasury_reward = total_subsidy / 10;
-    let miner_reward = total_subsidy - dao_treasury_reward;
+    let miner_reward = total_subsidy
+        .checked_sub(dao_treasury_reward)
+        .ok_or(ConsensusError::SupplyCapViolation)?;
 
     Ok(BlockRewardSplit {
         total_subsidy,
@@ -418,8 +546,12 @@ impl BftFinalityGuard {
         if total_validators == 0 || valid_unique_sigs > total_validators {
             return Err(ConsensusError::InvalidValidatorSet);
         }
-        let lhs = (valid_unique_sigs as u128) * 10_000;
-        let rhs = (total_validators as u128) * (self.quorum_bps as u128);
+        let lhs = (valid_unique_sigs as u128)
+            .checked_mul(10_000)
+            .ok_or(ConsensusError::InvalidValidatorSet)?;
+        let rhs = (total_validators as u128)
+            .checked_mul(self.quorum_bps as u128)
+            .ok_or(ConsensusError::InvalidValidatorSet)?;
         Ok(lhs >= rhs)
     }
 
@@ -539,5 +671,65 @@ mod tests {
         assert_eq!(parse_eqx_to_eqi("21000000").unwrap(), MAX_SUPPLY_EQI);
         assert!(parse_eqx_to_eqi("-1").is_err());
         assert!(parse_eqx_to_eqi("1.123456789").is_err());
+    }
+
+    #[test]
+    fn test_compute_utxo_root_deterministic_and_header_binding() {
+        let empty = compute_utxo_root(core::iter::empty::<([u8; 32], u32, &[u8])>());
+        assert_eq!(empty, *blake3::hash(DOMAIN_UTXO_EMPTY_V1).as_bytes());
+
+        let tx_a = [0x11u8; 32];
+        let tx_b = [0x22u8; 32];
+        let out_1 = b"output_payload_1".to_vec();
+        let out_2 = b"output_payload_2".to_vec();
+        let out_3 = b"output_payload_3".to_vec();
+
+        let root_fwd = compute_utxo_root([
+            (tx_a, 0u32, out_1.as_slice()),
+            (tx_a, 1u32, out_2.as_slice()),
+            (tx_b, 0u32, out_3.as_slice()),
+        ]);
+        let root_rev = compute_utxo_root([
+            (tx_b, 0u32, out_3.as_slice()),
+            (tx_a, 1u32, out_2.as_slice()),
+            (tx_a, 0u32, out_1.as_slice()),
+        ]);
+        assert_eq!(root_fwd, root_rev);
+
+        let mut hdr = BlockHeader {
+            version: 1,
+            height: 0,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [0xAAu8; 32],
+            utxo_root: root_fwd,
+            timestamp: (u32::MAX as u64) + 1_000_000_000, // post-2106 100+ year timestamp
+            target_bits: 1,
+            nonce: 0,
+        };
+        let h1 = hdr.header_hash();
+        hdr.utxo_root[0] ^= 0x01;
+        assert_ne!(h1, hdr.header_hash());
+    }
+
+    #[test]
+    fn test_script_version_fail_closed_and_100yr_timestamp() {
+        assert_eq!(ScriptVersion::from_u8(1), Ok(ScriptVersion::V1Ed25519));
+        assert_eq!(ScriptVersion::from_u8(2), Ok(ScriptVersion::V2HybridPq));
+        assert_eq!(
+            ScriptVersion::from_u8(0),
+            Err(ConsensusError::UnsupportedScriptVersion(0))
+        );
+        for v in 3..=u8::MAX {
+            assert_eq!(
+                ScriptVersion::from_u8(v),
+                Err(ConsensusError::UnsupportedScriptVersion(v))
+            );
+        }
+
+        // Verify post-2106 u64 timestamp validation without u32 truncation
+        let t_future = (u32::MAX as u64) + 86_400;
+        assert!(validate_block_timestamp(t_future, &[t_future - 15], t_future).is_ok());
+        assert!(validate_block_timestamp(t_future - 20, &[t_future - 15], t_future).is_err());
+        assert_eq!(MIN_UTXO_DUST_EQI, 1_000);
     }
 }

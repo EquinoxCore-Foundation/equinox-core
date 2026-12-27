@@ -6,4 +6,4 @@ pub mod block;
 pub mod transaction;
 
 pub use block::{Block, BlockHeader, CompactBlock, GENESIS_TIMESTAMP, MAX_DIFFICULTY_BITS};
-pub use transaction::{Transaction, TxInput, TxOutput};
+pub use transaction::{ScriptVersion, Transaction, TxInput, TxOutput};

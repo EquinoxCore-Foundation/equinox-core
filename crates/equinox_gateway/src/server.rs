@@ -349,12 +349,22 @@ async fn handle_health(State(state): State<Arc<GatewayState>>) -> Json<Value> {
     let solver_metrics = state.auction_solver.metrics_snapshot().await;
     let quorum_ok_chains = snapshots.iter().filter(|s| s.quorum_available).count();
     let (cache_hits, cache_misses) = state.quorum.cache().stats();
+    let eqx_utxo_root = snapshots
+        .iter()
+        .find(|s| s.chain == ChainId::Equinox)
+        .and_then(|s| s.consensus_utxo_root.clone());
 
     Json(json!({
         "status": if bridge.paused { "degraded_bridge_paused" } else { "ok" },
         "service": "equinox_gateway",
         "version": env!("CARGO_PKG_VERSION"),
         "demo_mode": state.config.demo_mode,
+        "utxo_root": eqx_utxo_root,
+        "min_utxo_dust_eqi": equinox_consensus::MIN_UTXO_DUST_EQI as u64,
+        "script_versions": [
+            equinox_consensus::ScriptVersion::V1Ed25519.as_u8(),
+            equinox_consensus::ScriptVersion::V2HybridPq.as_u8()
+        ],
         "uptime_secs": state.ws_hub.uptime_secs(),
         "ws_clients": state.ws_hub.active_clients(),
         "ws_push_interval_ms": state.config.ws_push_interval_ms,
@@ -1152,6 +1162,22 @@ fn enrich_equinox_atomic_fields(result: &mut Value, params: &Value) {
             obj.insert("fee_eqi".to_string(), json!(fee.to_string()));
         }
     }
+
+    if !obj.contains_key("min_utxo_dust_eqi") {
+        obj.insert(
+            "min_utxo_dust_eqi".to_string(),
+            json!(equinox_consensus::MIN_UTXO_DUST_EQI as u64),
+        );
+    }
+    if !obj.contains_key("script_versions") {
+        obj.insert(
+            "script_versions".to_string(),
+            json!([
+                equinox_consensus::ScriptVersion::V1Ed25519.as_u8(),
+                equinox_consensus::ScriptVersion::V2HybridPq.as_u8()
+            ]),
+        );
+    }
 }
 
 fn infer_chain_from_method(method: &str) -> ChainId {
@@ -1634,6 +1660,46 @@ mod tests {
             "eqx_evmDeploy",
         ] {
             assert!(is_write_rpc_method(m), "expected {m} to be classified as write");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_gateway_health_and_equinox_rpc_expose_utxo_root_and_consensus_params() {
+        let mut cfg = GatewayConfig::default();
+        cfg.demo_mode = true;
+        let state = GatewayState::with_transport(cfg, Arc::new(DemoRpcTransport::new()));
+        state.quorum.probe_all_chains().await;
+        let mut app = build_router(Arc::clone(&state));
+
+        let (st_h, _, h_json) = call_router(&mut app, Method::GET, "/health", None).await;
+        assert_eq!(st_h, StatusCode::OK);
+        assert!(h_json["utxo_root"].as_str().is_some());
+        assert_eq!(
+            h_json["min_utxo_dust_eqi"],
+            equinox_consensus::MIN_UTXO_DUST_EQI as u64
+        );
+        assert_eq!(h_json["script_versions"], json!([1, 2]));
+
+        for method in ["eqx_getChainInfo", "eqx_getBlockHeader"] {
+            let (st_r, _, r_json) = call_router(
+                &mut app,
+                Method::POST,
+                "/rpc/equinox",
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "method": method,
+                    "params": [],
+                    "id": 1
+                })),
+            )
+            .await;
+            assert_eq!(st_r, StatusCode::OK);
+            assert!(r_json["result"]["utxo_root"].as_str().is_some());
+            assert_eq!(
+                r_json["result"]["min_utxo_dust_eqi"],
+                equinox_consensus::MIN_UTXO_DUST_EQI as u64
+            );
+            assert_eq!(r_json["result"]["script_versions"], json!([1, 2]));
         }
     }
 }

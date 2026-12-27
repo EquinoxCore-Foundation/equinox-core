@@ -89,6 +89,25 @@ void main() {
         find.byKey(const ValueKey('wallet-testnet-faucet-btn')),
         findsOneWidget,
       );
+
+      // Scroll through the extension popup to verify All Coins & filter chips also render with zero overflow.
+      final mobileScrollable = find
+          .byWidgetPredicate(
+            (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+          )
+          .first;
+      final hideSmallChip = find.byKey(
+        const ValueKey('all-coins-hide-small-toggle'),
+      );
+      await tester.scrollUntilVisible(
+        hideSmallChip,
+        180,
+        scrollable: mobileScrollable,
+      );
+      await tester.ensureVisible(hideSmallChip);
+      await tester.pumpAndSettle();
+      expect(hideSmallChip, findsOneWidget);
+      expect(tester.takeException(), isNull);
     },
   );
 

@@ -86,6 +86,7 @@ class SwapAggregatorService {
     SwapCoin(symbol: 'BTC', name: 'Bitcoin', chainHint: 'BTC'),
     SwapCoin(symbol: 'ETH', name: 'Ethereum', chainHint: 'ETH'),
     SwapCoin(symbol: 'SOL', name: 'Solana', chainHint: 'SOL'),
+    SwapCoin(symbol: 'DOT', name: 'Polkadot', chainHint: 'DOT'),
     SwapCoin(symbol: 'TON', name: 'TON (The Open Network)', chainHint: 'TON'),
     SwapCoin(symbol: 'ARB-USDT', name: 'Arbitrum USDT', chainHint: 'ARB'),
     SwapCoin(symbol: 'BNB', name: 'BNB Chain', chainHint: 'BSC'),
@@ -121,6 +122,9 @@ class SwapAggregatorService {
         return 'BTC';
       case 'SOL':
         return 'SOL';
+      case 'DOT':
+      case 'POLKADOT':
+        return 'DOT';
       case 'TON':
         return 'TON';
       case 'ARB-USDT':
@@ -152,7 +156,7 @@ class SwapAggregatorService {
 
   // ChangeNOW ticker symbols
   static const Set<String> _changeNowCoins = {
-    'BTC', 'TRX', 'XRP', 'TON', 'USDT', 'ETH', 'BNB', 'SOL',
+    'BTC', 'TRX', 'XRP', 'TON', 'DOT', 'USDT', 'ETH', 'BNB', 'SOL',
   };
 
   /// Fetches the best available quote for swapping [fromSymbol] → [toSymbol].
@@ -499,6 +503,7 @@ class SwapAggregatorService {
     'ARB-USDT': 1.0,
     'TRX': 0.26,
     'XRP': 2.40,
+    'DOT': 7.20,
     'TON': 6.50,
     'EQX': 0.015,
   };

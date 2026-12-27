@@ -1,12 +1,15 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:forui/forui.dart';
 import 'eqx_multichain_vault.dart';
+import 'services/canonical_asset_registry.dart';
 import 'services/equinox_dex_service.dart';
 import 'services/equinox_intent_service.dart';
 import 'services/equinox_rpc_service.dart';
 import 'services/network_controller.dart';
 import 'services/swap_aggregator_service.dart';
+import 'services/swap_validation_service.dart';
 import 'services/theme_controller.dart';
 import 'widgets/network_switcher_pill.dart';
 import 'widgets/swap/atomic_fee_split_bar.dart';
@@ -29,6 +32,10 @@ class EqxSwapScreen extends StatefulWidget {
     this.initialAmount,
     this.initialFeeTierBps,
     this.initialHookId,
+    this.initialSectionIndex = 0,
+    this.initialBalances,
+    this.initialSigningSeed32,
+    this.initialPriceImpactOverridePct,
   });
 
   final EquinoxDexService? dexService;
@@ -38,6 +45,10 @@ class EqxSwapScreen extends StatefulWidget {
   final String? initialAmount;
   final int? initialFeeTierBps;
   final String? initialHookId;
+  final int initialSectionIndex;
+  final Map<String, double>? initialBalances;
+  final Uint8List? initialSigningSeed32;
+  final double? initialPriceImpactOverridePct;
 
   @override
   State<EqxSwapScreen> createState() => _EqxSwapScreenState();
@@ -48,6 +59,7 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
   SwapCoin _toCoin = SwapAggregatorService.popularCoins[0]; // EQX
   final TextEditingController _amountCtrl = TextEditingController(text: '1.0');
   final TextEditingController _customHookCtrl = TextEditingController();
+  final TextEditingController _slippageCtrl = TextEditingController(text: '0.5');
 
   _SwapSection _section = _SwapSection.swap;
   SwapQuote? _quote;
@@ -61,8 +73,11 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
   String _selectedPoolId = 'EQX_USDT';
   int _selectedFeeTierBps = 30;
   String _selectedHookId = 'standard';
-  double _slippagePct = 1.0;
+  bool _autoSlippage = true;
+  double _slippagePct = SwapValidationService.autoSlippagePct;
   String _traderAddress = '';
+  Uint8List? _signingSeed32;
+  late Map<String, double> _walletBalances;
 
   List<DexPoolInfo> _pools = const [];
   DexFeeTiersSnapshot? _feeSnapshot;
@@ -79,6 +94,28 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
   void initState() {
     super.initState();
     _traderAddress = widget.initialTraderAddress?.trim() ?? '';
+    _signingSeed32 = widget.initialSigningSeed32;
+    _walletBalances = Map<String, double>.from(
+      widget.initialBalances ??
+          const <String, double>{
+            'EQX': 1000.0,
+            'tEQX': 1000.0,
+            'BTC': 0.25,
+            'ETH': 2.5,
+            'SOL': 20.0,
+            'DOT': 150.0,
+            'TON': 120.0,
+            'USDT': 500.0,
+            'tUSDT': 500.0,
+            'USDC': 500.0,
+            'ARB-USDT': 250.0,
+            'BNB': 4.0,
+          },
+    );
+    if (widget.initialSectionIndex >= 0 &&
+        widget.initialSectionIndex < _SwapSection.values.length) {
+      _section = _SwapSection.values[widget.initialSectionIndex];
+    }
     _applyInitialParams();
     final pendingIntent = EquinoxIntentController.instance.consumeSwapPrefill();
     if (pendingIntent != null) {
@@ -89,6 +126,34 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
     if (NetworkController.instance.backgroundPollingEnabled ||
         widget.dexService != null) {
       unawaited(_bootstrapDexAndQuote());
+    } else {
+      Future<void>.microtask(() {
+        if (mounted) {
+          unawaited(_fetchQuote());
+        }
+      });
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant EqxSwapScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final changed =
+        widget.initialFromSymbol != oldWidget.initialFromSymbol ||
+            widget.initialToSymbol != oldWidget.initialToSymbol ||
+            widget.initialAmount != oldWidget.initialAmount ||
+            widget.initialFeeTierBps != oldWidget.initialFeeTierBps ||
+            widget.initialHookId != oldWidget.initialHookId;
+    if (changed) {
+      _applyInitialParams();
+      _quote = null;
+      _dexQuote = null;
+      _error = null;
+      Future<void>.microtask(() {
+        if (mounted) {
+          unawaited(_fetchQuote());
+        }
+      });
     }
   }
 
@@ -98,6 +163,7 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
     NetworkController.instance.removeListener(_onNetworkChanged);
     _amountCtrl.dispose();
     _customHookCtrl.dispose();
+    _slippageCtrl.dispose();
     _debounce?.cancel();
     _debounce = null;
     super.dispose();
@@ -183,17 +249,26 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
         if (c.symbol == 'ARB-USDT') return c;
       }
     }
+    if (trimmed.toLowerCase().contains('polka') ||
+        trimmed.toUpperCase() == 'DOT') {
+      return const SwapCoin(
+        symbol: 'DOT',
+        name: 'Polkadot',
+        chainHint: 'DOT',
+      );
+    }
     final normalized = EquinoxParsedIntent.normalizeToken(rawSymbol);
     for (final c in _availableCoins()) {
       if (c.symbol.toLowerCase() == normalized.toLowerCase()) {
         return c;
       }
     }
+    final canon = CanonicalAssetRegistry.resolve(symbol: normalized);
     return SwapCoin(
       symbol: normalized,
       name: normalized.startsWith('t')
           ? 'Testnet ${normalized.substring(1)}'
-          : '$normalized Token',
+          : canon.displayName,
       chainHint: SwapAggregatorService.chainForSymbol(normalized),
     );
   }
@@ -230,7 +305,10 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
         networkConfig: NetworkController.instance.config,
       );
       if (mounted) {
-        setState(() => _traderAddress = kp.address);
+        setState(() {
+          _traderAddress = kp.address;
+          _signingSeed32 ??= kp.seed32;
+        });
       }
     } catch (_) {}
   }
@@ -302,6 +380,21 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
 
   Future<void> _fetchQuote() async {
     if (!mounted) return;
+    final validation = SwapValidationService.validateSwap(
+      fromSymbol: _fromCoin.symbol,
+      toSymbol: _toCoin.symbol,
+      amountText: _amountCtrl.text,
+      slippagePct: _slippagePct,
+    );
+    if (validation.isSameTokenPair) {
+      setState(() {
+        _quote = null;
+        _dexQuote = null;
+        _error = validation.errorMessage;
+        _loading = false;
+      });
+      return;
+    }
     final amount = double.tryParse(_amountCtrl.text.trim()) ?? 0;
     if (amount <= 0) {
       setState(() {
@@ -1061,17 +1154,106 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
     );
   }
 
+  double _availableBalanceFor(String symbol) {
+    final direct = _walletBalances[symbol];
+    if (direct != null) return direct;
+    final upper = symbol.toUpperCase();
+    for (final entry in _walletBalances.entries) {
+      if (entry.key.toUpperCase() == upper) return entry.value;
+    }
+    final canon = CanonicalAssetRegistry.resolve(symbol: symbol);
+    return _walletBalances[canon.symbol] ?? 100.0;
+  }
+
+  void _applyPercentageAmount(double pct) {
+    final avail = _availableBalanceFor(_fromCoin.symbol);
+    final val = avail * pct;
+    final formatted = val <= 0
+        ? '0'
+        : val.toStringAsFixed(6).replaceFirst(RegExp(r'\.?0+$'), '');
+    setState(() {
+      _amountCtrl.text = formatted;
+    });
+    unawaited(_fetchQuote());
+  }
+
+  double _effectivePriceImpactPct() {
+    if (widget.initialPriceImpactOverridePct != null) {
+      return widget.initialPriceImpactOverridePct!;
+    }
+    if (_dexQuote != null) {
+      return _dexQuote!.priceImpactPct;
+    }
+    final q = _quote;
+    if (q == null || q.inputAmount <= 0) return 0.0;
+    // Deterministic simulated impact estimate for preview routes when no live DEX quote exists.
+    final fromSpec = CanonicalAssetRegistry.resolve(symbol: _fromCoin.symbol);
+    final usdSize = q.inputAmount *
+        (fromSpec.referencePriceUsd > 0 ? fromSpec.referencePriceUsd : 1.0);
+    return (usdSize / 250000.0).clamp(0.02, 12.0);
+  }
+
   Widget _buildSwapTab(ThemePalette palette) {
     final matchedPool = _matchingPoolForPair(_fromCoin.symbol, _toCoin.symbol);
-    final isLiveDexSwap = _dexNodeLive &&
+    final sameTokenBlocked = SwapValidationService.isSameTokenPair(
+      _fromCoin.symbol,
+      _toCoin.symbol,
+    );
+    final validation = SwapValidationService.validateSwap(
+      fromSymbol: _fromCoin.symbol,
+      toSymbol: _toCoin.symbol,
+      amountText: _amountCtrl.text,
+      slippagePct: _slippagePct,
+    );
+    final isLiveDexSwap = !sameTokenBlocked &&
+        validation.isValid &&
+        _dexNodeLive &&
         matchedPool != null &&
         _dexQuote != null &&
         _quote?.isLive == true;
+    final priceImpactPct = _effectivePriceImpactPct();
+    final impactSeverity =
+        SwapValidationService.classifyPriceImpact(priceImpactPct);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (_dexNodeLive) _buildDexControlsBar(palette, matchedPool),
+        if (sameTokenBlocked) ...[
+          Container(
+            key: const ValueKey('swap-same-token-error'),
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFB7185).withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: const Color(0xFFFB7185).withValues(alpha: 0.55),
+              ),
+            ),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.block_rounded,
+                  color: Color(0xFFFB7185),
+                  size: 16,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    validation.errorMessage ??
+                        'Same-token pair blocked. Choose two different tokens.',
+                    style: const TextStyle(
+                      color: Color(0xFFFDA4AF),
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         ClipRRect(
           borderRadius: BorderRadius.circular(22),
           child: Container(
@@ -1083,7 +1265,7 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
                 children: [
                   _buildCoinCard(
                     palette: palette,
-                    label: 'You Pay',
+                    label: 'Sell',
                     coin: _fromCoin,
                     isFrom: true,
                     showInput: true,
@@ -1092,6 +1274,7 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
                     padding: const EdgeInsets.symmetric(vertical: 8),
                     child: Center(
                       child: EqxHoverSurface(
+                        key: const ValueKey('swap-flip-btn'),
                         borderRadius: BorderRadius.circular(22),
                         onTap: _swapDirection,
                         builder: (context, hovered) => Container(
@@ -1125,7 +1308,7 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
                   ),
                   _buildCoinCard(
                     palette: palette,
-                    label: 'You Receive',
+                    label: 'Buy',
                     coin: _toCoin,
                     isFrom: false,
                     showInput: false,
@@ -1135,6 +1318,8 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
             ),
           ),
         ),
+        const SizedBox(height: 12),
+        _buildSlippagePanel(palette),
         const SizedBox(height: 12),
         _buildFeeTierAndHookPanel(palette),
         const SizedBox(height: 14),
@@ -1152,10 +1337,17 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
               ),
             ),
           )
-        else if (_error != null)
+        else if (_error != null && !sameTokenBlocked)
           _buildInfoBox('Quote Error', _error!, Colors.redAccent)
-        else if (_quote != null)
-          _buildQuoteCard(palette, _quote!, _dexQuote),
+        else if (_quote != null && !sameTokenBlocked) ...[
+          if (impactSeverity != PriceImpactSeverity.normal) ...[
+            _buildPriceImpactWarningBanner(priceImpactPct, impactSeverity),
+            const SizedBox(height: 10),
+          ],
+          _buildQuoteCard(palette, _quote!, _dexQuote, priceImpactPct),
+          const SizedBox(height: 10),
+          _buildDefiAuthPreviewCard(palette, _quote!),
+        ],
         const SizedBox(height: 12),
         if (!isLiveDexSwap) ...[
           Container(
@@ -1191,6 +1383,7 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
           const SizedBox(height: 16),
         ],
         ElevatedButton(
+          key: const ValueKey('swap-execute-btn'),
           onPressed: isLiveDexSwap && _dexQuote!.allowed && !_dexBusy
               ? _executeDexSwap
               : null,
@@ -1225,15 +1418,17 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
             ),
           ),
           child: Text(
-            isLiveDexSwap
-                ? (_dexBusy
-                    ? 'Executing DEX Swap...'
-                    : !_dexQuote!.allowed
-                        ? 'Blocked by Hook / Circuit Breaker'
-                        : 'Execute DEX Swap')
-                : (_quote != null && !_loading
-                    ? 'Swap unavailable — preview only'
-                    : 'Enter Amount to Get Quote'),
+            sameTokenBlocked
+                ? 'Blocked: Same-Token Pair'
+                : isLiveDexSwap
+                    ? (_dexBusy
+                        ? 'Executing DEX Swap...'
+                        : !_dexQuote!.allowed
+                            ? 'Blocked by Hook / Circuit Breaker'
+                            : 'Execute DEX Swap')
+                    : (_quote != null && !_loading
+                        ? 'Swap unavailable — preview only'
+                        : 'Enter Amount to Get Quote'),
             style: TextStyle(
               color: isLiveDexSwap && _dexQuote!.allowed
                   ? palette.onPrimary
@@ -1244,6 +1439,319 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildPriceImpactWarningBanner(
+    double pct,
+    PriceImpactSeverity severity,
+  ) {
+    final isCritical = severity == PriceImpactSeverity.critical;
+    final col = isCritical ? const Color(0xFFFB7185) : const Color(0xFFF59E0B);
+    return Container(
+      key: ValueKey(
+        isCritical
+            ? 'swap-price-impact-critical'
+            : 'swap-price-impact-warning',
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      decoration: BoxDecoration(
+        color: col.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: col.withValues(alpha: 0.5)),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            isCritical ? Icons.dangerous_outlined : Icons.warning_amber_rounded,
+            color: col,
+            size: 16,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              isCritical
+                  ? 'Critical Price Impact (${pct.toStringAsFixed(2)}% > 5%): High slippage risk on current liquidity.'
+                  : 'Elevated Price Impact (${pct.toStringAsFixed(2)}% > 3%): Review minimum received before confirming.',
+              style: TextStyle(
+                color: col,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSlippagePanel(ThemePalette palette) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: eqxElevatedCardDecoration(palette, radius: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Slippage Tolerance',
+                  style: TextStyle(
+                    color: ThemePalette.disabledText,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.all(2),
+                decoration: BoxDecoration(
+                  color: palette.inputWell,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: palette.border),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    InkWell(
+                      key: const ValueKey('swap-slippage-auto'),
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () {
+                        setState(() {
+                          _autoSlippage = true;
+                          _slippagePct = SwapValidationService.autoSlippagePct;
+                          _slippageCtrl.text =
+                              _slippagePct.toStringAsFixed(1);
+                        });
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: _autoSlippage
+                              ? palette.primary
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          'Auto (0.5%)',
+                          style: TextStyle(
+                            color: _autoSlippage
+                                ? palette.onPrimary
+                                : Colors.white70,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ),
+                    InkWell(
+                      key: const ValueKey('swap-slippage-manual'),
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () {
+                        setState(() {
+                          _autoSlippage = false;
+                          _slippageCtrl.text =
+                              _slippagePct.toStringAsFixed(1);
+                        });
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: !_autoSlippage
+                              ? palette.primary
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          'Manual',
+                          style: TextStyle(
+                            color: !_autoSlippage
+                                ? palette.onPrimary
+                                : Colors.white70,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (!_autoSlippage) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (final preset in const [0.1, 0.5, 1.0, 3.0])
+                  ChoiceChip(
+                    key: ValueKey('swap-slippage-preset-${preset.toStringAsFixed(1)}'),
+                    label: Text('${preset.toStringAsFixed(1)}%'),
+                    selected: (_slippagePct - preset).abs() < 0.001,
+                    showCheckmark: false,
+                    selectedColor: palette.primary.withValues(alpha: 0.18),
+                    backgroundColor: palette.inputWell,
+                    labelStyle: TextStyle(
+                      color: (_slippagePct - preset).abs() < 0.001
+                          ? palette.primary
+                          : Colors.white70,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                    side: BorderSide(
+                      color: (_slippagePct - preset).abs() < 0.001
+                          ? palette.primary
+                          : palette.border,
+                    ),
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    onSelected: (_) {
+                      setState(() {
+                        _slippagePct = preset;
+                        _slippageCtrl.text = preset.toStringAsFixed(1);
+                      });
+                    },
+                  ),
+                SizedBox(
+                  width: 74,
+                  child: TextField(
+                    key: const ValueKey('swap-slippage-custom-input'),
+                    controller: _slippageCtrl,
+                    keyboardType:
+                        const TextInputType.numberWithOptions(decimal: true),
+                    onChanged: (raw) {
+                      final parsed = double.tryParse(raw.trim());
+                      if (parsed != null &&
+                          parsed >= SwapValidationService.minSlippagePct &&
+                          parsed <= SwapValidationService.maxSlippagePct) {
+                        setState(() => _slippagePct = parsed);
+                      }
+                    },
+                    textAlign: TextAlign.right,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 11.5,
+                      fontFamily: 'monospace',
+                    ),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      filled: true,
+                      fillColor: palette.inputWell,
+                      suffixText: '%',
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 7,
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        borderSide: BorderSide(color: palette.border),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDefiAuthPreviewCard(ThemePalette palette, SwapQuote q) {
+    final chainId = NetworkController.instance.config.chainId;
+    final minOut = SwapValidationService.computeMinimumReceived(
+      q.estimatedOutput,
+      _slippagePct,
+    );
+    final auth = SwapValidationService.buildDefiAuthPreview(
+      chainId: chainId,
+      fromSymbol: _fromCoin.symbol,
+      toSymbol: _toCoin.symbol,
+      amountIn: q.inputAmount,
+      minOutput: minOut,
+      slippagePct: _slippagePct,
+      hookId: _effectiveHookId(),
+      signerAddress: _traderAddress,
+      signingSeed32: _signingSeed32,
+    );
+    final badgeColor =
+        auth.isSignedWithVaultKey ? palette.primary : const Color(0xFFF59E0B);
+
+    return Container(
+      key: const ValueKey('swap-defi-auth-preview'),
+      padding: const EdgeInsets.all(14),
+      decoration: eqxElevatedCardDecoration(palette, radius: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.verified_user_outlined,
+                size: 15,
+                color: badgeColor,
+              ),
+              const SizedBox(width: 6),
+              const Expanded(
+                child: Text(
+                  'Ed25519 Signed Authorization',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: badgeColor.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: badgeColor.withValues(alpha: 0.45),
+                  ),
+                ),
+                child: Text(
+                  SwapValidationService.defiAuthDomain,
+                  style: TextStyle(
+                    color: badgeColor,
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w800,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          _quoteRow(
+            'Signer',
+            auth.signerAddress.isEmpty ? 'Preview Signer' : auth.signerAddress,
+          ),
+          const SizedBox(height: 4),
+          _quoteRow(
+            'Digest (SHA-256)',
+            '${auth.payloadSha256Hex.substring(0, 16)}…',
+          ),
+          const SizedBox(height: 4),
+          _quoteRow(
+            auth.isSignedWithVaultKey
+                ? 'Ed25519 Signature'
+                : 'Signature Preview',
+            auth.shortSignature,
+          ),
+        ],
+      ),
     );
   }
 
@@ -1572,9 +2080,9 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
     required bool isFrom,
     required bool showInput,
   }) {
-    final cColor = _coinColor(coin.symbol);
-    final chainLabel =
-        coin.chainHint ?? SwapAggregatorService.chainForSymbol(coin.symbol);
+    final spec = CanonicalAssetRegistry.resolve(symbol: coin.symbol);
+    final cColor = spec.accentColor;
+    final availBal = _availableBalanceFor(coin.symbol);
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -1588,23 +2096,82 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                label,
-                style: const TextStyle(
-                  color: Color(0xFF94A3B8),
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    label,
+                    style: const TextStyle(
+                      color: Color(0xFF94A3B8),
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    'Bal: ${availBal.toStringAsFixed(4)}',
+                    style: const TextStyle(
+                      color: Color(0xFF64748B),
+                      fontSize: 10.5,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                ],
               ),
-              Text(
-                '${coin.name} • $chainLabel',
-                style: const TextStyle(
-                  color: Color(0xFF64748B),
-                  fontSize: 10.5,
+              Flexible(
+                child: Text(
+                  '${spec.titleWithSymbol(coin.symbol)} • ${spec.nativeNetwork}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Color(0xFF64748B),
+                    fontSize: 10.5,
+                  ),
                 ),
               ),
             ],
           ),
+          if (isFrom) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                for (final pct in const [
+                  ('25%', 0.25),
+                  ('50%', 0.50),
+                  ('75%', 0.75),
+                  ('MAX', 1.0),
+                ]) ...[
+                  if (pct.$1 != '25%') const SizedBox(width: 6),
+                  Expanded(
+                    child: InkWell(
+                      key: ValueKey('swap-pct-${pct.$1}'),
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () => _applyPercentageAmount(pct.$2),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(vertical: 4.5),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: palette.surface,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: palette.border),
+                        ),
+                        child: Text(
+                          pct.$1,
+                          style: TextStyle(
+                            color: pct.$1 == 'MAX'
+                                ? palette.primary
+                                : Colors.white70,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ],
           const SizedBox(height: 10),
           Row(
             children: [
@@ -1728,9 +2295,23 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
     ThemePalette palette,
     SwapQuote q,
     DexSwapQuote? dexQ,
+    double priceImpactPct,
   ) {
     final pColor = _providerColor(q.provider);
     final activeHookLabel = _hookDisplayLabel(dexQ?.hookId ?? _effectiveHookId());
+    final fromSpec = CanonicalAssetRegistry.resolve(symbol: _fromCoin.symbol);
+    final toSpec = CanonicalAssetRegistry.resolve(symbol: _toCoin.symbol);
+    final minReceived = SwapValidationService.computeMinimumReceived(
+      q.estimatedOutput,
+      _slippagePct,
+    );
+    final impactSeverity =
+        SwapValidationService.classifyPriceImpact(priceImpactPct);
+    final impactColor = impactSeverity == PriceImpactSeverity.critical
+        ? const Color(0xFFFB7185)
+        : impactSeverity == PriceImpactSeverity.warning
+            ? const Color(0xFFF59E0B)
+            : const Color(0xFF34D399);
     final isCrossChain = dexQ == null &&
         SwapAggregatorService.isCrossChainPair(_fromCoin, _toCoin);
     final double builderCrossFeeAmt =
@@ -2031,9 +2612,41 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
               const SizedBox(height: 8),
               _quoteRow('Hook Events', dexQ.emittedEvents.join(', ')),
             ],
+          ] else ...[
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text(
+                  'Price Impact',
+                  style: TextStyle(color: Colors.white54, fontSize: 12),
+                ),
+                Text(
+                  '${priceImpactPct.toStringAsFixed(2)}%',
+                  style: TextStyle(
+                    color: impactColor,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
           ],
           const SizedBox(height: 8),
-          _quoteRow('Route', q.routeDescription),
+          _quoteRow(
+            'Minimum Received (${_slippagePct.toStringAsFixed(1)}% slip)',
+            '${minReceived.toStringAsFixed(6)} ${q.toSymbol}',
+          ),
+          const SizedBox(height: 8),
+          _quoteRow(
+            'Pair',
+            '${_fromCoin.symbol} / ${_toCoin.symbol}',
+          ),
+          const SizedBox(height: 8),
+          _quoteRow(
+            'Route',
+            '${fromSpec.chainBadge} → ${toSpec.chainBadge} • ${q.routeDescription}',
+          ),
         ],
       ),
     );
@@ -2043,8 +2656,11 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        Text(label,
-            style: const TextStyle(color: Colors.white54, fontSize: 12)),
+        Flexible(
+          child: Text(label,
+              style: const TextStyle(color: Colors.white54, fontSize: 12)),
+        ),
+        const SizedBox(width: 8),
         Flexible(
           child: Text(value,
               textAlign: TextAlign.right,
@@ -2089,38 +2705,6 @@ class _EqxSwapScreenState extends State<EqxSwapScreen> {
       case SwapProvider.preview:
         return const Color(0xFFF59E0B);
     }
-  }
-
-  Color _coinColor(String sym) => _swapCoinColor(sym);
-}
-
-Color _swapCoinColor(String sym) {
-  switch (sym.toUpperCase()) {
-    case 'EQX':
-    case 'TEQX':
-      return const Color(0xFFF5B731);
-    case 'BTC':
-      return const Color(0xFFF7931A);
-    case 'ETH':
-      return const Color(0xFF627EEA);
-    case 'SOL':
-      return const Color(0xFF14F195);
-    case 'TON':
-      return const Color(0xFF0098EA);
-    case 'ARB-USDT':
-      return const Color(0xFF28A0F0);
-    case 'BNB':
-      return const Color(0xFFF3BA2F);
-    case 'USDT':
-    case 'TUSDT':
-      return const Color(0xFF26A17B);
-    case 'USDC':
-    case 'TUSDC':
-      return const Color(0xFF2775CA);
-    case 'TRX':
-      return const Color(0xFFEF0027);
-    default:
-      return const Color(0xFF00E599);
   }
 }
 
@@ -2223,7 +2807,8 @@ class _CoinPickerSheet extends StatelessWidget {
               separatorBuilder: (_, __) => const SizedBox(height: 8),
               itemBuilder: (ctx, i) {
                 final c = filtered[i];
-                final color = _swapCoinColor(c.symbol);
+                final spec = CanonicalAssetRegistry.resolve(symbol: c.symbol);
+                final color = spec.accentColor;
                 return EqxHoverSurface(
                   borderRadius: BorderRadius.circular(14),
                   onTap: () => Navigator.pop(ctx, c),
@@ -2280,7 +2865,9 @@ class _CoinPickerSheet extends StatelessWidget {
                                 ),
                               ),
                               Text(
-                                '${c.name} • ${c.chainHint ?? SwapAggregatorService.chainForSymbol(c.symbol)}',
+                                '${spec.titleWithSymbol(c.symbol)} • ${spec.nativeNetwork} • ${spec.defaultPair}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
                                   color: ThemePalette.disabledText,
                                   fontSize: 12,

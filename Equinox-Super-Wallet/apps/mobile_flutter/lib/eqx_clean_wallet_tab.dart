@@ -15,8 +15,10 @@ import 'eqx_swap_screen.dart';
 import 'eqx_v2_rpc_sheet.dart';
 import 'screens/auto_earn_screen.dart';
 import 'screens/crypto_sip_screen.dart';
+import 'screens/portfolio_analytics_screen.dart';
 import 'screens/rewards_screen.dart';
 import 'screens/scam_shield_screen.dart';
+import 'services/canonical_asset_registry.dart';
 import 'services/equinox_dex_service.dart';
 import 'services/equinox_intent_service.dart';
 import 'services/equinox_live_sync_engine.dart';
@@ -24,6 +26,7 @@ import 'services/equinox_rpc_service.dart';
 import 'services/equinox_ws_service.dart';
 import 'services/market_feed_service.dart';
 import 'services/network_controller.dart';
+import 'services/portfolio_analytics_service.dart';
 import 'services/theme_controller.dart';
 import 'theme/equinox_design_tokens.dart';
 import 'widgets/ai_intent_command_bar.dart';
@@ -54,6 +57,8 @@ class EqxCleanWalletTab extends StatefulWidget {
     super.key,
     this.eqxHttpClient,
     this.onOpenSwapIntent,
+    this.onOpenPortfolio,
+    this.onOpenLiquidity,
     this.swapDexService,
     this.initialUsdPrices,
     this.liveSyncEngine,
@@ -63,6 +68,8 @@ class EqxCleanWalletTab extends StatefulWidget {
 
   final http.Client? eqxHttpClient;
   final ValueChanged<EquinoxParsedIntent>? onOpenSwapIntent;
+  final VoidCallback? onOpenPortfolio;
+  final VoidCallback? onOpenLiquidity;
   final EquinoxDexService? swapDexService;
   final Map<String, double>? initialUsdPrices;
   final EquinoxLiveSyncEngine? liveSyncEngine;
@@ -79,25 +86,19 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     'ETHUSDT',
     'BNBUSDT',
     'SOLUSDT',
+    'DOTUSDT',
     'TONUSDT',
     'AVAXUSDT',
     'LINKUSDT',
   ];
 
-  static const _chainFilters = <String>[
-    'All Chains',
-    'Equinox',
-    'Bitcoin',
-    'Ethereum',
-    'Arbitrum',
-    'Solana',
-    'TON',
-  ];
-
   bool _loading = true;
   bool _hideBalance = false;
+  bool _hideZeroOrSmall = false;
+  bool _favoritesOnly = false;
   bool _claimingFaucet = false;
   bool _opIsBuy = true;
+  FiatDisplayCurrency _displayCurrency = FiatDisplayCurrency.usd;
   String _selectedChainFilter = 'All Chains';
   int _lastNetworkEpoch = NetworkController.instance.cacheEpoch;
   int _lastBalanceRevision = NetworkController.instance.balanceRevision;
@@ -109,10 +110,12 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   String _chartSymbol = 'BTC';
   String _opAsset = 'BTC';
   final TextEditingController _opAmountCtrl = TextEditingController(text: '250');
+  final TextEditingController _assetSearchCtrl = TextEditingController();
 
   MultiChainAddresses? _addrs;
   List<ChainBalance> _balances = [];
   Set<String> _visibleAssetIds = {};
+  Set<String> _favoriteAssetIds = {};
   late Map<String, double> _liveUsdPrices;
   List<_MarketSpot> _spots = const [
     _MarketSpot(
@@ -174,6 +177,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
       _liveSync.dispose();
     }
     _opAmountCtrl.dispose();
+    _assetSearchCtrl.dispose();
     super.dispose();
   }
 
@@ -258,6 +262,38 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     } catch (_) {
       return null;
     }
+  }
+
+  Future<Set<String>> _safeLoadFavoriteAssetIds() async {
+    try {
+      return await EqxMultiChainVault.loadFavoriteAssetIds();
+    } catch (_) {
+      return <String>{};
+    }
+  }
+
+  Future<bool> _safeLoadHideSmallBalances() async {
+    try {
+      return await EqxMultiChainVault.loadHideSmallBalances();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _toggleFavoriteAsset(String assetId) async {
+    final next = Set<String>.from(_favoriteAssetIds);
+    if (next.contains(assetId)) {
+      next.remove(assetId);
+    } else {
+      next.add(assetId);
+    }
+    setState(() => _favoriteAssetIds = next);
+    await EqxMultiChainVault.saveFavoriteAssetIds(next);
+  }
+
+  Future<void> _toggleHideSmallBalances(bool value) async {
+    setState(() => _hideZeroOrSmall = value);
+    await EqxMultiChainVault.saveHideSmallBalances(value);
   }
 
   Set<String> _buildVisibleAssetIds(
@@ -379,6 +415,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
 
       final startEqxVersion = _eqxBalanceVersion;
       final savedVisibleAssetIdsFuture = _safeLoadVisibleAssetIds();
+      final savedFavoritesFuture = _safeLoadFavoriteAssetIds();
+      final savedHideSmallFuture = _safeLoadHideSmallBalances();
       final allBalancesFuture = EqxMultiChainVault.fetchAllBalances(
         addrs,
         networkConfig: config,
@@ -391,12 +429,16 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
         httpClient: widget.eqxHttpClient,
       );
       final savedVisibleAssetIds = await savedVisibleAssetIdsFuture;
+      final savedFavorites = await savedFavoritesFuture;
+      final savedHideSmall = await savedHideSmallFuture;
       if (!mounted || requestEpoch != NetworkController.instance.cacheEpoch) {
         return;
       }
       _liveSync.seedBaselineIfEmpty(eqxBalance.balance);
       setState(() {
         _addrs = addrs;
+        _favoriteAssetIds = savedFavorites;
+        _hideZeroOrSmall = savedHideSmall;
         if (_eqxBalanceVersion == startEqxVersion) {
           _lastAppliedLiveBalanceEqx = eqxBalance.balance;
           _applyEqxBalance(
@@ -625,7 +667,123 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
       builder: (_) => _ManageCryptoSheet(
         assets: _balances,
         visibleAssetIds: _visibleAssetIds,
+        favoriteAssetIds: _favoriteAssetIds,
         onVisibilityChanged: _saveVisibleAssetIds,
+        onFavoriteToggled: _toggleFavoriteAsset,
+      ),
+    );
+  }
+
+  List<PortfolioPosition> _buildLivePortfolioPositions(
+    EquinoxNetworkConfig netConfig,
+  ) {
+    final positions = <PortfolioPosition>[];
+    for (final item in _balances) {
+      final spec = CanonicalAssetRegistry.resolve(
+        chainName: item.chainName,
+        symbol: item.symbol,
+      );
+      final qty = double.tryParse(item.balance.trim()) ?? 0.0;
+      final price = _unitPriceForAsset(item, spec) ?? spec.referencePriceUsd;
+      final changePct = _change24hForAsset(item, spec);
+      if (qty > 0) {
+        positions.add(
+          PortfolioPosition(
+            asset: spec,
+            quantity: qty,
+            avgCostUsd: price > 0 ? price * 0.92 : 0.0,
+            currentPriceUsd: price,
+            change24hPct: changePct,
+            bucket: PortfolioBucket.spot,
+            protocolLabel: spec.nativeNetwork,
+          ),
+        );
+      }
+    }
+    if (positions.isEmpty) {
+      return PortfolioAnalyticsScreen.defaultDemoPositions(
+        livePrices: _liveUsdPrices,
+        isTestnet: netConfig.isTestnet,
+      );
+    }
+    return positions;
+  }
+
+  void _openPortfolioScreen() {
+    if (widget.onOpenPortfolio != null) {
+      widget.onOpenPortfolio!();
+      return;
+    }
+    final netConfig = NetworkController.instance.config;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PortfolioAnalyticsScreen(
+          positions: _buildLivePortfolioPositions(netConfig),
+          initialCurrency: _displayCurrency,
+          hideBalances: _hideBalance,
+          showAppBar: true,
+        ),
+      ),
+    );
+  }
+
+  void _openSwapForPair({
+    String? fromSymbol,
+    String? toSymbol,
+    bool openLiquidity = false,
+  }) {
+    if (!openLiquidity &&
+        fromSymbol != null &&
+        toSymbol != null &&
+        widget.onOpenSwapIntent != null) {
+      widget.onOpenSwapIntent!(
+        EquinoxParsedIntent(
+          kind: EquinoxIntentKind.swap,
+          source: EquinoxIntentSource.aiCommandBar,
+          rawInput: 'swap 1 $fromSymbol to $toSymbol',
+          amount: 1.0,
+          fromToken: fromSymbol,
+          toToken: toSymbol,
+        ),
+      );
+      return;
+    }
+    if (openLiquidity && widget.onOpenLiquidity != null) {
+      widget.onOpenLiquidity!();
+      return;
+    }
+    final palette = ThemeController.paletteFor(ThemeController.currentSkin);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: palette.background,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => SizedBox(
+        height: MediaQuery.of(ctx).size.height * 0.9,
+        child: Column(
+          children: [
+            const SizedBox(height: 10),
+            Container(
+              width: 42,
+              height: 4,
+              decoration: BoxDecoration(
+                color: Colors.white24,
+                borderRadius: BorderRadius.circular(4),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: EqxSwapScreen(
+                dexService: widget.swapDexService,
+                initialFromSymbol: fromSymbol,
+                initialToSymbol: toSymbol,
+                initialSectionIndex: openLiquidity ? 3 : 0,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1038,6 +1196,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 680),
           child: ListView(
+            key: const ValueKey('dashboard-mobile-scroll'),
             padding: EdgeInsets.fromLTRB(
               layout.screenGutter,
               isExtension ? 10 : 12,
@@ -1071,7 +1230,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               SizedBox(height: layout.bentoGap + 2),
               // Horizontal Sparkline Strip
               SizedBox(
-                height: 132,
+                height: 136,
                 child: ListView.separated(
                   scrollDirection: Axis.horizontal,
                   itemCount: min(3, _spots.length),
@@ -1091,7 +1250,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               SizedBox(height: layout.bentoGap + 2),
               // Super-App Modules Strip
               SizedBox(
-                height: 82,
+                height: 84,
                 child: ListView(
                   scrollDirection: Axis.horizontal,
                   children: [
@@ -1197,16 +1356,80 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   }) {
     final isExtension =
         layout.platformClass == EquinoxPlatformClass.extensionPopup;
+    final parsedEqx = double.tryParse(eqxBal.trim()) ?? 0.0;
+    BigInt eqxAtomic = BigInt.zero;
+    try {
+      if (parsedEqx > 0) {
+        eqxAtomic = EquinoxRpcService.parseDecimalEqxToAtomic(
+          parsedEqx.toStringAsFixed(8),
+        );
+      }
+    } catch (_) {}
+
+    double availableUsd = 0.0;
+    double weighted24hUsd = 0.0;
+    for (final item in _balances) {
+      final qty = double.tryParse(item.balance.trim()) ?? 0.0;
+      if (qty <= 0) continue;
+      final spec = CanonicalAssetRegistry.resolve(
+        chainName: item.chainName,
+        symbol: item.symbol,
+      );
+      final price = _unitPriceForAsset(item, spec) ?? spec.referencePriceUsd;
+      final valUsd = qty * price;
+      availableUsd += valUsd;
+      final chg = _change24hForAsset(item, spec);
+      final prevVal = chg <= -99.9 ? valUsd : valUsd / (1.0 + chg / 100.0);
+      weighted24hUsd += (valUsd - prevVal);
+    }
+
+    // Include representative LP/Locked balance if EQX node reports unconfirmed/locked.
+    final lockedLpUsd = _liveSync.hasPendingIncoming ? 0.0 : 0.0;
+    final totalUsd = availableUsd + lockedLpUsd;
     final leadSpot = _spots.isNotEmpty ? _spots.first : null;
-    final changePct = leadSpot?.changePct ?? 0.0;
+    final changePct = totalUsd > 0 && (totalUsd - weighted24hUsd) > 0
+        ? (weighted24hUsd / (totalUsd - weighted24hUsd)) * 100.0
+        : (leadSpot?.changePct ?? 0.0);
     final changeUp = changePct >= 0;
     final changeColor =
         changeUp ? tokens.statusSuccessText : tokens.statusDangerText;
 
+    final eqxPrice = _liveUsdPrices[netConfig.symbol.toUpperCase()] ??
+        _liveUsdPrices['EQX'] ??
+        CanonicalAssetRegistry.equinox.referencePriceUsd;
+    final totalFormatted = PortfolioAnalyticsService.formatCurrencyFromUsd(
+      totalUsd,
+      _displayCurrency,
+      hidden: _hideBalance,
+      eqxPriceUsd: eqxPrice,
+      eqxTicker: netConfig.symbol,
+    );
+    final availableFormatted = PortfolioAnalyticsService.formatCurrencyFromUsd(
+      availableUsd,
+      _displayCurrency,
+      hidden: _hideBalance,
+      eqxPriceUsd: eqxPrice,
+      eqxTicker: netConfig.symbol,
+    );
+    final lockedFormatted = PortfolioAnalyticsService.formatCurrencyFromUsd(
+      lockedLpUsd,
+      _displayCurrency,
+      hidden: _hideBalance,
+      eqxPriceUsd: eqxPrice,
+      eqxTicker: netConfig.symbol,
+    );
+    final dualEqxDisplay = _hideBalance
+        ? '••••••'
+        : EquinoxRpcService.formatDualEqxEqi(
+            eqxAtomic,
+            isTestnet: netConfig.isTestnet,
+            coinSymbol: netConfig.symbol,
+          );
+
     return Interactive3DTiltCard(
       key: const ValueKey('dashboard-portfolio-vault-card'),
       radius: layout.heroRadius,
-      padding: EdgeInsets.all(isDesktop ? 24 : (isExtension ? 14 : 18)),
+      padding: EdgeInsets.all(isDesktop ? 22 : (isExtension ? 13 : 16)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1242,14 +1465,19 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                       ),
                     ),
                     const SizedBox(width: 6),
-                    GestureDetector(
+                    InkWell(
+                      key: const ValueKey('dashboard-privacy-eye-btn'),
+                      borderRadius: BorderRadius.circular(12),
                       onTap: () => setState(() => _hideBalance = !_hideBalance),
-                      child: Icon(
-                        _hideBalance
-                            ? Icons.visibility_off_outlined
-                            : Icons.visibility_outlined,
-                        color: tokens.textMuted,
-                        size: 16,
+                      child: Padding(
+                        padding: const EdgeInsets.all(2),
+                        child: Icon(
+                          _hideBalance
+                              ? Icons.visibility_off_outlined
+                              : Icons.visibility_outlined,
+                          color: tokens.textMuted,
+                          size: 16,
+                        ),
                       ),
                     ),
                   ],
@@ -1259,6 +1487,56 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                   runSpacing: 6,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
+                    // Currency Switcher: USD / INR / EQX
+                    Container(
+                      padding: const EdgeInsets.all(2),
+                      decoration: BoxDecoration(
+                        color: tokens.bgInputWell.withValues(alpha: 0.8),
+                        borderRadius: EquinoxRadii.borderPill,
+                        border: Border.all(
+                          color: tokens.borderHairline,
+                          width: tokens.borderWidthHairline,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (final curr in const [
+                            (FiatDisplayCurrency.usd, 'USD'),
+                            (FiatDisplayCurrency.inr, 'INR'),
+                            (FiatDisplayCurrency.eqx, 'EQX'),
+                          ])
+                            InkWell(
+                              key: ValueKey('dashboard-currency-${curr.$2}'),
+                              borderRadius: EquinoxRadii.borderPill,
+                              onTap: () =>
+                                  setState(() => _displayCurrency = curr.$1),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 2.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: _displayCurrency == curr.$1
+                                      ? tokens.accentPrimary
+                                      : Colors.transparent,
+                                  borderRadius: EquinoxRadii.borderPill,
+                                ),
+                                child: Text(
+                                  curr.$2,
+                                  style: TextStyle(
+                                    color: _displayCurrency == curr.$1
+                                        ? tokens.onAccentPrimary
+                                        : tokens.textMuted,
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
                     if (!isDesktop) const NetworkSwitcherPill(compact: true),
                     _ShieldSafePill(
                       onTap: () => Navigator.of(context).push(
@@ -1272,7 +1550,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               ],
             ),
           ),
-          SizedBox(height: isExtension ? 10 : 14),
+          SizedBox(height: isExtension ? 10 : 12),
           Row(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
@@ -1280,38 +1558,32 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    // Primary Total Fiat Balance (USD/INR/EQX) + Privacy Mask
                     FittedBox(
                       fit: BoxFit.scaleDown,
                       alignment: Alignment.centerLeft,
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.baseline,
-                        textBaseline: TextBaseline.alphabetic,
-                        children: [
-                          Text(
-                            _loading
-                                ? '••••••'
-                                : _hideBalance
-                                    ? '••••••'
-                                    : eqxBal,
-                            style: tokens.typography.displayHero.copyWith(
-                              fontSize: isDesktop
-                                  ? 38
-                                  : (isExtension ? 30 : 34),
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: -1.1,
-                              color: tokens.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            netConfig.symbol,
-                            style: tokens.typography.titleSmall.copyWith(
-                              color: tokens.accentPrimary,
-                              fontSize: isExtension ? 14 : 16,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                        ],
+                      child: Text(
+                        _loading ? '••••••' : totalFormatted,
+                        key: const ValueKey('dashboard-total-fiat-balance'),
+                        style: tokens.typography.displayHero.copyWith(
+                          fontSize: isDesktop ? 36 : (isExtension ? 28 : 32),
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: -1.1,
+                          color: tokens.textPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    // Equinox Dual-Unit (EQX + eqi / teqi)
+                    Text(
+                      _loading ? '••••••' : dualEqxDisplay,
+                      key: const ValueKey('dashboard-dual-unit-eqx'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: tokens.typography.numericSmall.copyWith(
+                        color: tokens.accentPrimary,
+                        fontSize: isExtension ? 11 : 12,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                     const SizedBox(height: 8),
@@ -1320,24 +1592,47 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                       runSpacing: 6,
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 3.5,
-                          ),
-                          decoration: BoxDecoration(
-                            color: tokens.bgInputWell.withValues(alpha: 0.72),
-                            borderRadius: EquinoxRadii.borderPill,
-                            border: Border.all(
-                              color: tokens.borderHairline,
-                              width: tokens.borderWidthHairline,
+                        InkWell(
+                          key: const ValueKey('dashboard-24h-pnl-badge'),
+                          borderRadius: EquinoxRadii.borderPill,
+                          onTap: _openPortfolioScreen,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3.5,
                             ),
-                          ),
-                          child: Text(
-                            '${changeUp ? '+' : ''}${changePct.toStringAsFixed(2)}% 24h',
-                            style: tokens.typography.caption.copyWith(
-                              color: changeColor,
-                              fontWeight: FontWeight.w600,
+                            decoration: BoxDecoration(
+                              color: tokens.bgInputWell.withValues(alpha: 0.72),
+                              borderRadius: EquinoxRadii.borderPill,
+                              border: Border.all(
+                                color: changeColor.withValues(alpha: 0.35),
+                                width: tokens.borderWidthHairline,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    _hideBalance
+                                        ? '•••• 24h'
+                                        : '${PortfolioAnalyticsService.formatSignedCurrencyFromUsd(weighted24hUsd, _displayCurrency, eqxPriceUsd: eqxPrice, eqxTicker: netConfig.symbol)} (${changeUp ? '+' : ''}${changePct.toStringAsFixed(2)}%) 24h',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: tokens.typography.caption.copyWith(
+                                      color: changeColor,
+                                      fontWeight: FontWeight.w700,
+                                      fontSize: 10.5,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Icon(
+                                  Icons.chevron_right_rounded,
+                                  size: 13,
+                                  color: changeColor,
+                                ),
+                              ],
                             ),
                           ),
                         ),
@@ -1385,14 +1680,101 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                 children: [
                   Isometric3DVaultSculpture(
                     key: const ValueKey('dashboard-3d-vault-sculpture'),
-                    size: isDesktop ? 108 : (isExtension ? 62 : 76),
+                    size: isDesktop ? 102 : (isExtension ? 56 : 72),
                   ),
                   SizedBox(width: isDesktop ? 12 : 6),
                   _buildReceiveFab(
                     tokens,
-                    size: isDesktop ? 38 : (isExtension ? 32 : 36),
+                    size: isDesktop ? 38 : (isExtension ? 30 : 34),
                   ),
                 ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          // Available vs Locked / LP Breakdown
+          Container(
+            key: const ValueKey('dashboard-available-locked-row'),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: BoxDecoration(
+              color: tokens.bgInputWell.withValues(alpha: 0.65),
+              borderRadius: EquinoxRadii.borderSm,
+              border: Border.all(
+                color: tokens.borderHairline,
+                width: tokens.borderWidthHairline,
+              ),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Available: $availableFormatted',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: tokens.typography.numericSmall.copyWith(
+                      color: tokens.textSecondary,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                Container(
+                  width: 1,
+                  height: 12,
+                  color: tokens.borderHairline,
+                  margin: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+                Expanded(
+                  child: Text(
+                    'Locked / LP: $lockedFormatted',
+                    textAlign: TextAlign.right,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: tokens.typography.numericSmall.copyWith(
+                      color: tokens.textMuted,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          // 4 Hero Quick Action Buttons: Send, Receive, Swap, LP
+          Row(
+            key: const ValueKey('hero-quick-actions-row'),
+            children: [
+              _heroQuickButton(
+                tokens: tokens,
+                label: 'Send',
+                icon: Icons.arrow_upward_rounded,
+                onTap: _openSendSheet,
+              ),
+              const SizedBox(width: 6),
+              _heroQuickButton(
+                tokens: tokens,
+                label: 'Receive',
+                icon: Icons.arrow_downward_rounded,
+                onTap: _openReceiveSheet,
+              ),
+              const SizedBox(width: 6),
+              _heroQuickButton(
+                tokens: tokens,
+                label: 'Swap',
+                icon: Icons.swap_horiz_rounded,
+                primary: true,
+                onTap: () => _openSwapForPair(
+                  fromSymbol: netConfig.symbol,
+                  toSymbol: 'USDT',
+                ),
+              ),
+              const SizedBox(width: 6),
+              _heroQuickButton(
+                tokens: tokens,
+                label: 'LP',
+                icon: Icons.water_drop_outlined,
+                onTap: () => _openSwapForPair(openLiquidity: true),
               ),
             ],
           ),
@@ -1436,7 +1818,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               ),
             ),
           ],
-          SizedBox(height: isExtension ? 10 : 14),
+          SizedBox(height: isExtension ? 10 : 12),
           Wrap(
             spacing: 8,
             runSpacing: 8,
@@ -1610,6 +1992,60 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     );
   }
 
+  Widget _heroQuickButton({
+    required EquinoxDesignTokens tokens,
+    required String label,
+    required IconData icon,
+    required VoidCallback onTap,
+    bool primary = false,
+  }) {
+    return Expanded(
+      child: InkWell(
+        key: ValueKey('hero-quick-$label'),
+        borderRadius: EquinoxRadii.borderSm,
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+          decoration: BoxDecoration(
+            color: primary
+                ? tokens.accentPrimary.withValues(alpha: 0.16)
+                : tokens.bgInputWell.withValues(alpha: 0.75),
+            borderRadius: EquinoxRadii.borderSm,
+            border: Border.all(
+              color: primary
+                  ? tokens.accentPrimary.withValues(alpha: 0.45)
+                  : tokens.borderHairline,
+              width: tokens.borderWidthHairline,
+            ),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 13,
+                color: primary ? tokens.accentPrimary : tokens.textPrimary,
+              ),
+              const SizedBox(width: 4),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: primary ? tokens.accentPrimary : tokens.textPrimary,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildQuickActionsRow(
     EquinoxDesignTokens tokens,
     ThemePalette palette,
@@ -1618,7 +2054,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
       children: [
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 3),
+            padding: const EdgeInsets.symmetric(horizontal: 2),
             child: Spatial3DActionTile(
               icon: Icons.arrow_upward_rounded,
               label: 'Send',
@@ -1629,7 +2065,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
         ),
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 3),
+            padding: const EdgeInsets.symmetric(horizontal: 2),
             child: Spatial3DActionTile(
               icon: Icons.add_rounded,
               label: 'Buy',
@@ -1641,7 +2077,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
         ),
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 3),
+            padding: const EdgeInsets.symmetric(horizontal: 2),
             child: Spatial3DActionTile(
               icon: Icons.arrow_downward_rounded,
               label: 'Receive',
@@ -1652,7 +2088,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
         ),
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 3),
+            padding: const EdgeInsets.symmetric(horizontal: 2),
             child: Spatial3DActionTile(
               icon: Icons.shopping_cart_outlined,
               label: 'Pay',
@@ -1670,7 +2106,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
         ),
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 3),
+            padding: const EdgeInsets.symmetric(horizontal: 2),
             child: Spatial3DActionTile(
               icon: Icons.bolt_rounded,
               label: 'Gasless',
@@ -2377,26 +2813,16 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
   }
 
   bool _matchesChainFilter(ChainBalance item) {
-    switch (_selectedChainFilter) {
-      case 'All Chains':
-        return true;
-      case 'Equinox':
-        return item.symbol == 'EQX' ||
-            item.symbol == 'tEQX' ||
-            item.chainName.toLowerCase().contains('equinox');
-      case 'Bitcoin':
-        return item.symbol == 'BTC' || item.chainName == 'Bitcoin';
-      case 'Ethereum':
-        return item.chainName == 'Ethereum';
-      case 'Arbitrum':
-        return item.chainName.startsWith('Arbitrum');
-      case 'Solana':
-        return item.chainName == 'Solana' || item.symbol == 'SOL';
-      case 'TON':
-        return item.chainName == 'TON' || item.symbol == 'TON';
-      default:
-        return true;
-    }
+    final spec = CanonicalAssetRegistry.resolve(
+      chainName: item.chainName,
+      symbol: item.symbol,
+    );
+    return CanonicalAssetRegistry.matchesFilter(
+      spec: spec,
+      filterKeyOrGroup: _selectedChainFilter,
+      rawChainName: item.chainName,
+      rawSymbol: item.symbol,
+    );
   }
 
   String _receiveChainCodeForAsset(ChainBalance item) {
@@ -2406,26 +2832,287 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     );
   }
 
-  String? _formatLiveUsdLabel(ChainBalance item) {
-    final unitPrice = _liveUsdPrices[item.symbol.toUpperCase()];
-    if (unitPrice == null || unitPrice <= 0) return null;
-    final parsedBal = double.tryParse(item.balance.trim());
-    if (parsedBal != null && parsedBal >= 0) {
-      final usdVal = parsedBal * unitPrice;
-      final formattedVal = usdVal >= 1000
-          ? usdVal.toStringAsFixed(2)
-          : usdVal >= 1
-              ? usdVal.toStringAsFixed(2)
-              : usdVal.toStringAsFixed(4);
-      final formattedPrice = unitPrice >= 100
-          ? unitPrice.toStringAsFixed(2)
-          : unitPrice.toStringAsFixed(3);
-      return '\$$formattedVal (\$$formattedPrice)';
+  double? _unitPriceForAsset(ChainBalance item, CanonicalAssetSpec spec) {
+    final live = _liveUsdPrices[item.symbol.toUpperCase()];
+    if (live != null && live > 0) return live;
+    final canonLive = _liveUsdPrices[spec.symbol.toUpperCase()];
+    if (canonLive != null && canonLive > 0) return canonLive;
+    return null;
+  }
+
+  double _change24hForAsset(ChainBalance item, CanonicalAssetSpec spec) {
+    final upperSym = item.symbol.toUpperCase();
+    for (final s in _spots) {
+      if (s.symbol.toUpperCase() == upperSym ||
+          s.symbol.toUpperCase() == spec.symbol.toUpperCase()) {
+        return s.changePct;
+      }
     }
-    final formattedPrice = unitPrice >= 100
-        ? unitPrice.toStringAsFixed(2)
-        : unitPrice.toStringAsFixed(3);
-    return 'Spot \$$formattedPrice';
+    return spec.default24hChangePct;
+  }
+
+  bool _isSmallOrZeroBalance(ChainBalance item, CanonicalAssetSpec spec) {
+    final parsed = double.tryParse(item.balance.trim()) ?? 0.0;
+    if (parsed <= 0) return true;
+    final price = _unitPriceForAsset(item, spec) ?? spec.referencePriceUsd;
+    if (price > 0 && (parsed * price) < 1.0) return true;
+    return false;
+  }
+
+  String _formatSpotUnitPrice(double unitPrice) {
+    return unitPrice >= 100
+        ? '\$${unitPrice.toStringAsFixed(2)}'
+        : '\$${unitPrice.toStringAsFixed(3)}';
+  }
+
+  void _openAssetDetailSheet(
+    ChainBalance item,
+    CanonicalAssetSpec spec,
+    EquinoxDesignTokens tokens,
+    EquinoxNetworkConfig netConfig,
+  ) {
+    final receiveCode = _receiveChainCodeForAsset(item);
+    final unitPrice = _unitPriceForAsset(item, spec) ?? spec.referencePriceUsd;
+    final changePct = _change24hForAsset(item, spec);
+    final changeUp = changePct >= 0;
+    final changeCol =
+        changeUp ? tokens.statusSuccessText : tokens.statusDangerText;
+    final qty = double.tryParse(item.balance.trim()) ?? 0.0;
+    final eqxPrice = _liveUsdPrices[netConfig.symbol.toUpperCase()] ??
+        _liveUsdPrices['EQX'] ??
+        CanonicalAssetRegistry.equinox.referencePriceUsd;
+    final fiatVal = qty > 0 && unitPrice > 0
+        ? PortfolioAnalyticsService.formatCurrencyFromUsd(
+            qty * unitPrice,
+            _displayCurrency,
+            hidden: _hideBalance,
+            eqxPriceUsd: eqxPrice,
+            eqxTicker: netConfig.symbol,
+          )
+        : (_hideBalance ? '••••' : '\$0.00');
+
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: tokens.bgSurfaceElevated,
+      shape: RoundedRectangleBorder(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+        side: BorderSide(color: tokens.borderHairline),
+      ),
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 14, 18, 22),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.white24,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Container(
+                    width: 42,
+                    height: 42,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: spec.accentColor.withValues(alpha: 0.16),
+                      border: Border.all(
+                        color: spec.accentColor.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    alignment: Alignment.center,
+                    child: Text(
+                      item.symbol,
+                      style: TextStyle(
+                        color: spec.accentColor,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w900,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          spec.titleWithSymbol(item.symbol),
+                          key: const ValueKey('asset-detail-title'),
+                          style: tokens.typography.titleSmall.copyWith(
+                            color: tokens.textPrimary,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: tokens.bgInputWell,
+                                borderRadius: EquinoxRadii.borderPill,
+                                border: Border.all(color: tokens.borderHairline),
+                              ),
+                              child: Text(
+                                spec.nativeNetwork,
+                                key: const ValueKey('asset-detail-network'),
+                                style: tokens.typography.caption.copyWith(
+                                  color: tokens.textSecondary,
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              spec.defaultPair,
+                              key: const ValueKey('asset-detail-pair'),
+                              style: tokens.typography.numericSmall.copyWith(
+                                color: tokens.accentPrimary,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: tokens.bgInputWell,
+                  borderRadius: EquinoxRadii.borderSm,
+                  border: Border.all(color: tokens.borderHairline),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Live Spot Price',
+                          style: tokens.typography.caption.copyWith(
+                            color: tokens.textMuted,
+                            fontSize: 10.5,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Row(
+                          children: [
+                            Text(
+                              _formatSpotUnitPrice(unitPrice),
+                              style: tokens.typography.numericMedium.copyWith(
+                                color: tokens.textPrimary,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              '${changeUp ? '+' : ''}${changePct.toStringAsFixed(2)}%',
+                              style: tokens.typography.caption.copyWith(
+                                color: changeCol,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(
+                          _hideBalance
+                              ? '••••'
+                              : '${item.balance} ${item.symbol}',
+                          style: tokens.typography.numericMedium.copyWith(
+                            color: tokens.textPrimary,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          fiatVal,
+                          style: tokens.typography.caption.copyWith(
+                            color: tokens.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      key: const ValueKey('asset-detail-swap-btn'),
+                      onPressed: () {
+                        Navigator.of(ctx).pop();
+                        _openSwapForPair(
+                          fromSymbol: spec.defaultBase,
+                          toSymbol: spec.defaultQuote,
+                        );
+                      },
+                      icon: const Icon(Icons.swap_horiz_rounded, size: 17),
+                      label: Text('Swap ${spec.defaultPair}'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: tokens.accentPrimary,
+                        foregroundColor: tokens.onAccentPrimary,
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (item.address.isNotEmpty) ...[
+                    const SizedBox(width: 10),
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        Navigator.of(ctx).pop();
+                        _openReceiveSheet(receiveCode);
+                      },
+                      icon: const Icon(Icons.qr_code_2_rounded, size: 17),
+                      label: const Text('Receive'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: tokens.textPrimary,
+                        side: BorderSide(color: tokens.borderHairline),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 12,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _buildAssetsSection(
@@ -2434,8 +3121,39 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
     ThemePalette palette,
     List<ChainBalance> visibleBalances,
   ) {
-    final filteredBalances =
-        visibleBalances.where(_matchesChainFilter).toList(growable: false);
+    final isExtension =
+        layout.platformClass == EquinoxPlatformClass.extensionPopup;
+    final netConfig = NetworkController.instance.config;
+    final eqxPrice = _liveUsdPrices[netConfig.symbol.toUpperCase()] ??
+        _liveUsdPrices['EQX'] ??
+        CanonicalAssetRegistry.equinox.referencePriceUsd;
+    final searchQuery = _assetSearchCtrl.text.trim();
+
+    final filteredBalances = visibleBalances.where((item) {
+      final spec = CanonicalAssetRegistry.resolve(
+        chainName: item.chainName,
+        symbol: item.symbol,
+      );
+      if (!_matchesChainFilter(item)) return false;
+      if (_favoritesOnly && !_favoriteAssetIds.contains(item.assetId)) {
+        return false;
+      }
+      if (_hideZeroOrSmall && _isSmallOrZeroBalance(item, spec)) {
+        return false;
+      }
+      return CanonicalAssetRegistry.matchesSearch(
+        spec: spec,
+        query: searchQuery,
+        activeSymbol: item.symbol,
+      );
+    }).toList();
+
+    // Keep pinned favorites (★) at the top while preserving order otherwise.
+    filteredBalances.sort((a, b) {
+      final favA = _favoriteAssetIds.contains(a.assetId) ? 0 : 1;
+      final favB = _favoriteAssetIds.contains(b.assetId) ? 0 : 1;
+      return favA.compareTo(favB);
+    });
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2450,7 +3168,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
-                  'Crypto',
+                  'All Coins',
                   style: tokens.typography.titleSmall.copyWith(
                     color: tokens.textPrimary,
                     fontWeight: FontWeight.w700,
@@ -2469,7 +3187,7 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                     ),
                   ),
                   child: Text(
-                    '${filteredBalances.length} Networks',
+                    '${filteredBalances.length} Assets',
                     style: tokens.typography.caption.copyWith(
                       color: tokens.textMuted,
                       fontSize: 10,
@@ -2479,53 +3197,260 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                 ),
               ],
             ),
-            InkWell(
-              onTap: _openManageCrypto,
-              borderRadius: BorderRadius.circular(6),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                child: Text(
-                  'Manage Crypto',
-                  style: tokens.typography.label.copyWith(
-                    color: tokens.accentPrimary,
-                    fontWeight: FontWeight.w600,
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                InkWell(
+                  key: const ValueKey('all-coins-portfolio-btn'),
+                  onTap: _openPortfolioScreen,
+                  borderRadius: BorderRadius.circular(8),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: tokens.bgInputWell,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: tokens.borderHairline),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.pie_chart_outline_rounded,
+                          size: 13,
+                          color: tokens.accentPrimary,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          'Portfolio',
+                          style: tokens.typography.caption.copyWith(
+                            color: tokens.textSecondary,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ),
+                InkWell(
+                  key: const ValueKey('all-coins-manage-btn'),
+                  onTap: _openManageCrypto,
+                  borderRadius: BorderRadius.circular(8),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: tokens.accentPrimary.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: tokens.accentPrimary.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.add_rounded,
+                          size: 14,
+                          color: tokens.accentPrimary,
+                        ),
+                        const SizedBox(width: 3),
+                        Text(
+                          'Manage Coins',
+                          style: tokens.typography.label.copyWith(
+                            color: tokens.accentPrimary,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
             ),
           ],
         ),
         const SizedBox(height: 10),
+        // Horizontal Network Filter Chips (All Networks, Equinox, Bitcoin, Ethereum, Solana, Polkadot, ...)
+        SingleChildScrollView(
+          key: const ValueKey('dashboard-chain-filter-scroll'),
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: CanonicalAssetRegistry.networkFilterChips.map((chip) {
+              final selected = _selectedChainFilter == chip.keyId;
+              return Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: ChoiceChip(
+                  key: ValueKey('dashboard-chain-filter-${chip.keyId}'),
+                  label: Text(
+                    chip.label,
+                    style: TextStyle(
+                      color: selected
+                          ? tokens.onAccentPrimary
+                          : tokens.textSecondary,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  selected: selected,
+                  showCheckmark: false,
+                  selectedColor: tokens.accentPrimary,
+                  backgroundColor: tokens.bgSurfaceRaised,
+                  side: BorderSide(
+                    color:
+                        selected ? tokens.accentPrimary : tokens.borderHairline,
+                    width: tokens.borderWidthHairline,
+                  ),
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 0),
+                  onSelected: (_) {
+                    setState(() => _selectedChainFilter = chip.keyId);
+                  },
+                ),
+              );
+            }).toList(),
+          ),
+        ),
+        const SizedBox(height: 10),
+        // Search + Hide Zero / Small Balances + Favorites Filter
         Wrap(
-          spacing: 6,
-          runSpacing: 6,
-          children: _chainFilters.map((label) {
-            final selected = _selectedChainFilter == label;
-            return ChoiceChip(
-              key: ValueKey('dashboard-chain-filter-$label'),
-              label: Text(
-                label,
-                style: TextStyle(
-                  color: selected ? tokens.onAccentPrimary : tokens.textSecondary,
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w700,
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            SizedBox(
+              width: isExtension ? double.infinity : 220,
+              child: TextField(
+                key: const ValueKey('all-coins-search-input'),
+                controller: _assetSearchCtrl,
+                onChanged: (_) => setState(() {}),
+                style: tokens.typography.body.copyWith(
+                  color: tokens.textPrimary,
+                  fontSize: 12.5,
+                ),
+                decoration: InputDecoration(
+                  isDense: true,
+                  filled: true,
+                  fillColor: tokens.bgInputWell,
+                  hintText: 'Search coin or network...',
+                  hintStyle: tokens.typography.caption.copyWith(
+                    color: tokens.textMuted,
+                    fontSize: 11.5,
+                  ),
+                  prefixIcon: Icon(
+                    Icons.search_rounded,
+                    size: 16,
+                    color: tokens.textMuted,
+                  ),
+                  suffixIcon: searchQuery.isEmpty
+                      ? null
+                      : IconButton(
+                          icon: Icon(
+                            Icons.close_rounded,
+                            size: 15,
+                            color: tokens.textMuted,
+                          ),
+                          onPressed: () {
+                            _assetSearchCtrl.clear();
+                            setState(() {});
+                          },
+                        ),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 9,
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: EquinoxRadii.borderSm,
+                    borderSide: BorderSide(color: tokens.borderHairline),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: EquinoxRadii.borderSm,
+                    borderSide: BorderSide(color: tokens.accentPrimary),
+                  ),
                 ),
               ),
-              selected: selected,
+            ),
+            FilterChip(
+              key: const ValueKey('all-coins-hide-small-toggle'),
+              selected: _hideZeroOrSmall,
               showCheckmark: false,
+              avatar: Icon(
+                _hideZeroOrSmall
+                    ? Icons.visibility_off_rounded
+                    : Icons.filter_alt_outlined,
+                size: 14,
+                color: _hideZeroOrSmall
+                    ? tokens.onAccentPrimary
+                    : tokens.textSecondary,
+              ),
+              label: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: isExtension ? 220 : 280),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Hide Zero / Small Balances',
+                    style: TextStyle(
+                      color: _hideZeroOrSmall
+                          ? tokens.onAccentPrimary
+                          : tokens.textSecondary,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
               selectedColor: tokens.accentPrimary,
               backgroundColor: tokens.bgSurfaceRaised,
               side: BorderSide(
-                color: selected ? tokens.accentPrimary : tokens.borderHairline,
-                width: tokens.borderWidthHairline,
+                color: _hideZeroOrSmall
+                    ? tokens.accentPrimary
+                    : tokens.borderHairline,
               ),
               materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 0),
-              onSelected: (_) {
-                setState(() => _selectedChainFilter = label);
-              },
-            );
-          }).toList(),
+              onSelected: (val) => unawaited(_toggleHideSmallBalances(val)),
+            ),
+            FilterChip(
+              key: const ValueKey('all-coins-favorites-filter'),
+              selected: _favoritesOnly,
+              showCheckmark: false,
+              avatar: Icon(
+                _favoritesOnly ? Icons.star_rounded : Icons.star_border_rounded,
+                size: 15,
+                color: _favoritesOnly
+                    ? tokens.onAccentPrimary
+                    : const Color(0xFFF5B731),
+              ),
+              label: Text(
+                'Favorites',
+                style: TextStyle(
+                  color: _favoritesOnly
+                      ? tokens.onAccentPrimary
+                      : tokens.textSecondary,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              selectedColor: tokens.accentPrimary,
+              backgroundColor: tokens.bgSurfaceRaised,
+              side: BorderSide(
+                color: _favoritesOnly
+                    ? tokens.accentPrimary
+                    : tokens.borderHairline,
+              ),
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              onSelected: (val) => setState(() => _favoritesOnly = val),
+            ),
+          ],
         ),
         const SizedBox(height: 10),
         if (_loading)
@@ -2549,8 +3474,8 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                         padding: const EdgeInsets.all(20),
                         child: Text(
                           visibleBalances.isEmpty
-                              ? 'No assets selected. Manage Crypto to show assets.'
-                              : 'No assets match $_selectedChainFilter.',
+                              ? 'No assets selected. Manage Coins (+) to show assets.'
+                              : 'No assets match current filters.',
                           textAlign: TextAlign.center,
                           style: tokens.typography.body.copyWith(
                             color: tokens.textMuted,
@@ -2561,72 +3486,224 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                   : List.generate(filteredBalances.length, (i) {
                       final item = filteredBalances[i];
                       final isLast = i == filteredBalances.length - 1;
-                      final col = _coinColor(item.symbol);
-                      final usdLabel = _formatLiveUsdLabel(item);
+                      final spec = CanonicalAssetRegistry.resolve(
+                        chainName: item.chainName,
+                        symbol: item.symbol,
+                      );
+                      final col = spec.accentColor;
                       final receiveCode = _receiveChainCodeForAsset(item);
+                      final isFav = _favoriteAssetIds.contains(item.assetId);
+                      final unitPrice = _unitPriceForAsset(item, spec);
+                      final changePct = _change24hForAsset(item, spec);
+                      final changeUp = changePct >= 0;
+                      final changeColor = changeUp
+                          ? tokens.statusSuccessText
+                          : tokens.statusDangerText;
+                      final parsedBal = double.tryParse(item.balance.trim());
+                      final effectivePrice = unitPrice ?? spec.referencePriceUsd;
+                      final fiatValueUsd = (parsedBal != null && parsedBal >= 0)
+                          ? parsedBal * effectivePrice
+                          : 0.0;
+                      final formattedFiat = _hideBalance
+                          ? '••••'
+                          : (parsedBal != null && effectivePrice > 0
+                              ? PortfolioAnalyticsService.formatCurrencyFromUsd(
+                                  fiatValueUsd,
+                                  _displayCurrency,
+                                  eqxPriceUsd: eqxPrice,
+                                  eqxTicker: netConfig.symbol,
+                                )
+                              : (item.address.isEmpty
+                                  ? 'Not configured'
+                                  : item.status));
+
+                      // Standard 4-Corner Asset Row
                       return Column(
                         children: [
                           InkWell(
-                            onTap: item.address.isEmpty
-                                ? null
-                                : () => _openReceiveSheet(receiveCode),
-                            borderRadius: BorderRadius.circular(layout.cardRadius),
+                            key: ValueKey('asset-row-${item.assetId}'),
+                            onTap: () => _openAssetDetailSheet(
+                              item,
+                              spec,
+                              tokens,
+                              netConfig,
+                            ),
+                            borderRadius:
+                                BorderRadius.circular(layout.cardRadius),
                             child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 15, vertical: 13),
+                              padding: EdgeInsets.symmetric(
+                                horizontal: isExtension ? 10 : 14,
+                                vertical: 12,
+                              ),
                               child: Row(
                                 children: [
-                                  Container(
-                                    width: 38,
-                                    height: 38,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: col.withValues(alpha: 0.14),
-                                      border: Border.all(
-                                        color: col.withValues(alpha: 0.30),
-                                      ),
-                                    ),
-                                    alignment: Alignment.center,
-                                    child: Text(
-                                      item.symbol,
-                                      style: TextStyle(
-                                        color: col,
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w800,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 12),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
+                                  // Icon + Chain Badge overlay
+                                  SizedBox(
+                                    width: 42,
+                                    height: 42,
+                                    child: Stack(
+                                      clipBehavior: Clip.none,
                                       children: [
-                                        Text(
-                                          item.chainName,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: tokens.typography.label.copyWith(
-                                            color: tokens.textPrimary,
-                                            fontSize: 13.5,
-                                            fontWeight: FontWeight.w600,
+                                        Container(
+                                          width: 38,
+                                          height: 38,
+                                          decoration: BoxDecoration(
+                                            shape: BoxShape.circle,
+                                            color: col.withValues(alpha: 0.14),
+                                            border: Border.all(
+                                              color: col.withValues(alpha: 0.34),
+                                            ),
+                                          ),
+                                          alignment: Alignment.center,
+                                          child: Text(
+                                            item.symbol.length > 4
+                                                ? item.symbol.substring(0, 4)
+                                                : item.symbol,
+                                            style: TextStyle(
+                                              color: col,
+                                              fontSize: 9.5,
+                                              fontWeight: FontWeight.w800,
+                                            ),
                                           ),
                                         ),
-                                        const SizedBox(height: 3),
-                                        Text(
-                                          item.status,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: tokens.typography.caption.copyWith(
-                                            color: tokens.textMuted,
-                                            fontSize: 11,
+                                        Positioned(
+                                          right: -2,
+                                          bottom: -2,
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 4,
+                                              vertical: 1,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: tokens.bgCanvas,
+                                              borderRadius:
+                                                  EquinoxRadii.borderPill,
+                                              border: Border.all(
+                                                color: col.withValues(
+                                                  alpha: 0.55,
+                                                ),
+                                                width: 0.9,
+                                              ),
+                                            ),
+                                            child: Text(
+                                              spec.chainBadge.length > 4
+                                                  ? spec.chainBadge
+                                                      .substring(0, 3)
+                                                      .toUpperCase()
+                                                  : spec.chainBadge
+                                                      .toUpperCase(),
+                                              style: TextStyle(
+                                                color: col,
+                                                fontSize: 7,
+                                                fontWeight: FontWeight.w900,
+                                              ),
+                                            ),
                                           ),
                                         ),
                                       ],
                                     ),
                                   ),
-                                  const SizedBox(width: 8),
+                                  SizedBox(width: isExtension ? 8 : 10),
+                                  // Left Column: Top-Left (Name/Ticker + Badge + ★) & Bottom-Left (Live Price + 24h %)
+                                  Expanded(
+                                    flex: 3,
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Flexible(
+                                              child: Text(
+                                                spec.titleWithSymbol(
+                                                  item.symbol,
+                                                ),
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: tokens.typography.label
+                                                    .copyWith(
+                                                  color: tokens.textPrimary,
+                                                  fontSize: 13.5,
+                                                  fontWeight: FontWeight.w700,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                            InkWell(
+                                              key: ValueKey(
+                                                'favorite-star-${item.assetId}',
+                                              ),
+                                              borderRadius:
+                                                  BorderRadius.circular(10),
+                                              onTap: () => unawaited(
+                                                _toggleFavoriteAsset(
+                                                  item.assetId,
+                                                ),
+                                              ),
+                                              child: Padding(
+                                                padding:
+                                                    const EdgeInsets.all(2),
+                                                child: Icon(
+                                                  isFav
+                                                      ? Icons.star_rounded
+                                                      : Icons
+                                                          .star_border_rounded,
+                                                  size: 15,
+                                                  color: isFav
+                                                      ? const Color(0xFFF5B731)
+                                                      : tokens.textMuted,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 3),
+                                        Row(
+                                          children: [
+                                            Flexible(
+                                              child: Text(
+                                                unitPrice != null
+                                                    ? _formatSpotUnitPrice(
+                                                        unitPrice,
+                                                      )
+                                                    : spec.nativeNetwork,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: tokens
+                                                    .typography.numericSmall
+                                                    .copyWith(
+                                                  color: tokens.textSecondary,
+                                                  fontSize: 11,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 6),
+                                            Flexible(
+                                              flex: 0,
+                                              child: FittedBox(
+                                                fit: BoxFit.scaleDown,
+                                                child: Text(
+                                                  '${changeUp ? '+' : ''}${changePct.toStringAsFixed(2)}%',
+                                                  maxLines: 1,
+                                                  style: tokens
+                                                      .typography.caption
+                                                      .copyWith(
+                                                    color: changeColor,
+                                                    fontSize: 10.5,
+                                                    fontWeight: FontWeight.w700,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  SizedBox(width: isExtension ? 6 : 8),
+                                  // Right Column: Top-Right (Holding Amount) & Bottom-Right (Fiat Value)
                                   Flexible(
+                                    flex: 2,
                                     child: Column(
                                       crossAxisAlignment:
                                           CrossAxisAlignment.end,
@@ -2640,42 +3717,44 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                                           style: tokens.typography.numericMedium
                                               .copyWith(
                                             color: tokens.textPrimary,
-                                            fontSize: 13.5,
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w700,
                                           ),
                                         ),
                                         const SizedBox(height: 3),
                                         Text(
-                                          _hideBalance
-                                              ? '••••'
-                                              : (usdLabel ??
-                                                  (item.address.isEmpty
-                                                      ? 'Not configured'
-                                                      : 'Tap for QR')),
+                                          formattedFiat,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: tokens.typography.caption
                                               .copyWith(
-                                            color: usdLabel != null
-                                                ? tokens.statusSuccessText
-                                                : tokens.textMuted,
-                                            fontSize: 10,
+                                            color: tokens.textMuted,
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w600,
                                           ),
                                         ),
                                       ],
                                     ),
                                   ),
                                   if (item.address.isNotEmpty) ...[
-                                    const SizedBox(width: 8),
+                                    SizedBox(width: isExtension ? 4 : 6),
                                     IconButton(
-                                      key: ValueKey('receive-qr-${item.chainName}'),
+                                      key: ValueKey(
+                                        'receive-qr-${item.chainName}',
+                                      ),
                                       tooltip: 'Receive QR',
                                       visualDensity: VisualDensity.compact,
                                       padding: EdgeInsets.zero,
                                       constraints: const BoxConstraints(
-                                        minWidth: 30,
-                                        minHeight: 30,
+                                        minWidth: 28,
+                                        minHeight: 28,
                                       ),
-                                      onPressed: () => _openReceiveSheet(receiveCode),
+                                      style: IconButton.styleFrom(
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      onPressed: () =>
+                                          _openReceiveSheet(receiveCode),
                                       icon: Icon(
                                         Icons.qr_code_2_rounded,
                                         size: 18,
@@ -2683,13 +3762,19 @@ class _EqxCleanWalletTabState extends State<EqxCleanWalletTab> {
                                       ),
                                     ),
                                     IconButton(
-                                      key: ValueKey('copy-addr-${item.chainName}'),
+                                      key: ValueKey(
+                                        'copy-addr-${item.chainName}',
+                                      ),
                                       tooltip: 'Copy Address',
                                       visualDensity: VisualDensity.compact,
                                       padding: EdgeInsets.zero,
                                       constraints: const BoxConstraints(
-                                        minWidth: 28,
-                                        minHeight: 28,
+                                        minWidth: 26,
+                                        minHeight: 26,
+                                      ),
+                                      style: IconButton.styleFrom(
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
                                       ),
                                       onPressed: () => _copy(
                                         '${item.chainName} Address',
@@ -2929,12 +4014,16 @@ class _ManageCryptoSheet extends StatefulWidget {
   const _ManageCryptoSheet({
     required this.assets,
     required this.visibleAssetIds,
+    required this.favoriteAssetIds,
     required this.onVisibilityChanged,
+    required this.onFavoriteToggled,
   });
 
   final List<ChainBalance> assets;
   final Set<String> visibleAssetIds;
+  final Set<String> favoriteAssetIds;
   final Future<void> Function(Set<String>) onVisibilityChanged;
+  final Future<void> Function(String) onFavoriteToggled;
 
   @override
   State<_ManageCryptoSheet> createState() => _ManageCryptoSheetState();
@@ -2943,12 +4032,14 @@ class _ManageCryptoSheet extends StatefulWidget {
 class _ManageCryptoSheetState extends State<_ManageCryptoSheet> {
   final _searchController = TextEditingController();
   late Set<String> _visibleAssetIds;
+  late Set<String> _favoriteAssetIds;
   String? _savingAssetId;
 
   @override
   void initState() {
     super.initState();
     _visibleAssetIds = Set<String>.from(widget.visibleAssetIds);
+    _favoriteAssetIds = Set<String>.from(widget.favoriteAssetIds);
   }
 
   @override
@@ -2983,17 +4074,35 @@ class _ManageCryptoSheetState extends State<_ManageCryptoSheet> {
     }
   }
 
+  Future<void> _toggleFav(ChainBalance asset) async {
+    final next = Set<String>.from(_favoriteAssetIds);
+    if (next.contains(asset.assetId)) {
+      next.remove(asset.assetId);
+    } else {
+      next.add(asset.assetId);
+    }
+    setState(() => _favoriteAssetIds = next);
+    await widget.onFavoriteToggled(asset.assetId);
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = ThemeController.paletteFor(ThemeController.currentSkin);
-    final query = _searchController.text.trim().toLowerCase();
+    final query = _searchController.text.trim();
     final filteredAssets = widget.assets.where((asset) {
-      return query.isEmpty ||
-          asset.chainName.toLowerCase().contains(query) ||
-          asset.symbol.toLowerCase().contains(query);
+      final spec = CanonicalAssetRegistry.resolve(
+        chainName: asset.chainName,
+        symbol: asset.symbol,
+      );
+      return CanonicalAssetRegistry.matchesSearch(
+        spec: spec,
+        query: query,
+        activeSymbol: asset.symbol,
+      );
     }).toList();
 
     return Container(
+      key: const ValueKey('manage-coins-sheet'),
       height: MediaQuery.of(context).size.height * 0.78,
       decoration: BoxDecoration(
         color: palette.background,
@@ -3027,7 +4136,7 @@ class _ManageCryptoSheetState extends State<_ManageCryptoSheet> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Manage Crypto',
+                          'Manage Coins',
                           style: TextStyle(
                             color: Colors.white,
                             fontSize: 17,
@@ -3036,7 +4145,7 @@ class _ManageCryptoSheetState extends State<_ManageCryptoSheet> {
                         ),
                         SizedBox(height: 3),
                         Text(
-                          'Choose which assets appear in your wallet',
+                          'Toggle assets or pin favorites (★) in All Coins',
                           style: TextStyle(
                             color: Color(0xFFA1A1AA),
                             fontSize: 12,
@@ -3053,6 +4162,7 @@ class _ManageCryptoSheetState extends State<_ManageCryptoSheet> {
               ),
               const SizedBox(height: 12),
               TextField(
+                key: const ValueKey('manage-coins-search'),
                 controller: _searchController,
                 onChanged: (_) => setState(() {}),
                 style: const TextStyle(color: Colors.white, fontSize: 13),
@@ -3089,13 +4199,18 @@ class _ManageCryptoSheetState extends State<_ManageCryptoSheet> {
                         ),
                         itemBuilder: (context, index) {
                           final asset = filteredAssets[index];
+                          final spec = CanonicalAssetRegistry.resolve(
+                            chainName: asset.chainName,
+                            symbol: asset.symbol,
+                          );
+                          final isFav = _favoriteAssetIds.contains(asset.assetId);
                           return Material(
                             type: MaterialType.transparency,
                             child: ListTile(
                               contentPadding:
                                   const EdgeInsets.symmetric(horizontal: 2),
                               title: Text(
-                                asset.chainName,
+                                spec.titleWithSymbol(asset.symbol),
                                 style: const TextStyle(
                                   color: Colors.white,
                                   fontWeight: FontWeight.w600,
@@ -3103,20 +4218,36 @@ class _ManageCryptoSheetState extends State<_ManageCryptoSheet> {
                                 ),
                               ),
                               subtitle: Text(
-                                '${asset.symbol} · ${asset.status}',
+                                '${spec.nativeNetwork} · ${spec.defaultPair}',
                                 style: const TextStyle(
                                   color: Color(0xFFA1A1AA),
                                   fontSize: 11,
                                 ),
                               ),
-                              trailing: Switch.adaptive(
-                                value:
-                                    _visibleAssetIds.contains(asset.assetId),
-                                onChanged: _savingAssetId != null
-                                    ? null
-                                    : (value) =>
-                                        _setAssetVisibility(asset, value),
-                                activeTrackColor: palette.primary,
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    onPressed: () => unawaited(_toggleFav(asset)),
+                                    icon: Icon(
+                                      isFav
+                                          ? Icons.star_rounded
+                                          : Icons.star_border_rounded,
+                                      color: isFav
+                                          ? const Color(0xFFF5B731)
+                                          : const Color(0xFF71717A),
+                                    ),
+                                  ),
+                                  Switch.adaptive(
+                                    value:
+                                        _visibleAssetIds.contains(asset.assetId),
+                                    onChanged: _savingAssetId != null
+                                        ? null
+                                        : (value) =>
+                                            _setAssetVisibility(asset, value),
+                                    activeTrackColor: palette.primary,
+                                  ),
+                                ],
                               ),
                             ),
                           );

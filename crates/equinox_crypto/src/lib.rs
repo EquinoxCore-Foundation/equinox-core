@@ -50,6 +50,28 @@ mod tests {
             verify_canonical(&pubkey, DOMAIN_TX_MAINNET, tx, &tampered),
             Err(CryptoError::InvalidSignature)
         );
+
+        // ScriptVersion domain isolation: V1 signature cannot verify as V2 and vice versa
+        use crate::signer::{verify_canonical_for_script, ScriptVersion};
+        let sig_v1 = seed.sign_domain_for_script(DOMAIN_TX_MAINNET, ScriptVersion::V1Ed25519, tx);
+        assert!(verify_canonical_for_script(
+            &pubkey,
+            DOMAIN_TX_MAINNET,
+            ScriptVersion::V1Ed25519,
+            tx,
+            &sig_v1
+        )
+        .is_ok());
+        assert_eq!(
+            verify_canonical_for_script(
+                &pubkey,
+                DOMAIN_TX_MAINNET,
+                ScriptVersion::V2HybridPq,
+                tx,
+                &sig_v1
+            ),
+            Err(CryptoError::InvalidSignature)
+        );
     }
 
     #[test]

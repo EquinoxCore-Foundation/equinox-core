@@ -15,6 +15,7 @@ import 'eqx_swap_screen.dart';
 import 'eqx_pos_pay_any_coin.dart';
 import 'eqx_multichain_vault.dart';
 import 'eqx_v2_rpc_sheet.dart';
+import 'screens/portfolio_analytics_screen.dart';
 import 'services/dapp_request_service.dart';
 import 'services/biometric_service.dart';
 import 'services/equinox_intent_service.dart';
@@ -725,10 +726,14 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
   void initState() {
     super.initState();
     _pages = [
-      EqxCleanWalletTab(onOpenSwapIntent: _handleParsedIntent),
+      EqxCleanWalletTab(
+        onOpenSwapIntent: _handleParsedIntent,
+        onOpenPortfolio: () => _selectPage(4),
+      ),
       const EqxSwapScreen(),
       const EqxLiveMarketTab(),
       const EqxLaunchpadTab(),
+      const PortfolioAnalyticsScreen(),
     ];
     _index = widget.initialIndex.clamp(0, _pages.length - 1);
     EquinoxDeepLinkController.instance.addListener(_onDeepLinkQueued);
@@ -765,6 +770,7 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
     'Swap',
     'Markets Terminal',
     'Launchpad',
+    'Portfolio & PnL',
   ];
 
   void _onDeepLinkQueued() {
@@ -1533,6 +1539,13 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
             ),
             _buildExchangeSidebarItem(
               palette: palette,
+              icon: Icons.pie_chart_outline_rounded,
+              label: 'Portfolio',
+              selected: _index == 4,
+              onPress: () => _selectPage(4),
+            ),
+            _buildExchangeSidebarItem(
+              palette: palette,
               icon: Icons.storefront_rounded,
               label: 'Merchant POS',
               onPress: _openMerchantPos,
@@ -1731,20 +1744,24 @@ class _EquinoxCleanShellState extends State<EquinoxCleanShell> {
         onChange: (i) => setState(() => _index = i),
         children: const [
           FBottomNavigationBarItem(
-            icon: Icon(Icons.account_balance_wallet_rounded, size: 21),
-            label: Text('Wallet'),
+            icon: Icon(Icons.account_balance_wallet_rounded, size: 20),
+            label: Text('Wallet', maxLines: 1, overflow: TextOverflow.ellipsis),
           ),
           FBottomNavigationBarItem(
-            icon: Icon(Icons.swap_horiz_rounded, size: 21),
-            label: Text('Swap'),
+            icon: Icon(Icons.swap_horiz_rounded, size: 20),
+            label: Text('Swap', maxLines: 1, overflow: TextOverflow.ellipsis),
           ),
           FBottomNavigationBarItem(
-            icon: Icon(Icons.candlestick_chart_rounded, size: 21),
-            label: Text('Markets'),
+            icon: Icon(Icons.candlestick_chart_rounded, size: 20),
+            label: Text('Markets', maxLines: 1, overflow: TextOverflow.ellipsis),
           ),
           FBottomNavigationBarItem(
-            icon: Icon(Icons.rocket_launch_rounded, size: 21),
-            label: Text('Launchpad'),
+            icon: Icon(Icons.rocket_launch_rounded, size: 20),
+            label: Text('Launch', maxLines: 1, overflow: TextOverflow.ellipsis),
+          ),
+          FBottomNavigationBarItem(
+            icon: Icon(Icons.pie_chart_outline_rounded, size: 20),
+            label: Text('Portfolio', maxLines: 1, overflow: TextOverflow.ellipsis),
           ),
         ],
       ),

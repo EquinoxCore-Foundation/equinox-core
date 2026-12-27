@@ -6,6 +6,7 @@ license = "MIT"
 description = "Canonical Ed25519, constant-time Base58Check addresses, and Argon2id + AES-256-GCM zeroizing keystore for Equinox Core (EQX)."
 
 [dependencies]
+equinox_consensus = { path = "../equinox_consensus" }
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 fips204 = { version = "0.5.1", default-features = false, features = ["ml-dsa-44", "default-rng"] }
 sha2 = "0.10"

@@ -5,10 +5,11 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
+use equinox_consensus::{compute_utxo_root as consensus_compute_utxo_root, ScriptVersion};
 use sha2::{Digest, Sha256};
 
 use crate::cache::BoundedUtxoCache;
-use crate::types::{OutPoint, UtxoEntry, WriteBatch};
+use crate::types::{OutPoint, RollbackBatch, UtxoEntry, WriteBatch, UTXO_RECORD_BYTES};
 use crate::wal::{WalFile, WalRecord};
 use crate::StorageError;
 
@@ -69,6 +70,10 @@ impl UtxoStorageEngine {
                 }
                 WalRecord::DexDelta(delta) => {
                     engine.apply_dex_delta_in_memory(&delta.spends, &delta.creates)?;
+                }
+                WalRecord::Rollback(rb) => {
+                    engine.validate_rollback_in_memory(&rb)?;
+                    engine.apply_rollback_in_memory(&rb);
                 }
             }
         }
@@ -173,7 +178,10 @@ impl UtxoStorageEngine {
             }
         }
         let mut seen_creates = HashSet::with_capacity(creates.len());
-        for (op, _) in creates {
+        for (op, entry) in creates {
+            if ScriptVersion::from_u8(entry.script_version).is_err() {
+                return Err(StorageError::CorruptEncoding);
+            }
             if !seen_creates.insert(*op) {
                 return Err(StorageError::DuplicateOutput(*op));
             }
@@ -216,7 +224,10 @@ impl UtxoStorageEngine {
             }
         }
         let mut seen_creates = HashSet::with_capacity(batch.creates.len());
-        for (op, _) in &batch.creates {
+        for (op, entry) in &batch.creates {
+            if ScriptVersion::from_u8(entry.script_version).is_err() {
+                return Err(StorageError::CorruptEncoding);
+            }
             if !seen_creates.insert(*op) {
                 return Err(StorageError::DuplicateOutput(*op));
             }
@@ -253,6 +264,105 @@ impl UtxoStorageEngine {
         self.next_expected_height = batch.height.saturating_add(1);
     }
 
+    fn validate_rollback_in_memory(&self, rb: &RollbackBatch) -> Result<(), StorageError> {
+        if rb.target_height >= self.tip_height && !(rb.target_height == 0 && self.tip_height == 0) {
+            return Err(StorageError::HeightMismatch {
+                expected: self.tip_height.saturating_sub(1),
+                got: rb.target_height,
+            });
+        }
+        let mut seen_removals = HashSet::with_capacity(rb.removals.len());
+        for op in &rb.removals {
+            if !seen_removals.insert(*op) {
+                return Err(StorageError::DoubleSpendInBlock(*op));
+            }
+            if !self.utxo_set.contains_key(op) {
+                return Err(StorageError::MissingUtxo(*op));
+            }
+        }
+        let mut seen_restores = HashSet::with_capacity(rb.restores.len());
+        for (op, entry) in &rb.restores {
+            if ScriptVersion::from_u8(entry.script_version).is_err() {
+                return Err(StorageError::CorruptEncoding);
+            }
+            if !seen_restores.insert(*op) {
+                return Err(StorageError::DuplicateOutput(*op));
+            }
+            if self.utxo_set.contains_key(op) && !seen_removals.contains(op) {
+                return Err(StorageError::DuplicateOutput(*op));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_rollback_in_memory(&mut self, rb: &RollbackBatch) {
+        for op in &rb.removals {
+            self.utxo_set.remove(op);
+            self.hot_cache.remove(op);
+        }
+        for (op, entry) in &rb.restores {
+            self.utxo_set.insert(*op, *entry);
+            self.hot_cache.put(*op, *entry);
+        }
+        self.tip_height = rb.target_height;
+        self.tip_hash = rb.target_hash;
+        self.next_expected_height = rb.target_height.saturating_add(1);
+    }
+
+    /// Atomically rolls back the UTXO ledger to `target_height` and `target_hash` via an `EQXR` WAL frame.
+    pub fn rollback_to_tip(&mut self, rb: &RollbackBatch) -> Result<(), StorageError> {
+        self.validate_rollback_in_memory(rb)?;
+        self.wal.append_rollback(rb, self.sync_on_commit)?;
+        self.apply_rollback_in_memory(rb);
+        Ok(())
+    }
+
+    /// Computes the deterministic post-block BLAKE3 `utxo_root` for staged `spends` and `creates`
+    /// without mutating `self.utxo_set`, `self.hot_cache`, or `self.wal`.
+    pub fn preview_utxo_root(
+        &self,
+        spends: &[OutPoint],
+        creates: &[(OutPoint, UtxoEntry)],
+    ) -> Result<[u8; 32], StorageError> {
+        let mut staged = self.utxo_set.clone();
+        let mut seen_spends = HashSet::with_capacity(spends.len());
+        for sp in spends {
+            if !seen_spends.insert(*sp) {
+                return Err(StorageError::DoubleSpendInBlock(*sp));
+            }
+            if staged.remove(sp).is_none() {
+                return Err(StorageError::MissingUtxo(*sp));
+            }
+        }
+        let mut seen_creates = HashSet::with_capacity(creates.len());
+        for (op, entry) in creates {
+            if ScriptVersion::from_u8(entry.script_version).is_err() {
+                return Err(StorageError::CorruptEncoding);
+            }
+            if !seen_creates.insert(*op) {
+                return Err(StorageError::DuplicateOutput(*op));
+            }
+            if staged.insert(*op, *entry).is_some() {
+                return Err(StorageError::DuplicateOutput(*op));
+            }
+        }
+        Ok(consensus_compute_utxo_root(
+            staged
+                .iter()
+                .map(|(op, entry)| (op.txid, op.vout, entry.to_canonical_bytes())),
+        ))
+    }
+
+    /// 100% deterministic BLAKE3 UTXO commitment root (`EQX_UTXO_LEAF_V1` / `EQX_UTXO_NODE_V1` / `EQX_UTXO_EMPTY_V1`).
+    /// Never depends on `HashMap` iteration order: `compute_utxo_root` canonically sorts by `(txid, vout_be_bytes)`.
+    pub fn compute_utxo_root(&self) -> [u8; 32] {
+        consensus_compute_utxo_root(
+            self.utxo_set
+                .iter()
+                .map(|(op, entry)| (op.txid, op.vout, entry.to_canonical_bytes())),
+        )
+    }
+
     /// Deterministic SHA-256 commitment over the complete sorted UTXO set for fast-sync snapshots.
     pub fn compute_state_root(&self) -> [u8; 32] {
         let mut items: Vec<(OutPoint, UtxoEntry)> =
@@ -265,7 +375,7 @@ impl UtxoStorageEngine {
         hasher.update(&self.tip_hash);
         hasher.update(&(items.len() as u64).to_le_bytes());
 
-        let mut scratch = Vec::with_capacity(81);
+        let mut scratch = Vec::with_capacity(UTXO_RECORD_BYTES);
         for (op, entry) in items {
             scratch.clear();
             op.encode(&mut scratch);
@@ -282,7 +392,7 @@ impl UtxoStorageEngine {
             self.utxo_set.iter().map(|(k, v)| (*k, *v)).collect();
         items.sort_unstable_by_key(|(op, _)| *op);
 
-        let mut payload = Vec::with_capacity(84 + items.len() * 81);
+        let mut payload = Vec::with_capacity(84 + items.len().saturating_mul(UTXO_RECORD_BYTES));
         payload.extend_from_slice(&SNAPSHOT_MAGIC);
         payload.extend_from_slice(&self.tip_height.to_le_bytes());
         payload.extend_from_slice(&self.tip_hash);
@@ -337,7 +447,10 @@ impl UtxoStorageEngine {
         let count = u64::from_le_bytes(count_b) as usize;
 
         let mut rest = &body[84..];
-        if rest.len() != count.saturating_mul(81) {
+        let expected_len = count
+            .checked_mul(UTXO_RECORD_BYTES)
+            .ok_or(StorageError::CorruptSnapshot)?;
+        if rest.len() != expected_len {
             return Err(StorageError::CorruptSnapshot);
         }
 

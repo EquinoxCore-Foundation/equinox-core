@@ -12,6 +12,7 @@ use crate::types::OutPoint;
 pub enum StorageError {
     Io(io::Error),
     CorruptEncoding,
+    UnsupportedFormatVersion(String),
     FrameTooLarge,
     CorruptSnapshot,
     HeightMismatch { expected: u64, got: u64 },
@@ -56,6 +57,7 @@ mod tests {
             script_hash160: [0x21u8; 20],
             height,
             is_coinbase: height == 0,
+            script_version: equinox_consensus::ScriptVersion::V1Ed25519 as u8,
         }
     }
 
@@ -252,5 +254,151 @@ mod tests {
 
         let _ = fs::remove_file(wal);
         let _ = fs::remove_file(snap);
+    }
+
+    #[test]
+    fn test_compute_utxo_root_order_independent_and_script_version_fail_closed() {
+        let wal1 = temp_path("root1");
+        let wal2 = temp_path("root2");
+        let mut eng1 = UtxoStorageEngine::open(&wal1, 64, false).unwrap();
+        let mut eng2 = UtxoStorageEngine::open(&wal2, 64, false).unwrap();
+
+        let empty_root = eng1.compute_utxo_root();
+        assert_eq!(
+            empty_root,
+            equinox_consensus::compute_utxo_root(std::iter::empty::<([u8; 32], u32, &[u8])>())
+        );
+
+        let items = vec![
+            (make_op(10), make_entry(1_000, 0)),
+            (make_op(2), make_entry(2_000, 0)),
+            (make_op(99), make_entry(3_000, 0)),
+        ];
+        eng1.apply_block_batch(&WriteBatch {
+            height: 0,
+            block_hash: [1u8; 32],
+            spends: vec![],
+            creates: items.clone(),
+        })
+        .unwrap();
+        eng2.apply_block_batch(&WriteBatch {
+            height: 0,
+            block_hash: [1u8; 32],
+            spends: vec![],
+            creates: items.into_iter().rev().collect(),
+        })
+        .unwrap();
+        assert_eq!(eng1.compute_utxo_root(), eng2.compute_utxo_root());
+
+        // Unsupported script_version (0 and 3) MUST fail-closed on decode
+        let mut raw = Vec::new();
+        make_entry(1_000, 0).encode(&mut raw);
+        let mut bad0 = raw.clone();
+        bad0[45] = 0;
+        assert!(matches!(
+            UtxoEntry::decode(&bad0),
+            Err(StorageError::CorruptEncoding)
+        ));
+        let mut bad3 = raw;
+        bad3[45] = 3;
+        assert!(matches!(
+            UtxoEntry::decode(&bad3),
+            Err(StorageError::CorruptEncoding)
+        ));
+
+        let _ = fs::remove_file(wal1);
+        let _ = fs::remove_file(wal2);
+    }
+
+    #[test]
+    fn test_legacy_wal_format_returns_clear_version_error_without_panic() {
+        // 1. Unrecognized magic at offset 0 returns UnsupportedFormatVersion and does NOT wipe file
+        let wal_bad_magic = temp_path("legacy_magic");
+        fs::write(&wal_bad_magic, b"OLD_WAL_V0_DATA_BYTES").unwrap();
+        let res = UtxoStorageEngine::open(&wal_bad_magic, 64, false);
+        assert!(matches!(res, Err(StorageError::UnsupportedFormatVersion(_))));
+        assert_eq!(fs::read(&wal_bad_magic).unwrap(), b"OLD_WAL_V0_DATA_BYTES");
+        let _ = fs::remove_file(&wal_bad_magic);
+
+        // 2. Valid EQXW header + valid CRC32 but legacy 45-byte UtxoEntry payload (missing script_version)
+        let wal_legacy_entry = temp_path("legacy_entry");
+        let mut legacy_payload = Vec::new();
+        legacy_payload.extend_from_slice(&0u64.to_le_bytes()); // height
+        legacy_payload.extend_from_slice(&[0x11u8; 32]); // block_hash
+        legacy_payload.extend_from_slice(&0u32.to_le_bytes()); // 0 spends
+        legacy_payload.extend_from_slice(&1u32.to_le_bytes()); // 1 create
+        legacy_payload.extend_from_slice(&[0x22u8; 32]); // txid
+        legacy_payload.extend_from_slice(&0u32.to_le_bytes()); // vout
+        // 45-byte legacy UtxoEntry (16 + 20 + 8 + 1 = 45 bytes, no script_version)
+        legacy_payload.extend_from_slice(&1_000u128.to_le_bytes());
+        legacy_payload.extend_from_slice(&[0x33u8; 20]);
+        legacy_payload.extend_from_slice(&0u64.to_le_bytes());
+        legacy_payload.push(1);
+        let crc = crc32fast::hash(&legacy_payload);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&crate::wal::WAL_MAGIC);
+        frame.extend_from_slice(&(legacy_payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&crc.to_le_bytes());
+        frame.extend_from_slice(&legacy_payload);
+        fs::write(&wal_legacy_entry, &frame).unwrap();
+
+        let res2 = UtxoStorageEngine::open(&wal_legacy_entry, 64, false);
+        assert!(matches!(res2, Err(StorageError::UnsupportedFormatVersion(_))));
+        assert_eq!(fs::read(&wal_legacy_entry).unwrap(), frame);
+        let _ = fs::remove_file(&wal_legacy_entry);
+    }
+
+    #[test]
+    fn test_preview_utxo_root_and_rollback_eqxr_replay() {
+        use crate::types::RollbackBatch;
+
+        let wal = temp_path("preview_rollback");
+        let mut eng = UtxoStorageEngine::open(&wal, 64, true).unwrap();
+
+        let op0 = make_op(1);
+        let e0 = make_entry(5_000, 0);
+        eng.apply_block_batch(&WriteBatch {
+            height: 0,
+            block_hash: [0x10u8; 32],
+            spends: vec![],
+            creates: vec![(op0, e0)],
+        })
+        .unwrap();
+        let root0 = eng.compute_utxo_root();
+
+        let op1 = make_op(2);
+        let e1 = make_entry(4_000, 1);
+        let preview_root1 = eng.preview_utxo_root(&[op0], &[(op1, e1)]).unwrap();
+        // Storage must remain untouched after preview
+        assert_eq!(eng.compute_utxo_root(), root0);
+        assert!(eng.get_utxo(&op0).is_some());
+
+        eng.apply_block_batch(&WriteBatch {
+            height: 1,
+            block_hash: [0x11u8; 32],
+            spends: vec![op0],
+            creates: vec![(op1, e1)],
+        })
+        .unwrap();
+        assert_eq!(eng.compute_utxo_root(), preview_root1);
+
+        // Rollback block 1 via EQXR frame
+        eng.rollback_to_tip(&RollbackBatch {
+            target_height: 0,
+            target_hash: [0x10u8; 32],
+            removals: vec![op1],
+            restores: vec![(op0, e0)],
+        })
+        .unwrap();
+        assert_eq!(eng.tip_height(), 0);
+        assert_eq!(eng.compute_utxo_root(), root0);
+        drop(eng);
+
+        // Re-open WAL: replaying EQXW(0) -> EQXW(1) -> EQXR(0) restores exact root0
+        let reopened = UtxoStorageEngine::open(&wal, 64, true).unwrap();
+        assert_eq!(reopened.tip_height(), 0);
+        assert_eq!(reopened.compute_utxo_root(), root0);
+
+        let _ = fs::remove_file(&wal);
     }
 }

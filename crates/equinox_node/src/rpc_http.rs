@@ -8,8 +8,9 @@ use std::thread;
 use std::time::Duration;
 
 use equinox_consensus::{
-    calculate_block_subsidy, ATOMIC_UNITS_PER_EQX, EQI_PER_EQX, GENESIS_PREMINE_ATOMIC,
-    MAX_SUPPLY_ATOMIC, MAX_SUPPLY_EQI, MINEABLE_SUPPLY_ATOMIC,
+    calculate_block_subsidy, ScriptVersion, ATOMIC_UNITS_PER_EQX, EQI_PER_EQX,
+    GENESIS_PREMINE_ATOMIC, MAX_SUPPLY_ATOMIC, MAX_SUPPLY_EQI, MINEABLE_SUPPLY_ATOMIC,
+    MIN_UTXO_DUST_EQI,
 };
 use equinox_crypto::pq::{verify_mldsa44, DOMAIN_X402_PAYMENT_V1};
 use equinox_crypto::session::{verify_x402_agent_payment, x402_payment_payload, SessionKeyGrant};
@@ -234,6 +235,12 @@ pub(crate) fn route_http_request_with_headers(
                     "tip_height": st.storage.tip_height(),
                     "finalized_height": st.bft.finalized_height,
                     "tip_hash": to_hex(&st.storage.tip_hash()),
+                    "utxo_root": to_hex(&st.storage.compute_utxo_root()),
+                    "min_utxo_dust_eqi": MIN_UTXO_DUST_EQI as u64,
+                    "script_versions": [
+                        ScriptVersion::V1Ed25519.as_u8(),
+                        ScriptVersion::V2HybridPq.as_u8()
+                    ],
                     "connected_peers": st.slots.total_connected(),
                     "pending_txns": st.mempool.len()
                 })
@@ -752,7 +759,13 @@ fn handle_verify_x402_payment(
                         "id": id
                     });
                 };
-                if let Err(e) = tx.verify_input_proof(idx, &sighash, utxo.script_hash160, eval_height) {
+                if let Err(e) = tx.verify_input_proof(
+                    idx,
+                    &sighash,
+                    utxo.script_hash160,
+                    utxo.script_version,
+                    eval_height,
+                ) {
                     return json!({
                         "jsonrpc": "2.0",
                         "error": { "code": -32010, "message": e },
@@ -1161,51 +1174,67 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                 let tip_h = st.storage.tip_height();
                 let tip_hash = to_hex(&st.storage.tip_hash());
                 let state_root = to_hex(&st.storage.compute_state_root());
+                let utxo_root = to_hex(&st.storage.compute_utxo_root());
                 let peers = st.slots.total_connected();
                 let pending = st.mempool.len();
                 let utxo_count = st.storage.utxo_count();
+                let mut result_val = json!({
+                    "network": st.mode.name(),
+                    "chain_id": active_chain_id,
+                    "faucet_enabled": faucet_enabled,
+                    "dynamic_fee_tiers_enabled": is_testnet_9333,
+                    "swap_hooks_enabled": is_testnet_9333,
+                    "fair_launchpad_enabled": is_testnet_9333,
+                    "auto_sealer_enabled": st.auto_sealer_enabled,
+                    "token_name": "Equinox",
+                    "symbol": "EQX",
+                    "atomic_unit": st.mode.atomic_unit(),
+                    "eqi_per_eqx": EQI_PER_EQX.to_string(),
+                    "decimals": 8,
+                    "height": tip_h,
+                    "tip_height": tip_h,
+                    "best_height": tip_h,
+                    "block_height": tip_h,
+                    "finalized_height": st.bft.finalized_height,
+                    "tip_hash": tip_hash,
+                    "state_root": state_root,
+                    "peers": peers,
+                    "connected_peers": peers,
+                    "active_peers": peers,
+                    "pending_txns": pending,
+                    "mempool_tx_count": pending,
+                    "utxo_count": utxo_count,
+                    "total_txns": st.total_txns,
+                    "total_addresses": st.balances.len(),
+                    "registered_names": st.name_registry.len(),
+                    "anchored_proofs": st.document_proofs.len(),
+                    "circulating_supply_atomic": st.circulating_supply_atomic().to_string(),
+                    "max_supply_atomic": MAX_SUPPLY_ATOMIC.to_string(),
+                    "max_supply_eqi": MAX_SUPPLY_EQI.to_string(),
+                    "target_block_secs": 15,
+                    "miner_address": st.miner_address,
+                    "dao_address": st.dao_address,
+                    "balance": bal.min(u64::MAX as u128) as u64,
+                    "balance_eqi": bal.to_string(),
+                    "balance_eqx": NodeState::format_eqx(bal)
+                });
+                if let Some(obj) = result_val.as_object_mut() {
+                    obj.insert("utxo_root".to_string(), json!(utxo_root));
+                    obj.insert(
+                        "min_utxo_dust_eqi".to_string(),
+                        json!(MIN_UTXO_DUST_EQI as u64),
+                    );
+                    obj.insert(
+                        "script_versions".to_string(),
+                        json!([
+                            ScriptVersion::V1Ed25519.as_u8(),
+                            ScriptVersion::V2HybridPq.as_u8()
+                        ]),
+                    );
+                }
                 json!({
                     "jsonrpc": "2.0",
-                    "result": {
-                        "network": st.mode.name(),
-                        "chain_id": active_chain_id,
-                        "faucet_enabled": faucet_enabled,
-                        "dynamic_fee_tiers_enabled": is_testnet_9333,
-                        "swap_hooks_enabled": is_testnet_9333,
-                        "fair_launchpad_enabled": is_testnet_9333,
-                        "auto_sealer_enabled": st.auto_sealer_enabled,
-                        "token_name": "Equinox",
-                        "symbol": "EQX",
-                        "atomic_unit": st.mode.atomic_unit(),
-                        "eqi_per_eqx": EQI_PER_EQX.to_string(),
-                        "decimals": 8,
-                        "height": tip_h,
-                        "tip_height": tip_h,
-                        "best_height": tip_h,
-                        "block_height": tip_h,
-                        "finalized_height": st.bft.finalized_height,
-                        "tip_hash": tip_hash,
-                        "state_root": state_root,
-                        "peers": peers,
-                        "connected_peers": peers,
-                        "active_peers": peers,
-                        "pending_txns": pending,
-                        "mempool_tx_count": pending,
-                        "utxo_count": utxo_count,
-                        "total_txns": st.total_txns,
-                        "total_addresses": st.balances.len(),
-                        "registered_names": st.name_registry.len(),
-                        "anchored_proofs": st.document_proofs.len(),
-                        "circulating_supply_atomic": st.circulating_supply_atomic().to_string(),
-                        "max_supply_atomic": MAX_SUPPLY_ATOMIC.to_string(),
-                        "max_supply_eqi": MAX_SUPPLY_EQI.to_string(),
-                        "target_block_secs": 15,
-                        "miner_address": st.miner_address,
-                        "dao_address": st.dao_address,
-                        "balance": bal.min(u64::MAX as u128) as u64,
-                        "balance_eqi": bal.to_string(),
-                        "balance_eqx": NodeState::format_eqx(bal)
-                    },
+                    "result": result_val,
                     "id": id
                 })
             }
@@ -1483,6 +1512,10 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
             }
             "eqx_getBlockByHeight" => {
                 let height = extract_first_u64_param(&params).unwrap_or_else(|| st.storage.tip_height());
+                let supported_sv = [
+                    ScriptVersion::V1Ed25519.as_u8(),
+                    ScriptVersion::V2HybridPq.as_u8(),
+                ];
                 if height == 0 {
                     let gen = &st.genesis_summary;
                     json!({
@@ -1492,9 +1525,12 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                             "hash": gen.hash_hex,
                             "prev_block_hash": to_hex(&[0u8; 32]),
                             "merkle_root": to_hex(&[0u8; 32]),
+                            "utxo_root": gen.utxo_root_hex,
                             "timestamp": gen.timestamp,
                             "nonce": gen.nonce,
-                            "tx_count": gen.tx_count
+                            "tx_count": gen.tx_count,
+                            "min_utxo_dust_eqi": MIN_UTXO_DUST_EQI as u64,
+                            "script_versions": supported_sv
                         },
                         "id": id
                     })
@@ -1506,9 +1542,13 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                             "hash": to_hex(&blk.pow_hash()),
                             "prev_block_hash": to_hex(&blk.prev_hash),
                             "merkle_root": to_hex(&blk.merkle_root),
+                            "utxo_root": to_hex(&blk.utxo_root),
+                            "state_root": to_hex(&blk.state_root),
                             "timestamp": blk.timestamp,
                             "nonce": blk.nonce,
-                            "tx_count": 1 + blk.txs.len()
+                            "tx_count": 1 + blk.txs.len(),
+                            "min_utxo_dust_eqi": MIN_UTXO_DUST_EQI as u64,
+                            "script_versions": supported_sv
                         },
                         "id": id
                     })
@@ -1518,6 +1558,87 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                         "error": { "code": -32004, "message": format!("Block #{} not found", height) },
                         "id": id
                     })
+                }
+            }
+            "getblockheader" | "eqx_getBlockHeader" => {
+                let supported_sv = [
+                    ScriptVersion::V1Ed25519.as_u8(),
+                    ScriptVersion::V2HybridPq.as_u8(),
+                ];
+                let target_height = if let Some(h) = extract_first_u64_param(&params) {
+                    Some(h)
+                } else if let Some(hash_str) = extract_first_string_param(&params) {
+                    let clean = hash_str
+                        .trim()
+                        .strip_prefix("0x")
+                        .or_else(|| hash_str.trim().strip_prefix("0X"))
+                        .unwrap_or(hash_str.trim())
+                        .to_ascii_lowercase();
+                    if clean == st.genesis_summary.hash_hex {
+                        Some(0)
+                    } else {
+                        st.blocks_by_height
+                            .iter()
+                            .find(|(_, blk)| to_hex(&blk.pow_hash()) == clean)
+                            .map(|(&h, _)| h)
+                    }
+                } else {
+                    Some(st.storage.tip_height())
+                };
+                match target_height {
+                    Some(0) => {
+                        let gen = &st.genesis_summary;
+                        json!({
+                            "jsonrpc": "2.0",
+                            "result": {
+                                "height": 0,
+                                "hash": gen.hash_hex,
+                                "prev_block_hash": to_hex(&[0u8; 32]),
+                                "merkle_root": to_hex(&[0u8; 32]),
+                                "utxo_root": gen.utxo_root_hex,
+                                "timestamp": gen.timestamp,
+                                "nonce": gen.nonce,
+                                "tx_count": gen.tx_count,
+                                "confirmations": st.storage.tip_height().saturating_add(1),
+                                "min_utxo_dust_eqi": MIN_UTXO_DUST_EQI as u64,
+                                "script_versions": supported_sv
+                            },
+                            "id": id
+                        })
+                    }
+                    Some(h) => {
+                        if let Some(blk) = st.blocks_by_height.get(&h) {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "result": {
+                                    "height": blk.height,
+                                    "hash": to_hex(&blk.pow_hash()),
+                                    "prev_block_hash": to_hex(&blk.prev_hash),
+                                    "merkle_root": to_hex(&blk.merkle_root),
+                                    "utxo_root": to_hex(&blk.utxo_root),
+                                    "state_root": to_hex(&blk.state_root),
+                                    "timestamp": blk.timestamp,
+                                    "nonce": blk.nonce,
+                                    "tx_count": 1 + blk.txs.len(),
+                                    "confirmations": st.storage.tip_height().saturating_sub(h).saturating_add(1),
+                                    "min_utxo_dust_eqi": MIN_UTXO_DUST_EQI as u64,
+                                    "script_versions": supported_sv
+                                },
+                                "id": id
+                            })
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "error": { "code": -32004, "message": format!("Block header #{} not found", h) },
+                                "id": id
+                            })
+                        }
+                    }
+                    None => json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32004, "message": "Block header not found for hash" },
+                        "id": id
+                    }),
                 }
             }
             "eqx_getSupplyInfo" | "eqx_getSupplyReport" => {
@@ -1691,6 +1812,7 @@ fn dispatch_rpc(body: &[u8], node: &SharedNode, broadcaster: &Arc<PeerBroadcaste
                         json!({
                             "height": b.height,
                             "hash": b.hash_hex,
+                            "utxo_root": b.utxo_root_hex,
                             "nonce": b.nonce,
                             "timestamp": b.timestamp,
                             "miner_reward_eqx": NodeState::format_eqx(b.miner_reward_atomic),
@@ -2345,7 +2467,9 @@ mod tests {
         }
         // Mutating witness must NOT change txid, and attacker ML-DSA-44 key swap must fail verify.
         assert_eq!(session_tx.txid(), orig_txid);
-        assert!(session_tx.verify_input_proof(0, &sighash, owner_h160, 1).is_err());
+        assert!(session_tx
+            .verify_input_proof(0, &sighash, owner_h160, 1, 1)
+            .is_err());
 
         // 3. eqx_verifyX402Payment must reject empty nonce (anti-replay) and isolate off-chain x402 state.
         let grant_rpc = rpc(json!({
@@ -2809,6 +2933,58 @@ mod tests {
         assert!(hdrs_ok.iter().any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "http://localhost:3000"));
         let parsed_ok: Value = serde_json::from_str(&resp_ok).unwrap();
         assert_eq!(parsed_ok["result"]["ok"], true);
+
+        cleanup(&wal);
+    }
+
+    #[test]
+    fn test_read_only_utxo_root_and_consensus_params_exposed_in_health_and_blockheader() {
+        let (node, bc, wal) = test_node("ro_consensus_params");
+        let shutdown = std::sync::atomic::AtomicBool::new(false);
+        let sealed = crate::miner::seal_one_testnet_block(&node, &shutdown)
+            .unwrap()
+            .unwrap();
+        let expected_utxo_root = to_hex(&sealed.1.utxo_root);
+        let expected_hash = sealed.0.hash_hex;
+
+        // 1. /health exposes utxo_root, min_utxo_dust_eqi, script_versions
+        let (st_h, _, _, body_h, _) = route_http_request_with_headers(
+            "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"",
+            &node,
+            &bc,
+        );
+        assert_eq!(st_h, "200 OK");
+        let h_json: Value = serde_json::from_str(&body_h).unwrap();
+        assert_eq!(h_json["utxo_root"], expected_utxo_root);
+        assert_eq!(
+            h_json["min_utxo_dust_eqi"],
+            equinox_consensus::MIN_UTXO_DUST_EQI as u64
+        );
+        assert_eq!(h_json["script_versions"], json!([1, 2]));
+
+        // 2. getblockheader (by height & by hash) & eqx_getBlockByHeight & eqx_getChainInfo expose utxo_root + consensus params
+        for req in [
+            json!({"jsonrpc":"2.0","method":"getblockheader","params":[1],"id":1}),
+            json!({"jsonrpc":"2.0","method":"eqx_getBlockHeader","params":[expected_hash],"id":2}),
+            json!({"jsonrpc":"2.0","method":"eqx_getBlockByHeight","params":[1],"id":3}),
+            json!({"jsonrpc":"2.0","method":"eqx_getChainInfo","params":[],"id":4}),
+        ] {
+            let body = req.to_string();
+            let (_, resp_str, _) = route_http_request(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\r\n",
+                body.as_bytes(),
+                &node,
+                &bc,
+            );
+            let resp: Value = serde_json::from_str(&resp_str).unwrap();
+            assert_eq!(resp["result"]["utxo_root"], expected_utxo_root);
+            assert_eq!(
+                resp["result"]["min_utxo_dust_eqi"],
+                equinox_consensus::MIN_UTXO_DUST_EQI as u64
+            );
+            assert_eq!(resp["result"]["script_versions"], json!([1, 2]));
+        }
 
         cleanup(&wal);
     }

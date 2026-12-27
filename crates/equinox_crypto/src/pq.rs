@@ -7,7 +7,10 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::address::hash160;
-use crate::signer::{domain_hash, verify_canonical, SecretSeed};
+use crate::signer::{
+    domain_hash, domain_hash_with_script_version, verify_canonical_for_script, ScriptVersion,
+    SecretSeed,
+};
 use crate::CryptoError;
 
 pub const ML_DSA_44_PK_BYTES: usize = ml_dsa_44::PK_LEN;
@@ -77,6 +80,27 @@ impl MlDsa44KeyPair {
             .map_err(|_| CryptoError::SigningFailed)?;
         Ok(sig.to_vec())
     }
+
+    pub fn sign_domain_for_script(
+        &self,
+        domain: &[u8],
+        script_version: ScriptVersion,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let mut sk_arr: [u8; ML_DSA_44_SK_BYTES] = self
+            .sk_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| CryptoError::SigningFailed)?;
+        let sk_res = ml_dsa_44::PrivateKey::try_from_bytes(sk_arr);
+        sk_arr.zeroize();
+        let sk = sk_res.map_err(|_| CryptoError::SigningFailed)?;
+        let digest = domain_hash_with_script_version(domain, script_version, payload);
+        let sig = sk
+            .try_sign(&digest, ML_DSA_CONTEXT)
+            .map_err(|_| CryptoError::SigningFailed)?;
+        Ok(sig.to_vec())
+    }
 }
 
 /// Verifies a pure-Rust FIPS 204 ML-DSA-44 signature over domain-separated digest.
@@ -98,6 +122,33 @@ pub fn verify_mldsa44(
         .try_into()
         .map_err(|_| CryptoError::InvalidSignature)?;
     let digest = domain_hash(domain, payload);
+    if pk.verify(&digest, &sig_arr, ML_DSA_CONTEXT) {
+        Ok(())
+    } else {
+        Err(CryptoError::InvalidSignature)
+    }
+}
+
+/// Verifies a pure-Rust FIPS 204 ML-DSA-44 signature bound to a consensus `ScriptVersion`.
+pub fn verify_mldsa44_for_script(
+    public_key_bytes: &[u8],
+    domain: &[u8],
+    script_version: ScriptVersion,
+    payload: &[u8],
+    signature_bytes: &[u8],
+) -> Result<(), CryptoError> {
+    if public_key_bytes.len() != ML_DSA_44_PK_BYTES || signature_bytes.len() != ML_DSA_44_SIG_BYTES {
+        return Err(CryptoError::InvalidSignature);
+    }
+    let pk_arr: [u8; ML_DSA_44_PK_BYTES] = public_key_bytes
+        .try_into()
+        .map_err(|_| CryptoError::InvalidPublicKey)?;
+    let pk = ml_dsa_44::PublicKey::try_from_bytes(pk_arr)
+        .map_err(|_| CryptoError::InvalidPublicKey)?;
+    let sig_arr: [u8; ML_DSA_44_SIG_BYTES] = signature_bytes
+        .try_into()
+        .map_err(|_| CryptoError::InvalidSignature)?;
+    let digest = domain_hash_with_script_version(domain, script_version, payload);
     if pk.verify(&digest, &sig_arr, ML_DSA_CONTEXT) {
         Ok(())
     } else {
@@ -152,14 +203,22 @@ impl HybridKeyPair {
     }
 
     pub fn sign_hybrid_tx(&self, sighash: &[u8; 32]) -> Result<([u8; 64], Vec<u8>), CryptoError> {
-        let ed_sig = self.ed25519.sign_domain(DOMAIN_PQ_HYBRID_TX_V3, sighash);
-        let pq_sig = self.mldsa44.sign_domain(DOMAIN_PQ_HYBRID_TX_V3, sighash)?;
+        let ed_sig = self.ed25519.sign_domain_for_script(
+            DOMAIN_PQ_HYBRID_TX_V3,
+            ScriptVersion::V2HybridPq,
+            sighash,
+        );
+        let pq_sig = self.mldsa44.sign_domain_for_script(
+            DOMAIN_PQ_HYBRID_TX_V3,
+            ScriptVersion::V2HybridPq,
+            sighash,
+        )?;
         Ok((ed_sig, pq_sig))
     }
 }
 
 /// Verifies BOTH classical Ed25519 AND NIST ML-DSA-44 signatures simultaneously;
-/// rejects the payload if either verification fails.
+/// rejects the payload if either verification fails. Both signatures commit to `ScriptVersion::V2HybridPq`.
 pub fn verify_hybrid_signatures(
     ed25519_pubkey: &[u8; 32],
     ed25519_signature: &[u8; 64],
@@ -167,17 +226,40 @@ pub fn verify_hybrid_signatures(
     mldsa44_signature: &[u8],
     sighash: &[u8; 32],
 ) -> Result<(), CryptoError> {
-    verify_canonical(
+    verify_canonical_for_script(
         ed25519_pubkey,
         DOMAIN_PQ_HYBRID_TX_V3,
+        ScriptVersion::V2HybridPq,
         sighash,
         ed25519_signature,
     )?;
-    verify_mldsa44(
+    verify_mldsa44_for_script(
         mldsa44_pubkey,
         DOMAIN_PQ_HYBRID_TX_V3,
+        ScriptVersion::V2HybridPq,
         sighash,
         mldsa44_signature,
     )?;
     Ok(())
+}
+
+/// Verifies hybrid signatures with caller-supplied `script_version` (e.g. strict rejection of V1).
+pub fn verify_hybrid_signatures_for_script(
+    ed25519_pubkey: &[u8; 32],
+    ed25519_signature: &[u8; 64],
+    mldsa44_pubkey: &[u8],
+    mldsa44_signature: &[u8],
+    script_version: ScriptVersion,
+    sighash: &[u8; 32],
+) -> Result<(), CryptoError> {
+    if script_version != ScriptVersion::V2HybridPq {
+        return Err(CryptoError::InvalidSignature);
+    }
+    verify_hybrid_signatures(
+        ed25519_pubkey,
+        ed25519_signature,
+        mldsa44_pubkey,
+        mldsa44_signature,
+        sighash,
+    )
 }

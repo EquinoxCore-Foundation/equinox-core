@@ -18,11 +18,13 @@ class MultiChainAddresses {
   final String standardEqxAddress;
   final String bitcoinAddress;
   final String tonAddress;
+  final String polkadotAddress;
   final String eqxPublicKeyHex;
   final String bitcoinPublicKeyHex;
   final String evmPublicKeyHex;
   final String solanaPublicKeyHex;
   final String tonPublicKeyHex;
+  final String polkadotPublicKeyHex;
   final int chainId;
   final String addressPrefix;
 
@@ -33,11 +35,13 @@ class MultiChainAddresses {
     this.standardEqxAddress = '',
     required this.bitcoinAddress,
     this.tonAddress = '',
+    this.polkadotAddress = '',
     this.eqxPublicKeyHex = '',
     this.bitcoinPublicKeyHex = '',
     this.evmPublicKeyHex = '',
     this.solanaPublicKeyHex = '',
     this.tonPublicKeyHex = '',
+    this.polkadotPublicKeyHex = '',
     this.chainId = 9333,
     this.addressPrefix = 'teqx',
   });
@@ -77,6 +81,8 @@ class EqxMultiChainVault {
   static const _storageKeyVault = 'eqx_sovereign_encrypted_vault_v1';
   static const _storageKeyLegacySeed = 'eqx_sovereign_bip39_seed_v1';
   static const _storageKeyVisibleAssets = 'eqx_visible_crypto_assets_v1';
+  static const _storageKeyFavoriteAssets = 'eqx_favorite_crypto_assets_v1';
+  static const _storageKeyHideSmallBalances = 'eqx_hide_small_balances_v1';
   static const _storage = FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),
   );
@@ -416,6 +422,7 @@ class EqxMultiChainVault {
       mnemonic,
       networkConfig: networkConfig,
     );
+    final dotAccount = MultichainWalletService.derivePolkadotAccount(mnemonic);
     return MultiChainAddresses(
       evmAddress: verified.evmAddress,
       solanaAddress: verified.solanaAddress,
@@ -423,11 +430,13 @@ class EqxMultiChainVault {
       standardEqxAddress: verified.standardEqxAddress,
       bitcoinAddress: verified.bitcoinAddress,
       tonAddress: verified.tonAddress,
+      polkadotAddress: dotAccount.address,
       eqxPublicKeyHex: verified.eqxPublicKeyHex,
       bitcoinPublicKeyHex: verified.bitcoinPublicKeyHex,
       evmPublicKeyHex: verified.ethereumPublicKeyHex,
       solanaPublicKeyHex: verified.solanaPublicKeyHex,
       tonPublicKeyHex: verified.tonPublicKeyHex,
+      polkadotPublicKeyHex: dotAccount.publicKeyHex,
       chainId: verified.chainId,
       addressPrefix: verified.addressPrefix,
     );
@@ -560,6 +569,7 @@ class EqxMultiChainVault {
       ),
       _fetchSolanaBalance(addrs.solanaAddress),
       _fetchTonBalance(addrs.tonAddress),
+      _fetchPolkadotBalance(addrs.polkadotAddress),
       fetchEqxBalance(
         addrs,
         eqxRpcUrl: targetEqxRpcUrl,
@@ -569,6 +579,44 @@ class EqxMultiChainVault {
       _fetchBitcoinBalance(addrs.bitcoinAddress),
     ]);
     return results;
+  }
+
+  static Future<Set<String>> loadFavoriteAssetIds() async {
+    try {
+      final raw = await _storage.read(key: _storageKeyFavoriteAssets);
+      if (raw == null || raw.isEmpty) return <String>{};
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded.map((e) => e.toString()).toSet();
+      }
+    } catch (_) {}
+    return <String>{};
+  }
+
+  static Future<void> saveFavoriteAssetIds(Set<String> ids) async {
+    try {
+      await _storage.write(
+        key: _storageKeyFavoriteAssets,
+        value: jsonEncode(ids.toList()),
+      );
+    } catch (_) {}
+  }
+
+  static Future<bool> loadHideSmallBalances() async {
+    try {
+      return (await _storage.read(key: _storageKeyHideSmallBalances)) == 'true';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> saveHideSmallBalances(bool hide) async {
+    try {
+      await _storage.write(
+        key: _storageKeyHideSmallBalances,
+        value: hide ? 'true' : 'false',
+      );
+    } catch (_) {}
   }
 
   static Future<ChainBalance> fetchEqxBalance(
@@ -926,6 +974,16 @@ class EqxMultiChainVault {
       address: address,
       balance: '—',
       status: 'Offline',
+    );
+  }
+
+  static Future<ChainBalance> _fetchPolkadotBalance(String address) async {
+    return ChainBalance(
+      chainName: 'Polkadot',
+      symbol: 'DOT',
+      address: address,
+      balance: '0.000000',
+      status: 'Polkadot Network',
     );
   }
 }

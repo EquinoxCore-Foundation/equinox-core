@@ -6,7 +6,7 @@
 use crate::config::{Network, NetworkConfig, CHAIN_ID, MAX_BLOCK_SIZE_BYTES, MAX_SUPPLY, MIN_RELAY_TX_FEE};
 use crate::crypto::hash::{compute_short_txid, Hash256, ShortTxId};
 use crate::primitives::block::{Block, CompactBlock};
-use crate::primitives::transaction::Transaction;
+use crate::primitives::transaction::{ScriptVersion, Transaction};
 use crate::state::outpoint::OutPoint;
 use crate::state::utxo_set::UtxoSet;
 use std::collections::{HashMap, HashSet};
@@ -162,10 +162,11 @@ impl Mempool {
 
         let mut total_in: u128 = 0;
         for inp in &tx.inputs {
-            let utxo = utxo_set.verify_utxo_spendable(
+            let utxo = utxo_set.verify_utxo_spendable_for_script(
                 &inp.prev_out,
                 &inp.public_key,
                 current_block_height,
+                ScriptVersion::V1Ed25519,
             )?;
             total_in = total_in
                 .checked_add(utxo.amount as u128)

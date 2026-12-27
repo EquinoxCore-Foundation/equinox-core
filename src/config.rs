@@ -13,6 +13,9 @@ pub const COIN: u64 = 100_000_000;
 pub const EQI_PER_EQX: u128 = 100_000_000;
 pub const MAX_SUPPLY: u64 = 21_000_000 * COIN;
 pub const MAX_SUPPLY_EQI: u128 = 21_000_000 * EQI_PER_EQX;
+/// Minimum spendable UTXO value (1,000 eqi = 0.00001000 EQX) to prevent state bloat.
+pub const MIN_UTXO_DUST_EQI: u128 = 1_000;
+pub const MIN_UTXO_DUST_ATOMIC: u64 = 1_000;
 pub const PREMINE_SUPPLY: u64 = 2_000_000 * COIN;
 pub const MINEABLE_SUPPLY: u64 = MAX_SUPPLY - PREMINE_SUPPLY;
 

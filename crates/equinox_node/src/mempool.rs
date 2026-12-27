@@ -118,7 +118,7 @@ impl Mempool {
         let mut total_in: u128 = 0;
         let mut spends = Vec::with_capacity(tx.inputs.len());
         let mut input_values = Vec::with_capacity(tx.inputs.len());
-        let mut input_script_hashes = Vec::with_capacity(tx.inputs.len());
+        let mut input_scripts = Vec::with_capacity(tx.inputs.len());
 
         for inp in &tx.inputs {
             let op = inp.outpoint();
@@ -132,13 +132,19 @@ impl Mempool {
             let utxo = storage
                 .get_utxo(&op)
                 .ok_or_else(|| "Referenced UTXO does not exist or already spent".to_string())?;
+            if equinox_consensus::ScriptVersion::from_u8(utxo.script_version).is_err() {
+                return Err(format!(
+                    "Unsupported UTXO script_version {} in mempool",
+                    utxo.script_version
+                ));
+            }
 
             total_in = total_in
                 .checked_add(utxo.value_atomic)
                 .ok_or_else(|| "Input value overflow".to_string())?;
             spends.push(op);
             input_values.push(utxo.value_atomic);
-            input_script_hashes.push(utxo.script_hash160);
+            input_scripts.push((utxo.script_hash160, utxo.script_version));
         }
 
         let mut total_out: u128 = 0;
@@ -198,8 +204,8 @@ impl Mempool {
 
         // Verify cryptographic proofs only after cheap structural, UTXO, and fee checks pass.
         let sighash = tx.sighash();
-        for (idx, &script_h160) in input_script_hashes.iter().enumerate() {
-            tx.verify_input_proof(idx, &sighash, script_h160, next_height)?;
+        for (idx, &(script_h160, script_ver)) in input_scripts.iter().enumerate() {
+            tx.verify_input_proof(idx, &sighash, script_h160, script_ver, next_height)?;
         }
 
         let session_spend = tx.session_spend_request(&input_values);
@@ -465,6 +471,7 @@ mod tests {
                     script_hash160: ms_h160,
                     height: 0,
                     is_coinbase: false,
+                    script_version: 1,
                 },
             ));
         }
@@ -479,6 +486,7 @@ mod tests {
                     script_hash160: ms_h160,
                     height: 0,
                     is_coinbase: false,
+                    script_version: 1,
                 },
             ));
         }
@@ -515,7 +523,7 @@ mod tests {
             big_outputs,
         )
         .unwrap();
-        assert_eq!(oversized_tx.encode_bytes().len(), 59_897);
+        assert!(oversized_tx.encode_bytes().len() > MAX_SINGLE_TX_BYTES);
 
         let err = mempool
             .validate_and_insert(oversized_tx, &mut storage, CHAIN_ID_MAINNET, 2, &names)

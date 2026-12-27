@@ -54,8 +54,18 @@ pub fn mine_one_block_parallel(
     threads: usize,
 ) -> Result<Option<(BlockSummary, FullBlock, u64)>, String> {
     let worker_count = threads.max(1);
-    let (next_height, prev_hash, state_root, merkle_root, selected_txs, miner_h160, target, initial_ts) = {
-        let st = node.lock().unwrap();
+    let (
+        next_height,
+        prev_hash,
+        state_root,
+        utxo_root,
+        merkle_root,
+        selected_txs,
+        miner_h160,
+        target,
+        initial_ts,
+    ) = {
+        let mut st = node.lock().unwrap();
         let next_h = st.storage.tip_height().saturating_add(1);
         let prev = st.storage.tip_hash();
         let root = st.storage.compute_state_root();
@@ -66,8 +76,17 @@ pub fn mine_one_block_parallel(
             .map(|e| e.tx)
             .collect();
         let merkle = compute_tx_merkle_root(&txs);
+        let miner_h160 = st.miner_h160;
+        let u_root = st.compute_candidate_post_block_utxo_root(
+            next_h,
+            &prev,
+            &root,
+            &merkle,
+            miner_h160,
+            &txs,
+        )?;
         let t = st.next_valid_block_timestamp();
-        (next_h, prev, root, merkle, txs, st.miner_h160, st.current_target, t)
+        (next_h, prev, root, u_root, merkle, txs, miner_h160, st.current_target, t)
     };
 
     let start = Instant::now();
@@ -85,6 +104,7 @@ pub fn mine_one_block_parallel(
                 next_height,
                 &prev_hash,
                 &state_root,
+                &utxo_root,
                 &merkle_root,
                 &miner_h160,
                 ts,
@@ -100,6 +120,7 @@ pub fn mine_one_block_parallel(
                     next_height,
                     prev_hash,
                     state_root,
+                    utxo_root,
                     merkle_root,
                     nonce,
                     ts,
@@ -145,6 +166,7 @@ pub fn mine_one_block_parallel(
                         next_height,
                         &prev_hash,
                         &state_root,
+                        &utxo_root,
                         &merkle_root,
                         &miner_h160,
                         ts,
@@ -194,6 +216,7 @@ pub fn mine_one_block_parallel(
         next_height,
         prev_hash,
         state_root,
+        utxo_root,
         merkle_root,
         win_nonce,
         win_ts,
@@ -554,6 +577,17 @@ mod tests {
             let prev = st.storage.tip_hash();
             let root = st.storage.compute_state_root();
             let empty_merkle = compute_tx_merkle_root(&[]);
+            let miner_h160 = st.miner_h160;
+            let utxo_root = st
+                .compute_candidate_post_block_utxo_root(
+                    h,
+                    &prev,
+                    &root,
+                    &empty_merkle,
+                    miner_h160,
+                    &[],
+                )
+                .unwrap();
             let ts = st.next_valid_block_timestamp();
             let mut nonce = 0u64;
             loop {
@@ -561,6 +595,7 @@ mod tests {
                     h,
                     &prev,
                     &root,
+                    &utxo_root,
                     &empty_merkle,
                     &st.miner_h160,
                     ts,
@@ -571,7 +606,7 @@ mod tests {
                 }
                 nonce = nonce.wrapping_add(1);
             }
-            st.commit_mined_block(h, prev, root, empty_merkle, nonce, ts, vec![])
+            st.commit_mined_block(h, prev, root, utxo_root, empty_merkle, nonce, ts, vec![])
                 .unwrap();
         }
 

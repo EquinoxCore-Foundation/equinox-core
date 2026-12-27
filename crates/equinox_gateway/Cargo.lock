@@ -304,6 +304,9 @@ dependencies = [
 [[package]]
 name = "equinox_consensus"
 version = "1.0.0-rc1"
+dependencies = [
+ "blake3",
+]
 
 [[package]]
 name = "equinox_gateway"

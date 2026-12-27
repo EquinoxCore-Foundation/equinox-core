@@ -169,21 +169,44 @@ void main() {
       ),
     );
     await tester.pump();
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 300)),
-    );
-    await tester.pump();
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+      if (find.byKey(const ValueKey('receive-qr-Bitcoin')).evaluate().isNotEmpty &&
+          find.byKey(const ValueKey('receive-qr-TON')).evaluate().isNotEmpty) {
+        break;
+      }
+    }
     await tester.pump(const Duration(milliseconds: 100));
+
+    final mobileScrollable = find
+        .byWidgetPredicate(
+          (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+        )
+        .first;
 
     // 1. Filter to Bitcoin and tap BTC QR icon from dashboard -> opens locked BTC Receive view only
     final btcFilter = find.byKey(const ValueKey('dashboard-chain-filter-Bitcoin'));
+    await tester.scrollUntilVisible(
+      btcFilter,
+      200,
+      scrollable: mobileScrollable,
+    );
     await tester.ensureVisible(btcFilter);
+    await tester.pumpAndSettle();
     await tester.tap(btcFilter);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
 
     final btcQrBtn = find.byKey(const ValueKey('receive-qr-Bitcoin'));
+    await tester.scrollUntilVisible(
+      btcQrBtn,
+      200,
+      scrollable: mobileScrollable,
+    );
     await tester.ensureVisible(btcQrBtn);
+    await tester.pumpAndSettle();
     await tester.tap(btcQrBtn);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
@@ -216,13 +239,55 @@ void main() {
 
     // 2. Filter to TON and tap TON QR icon -> opens locked TON Receive view only
     final tonFilter = find.byKey(const ValueKey('dashboard-chain-filter-TON'));
-    await tester.ensureVisible(tonFilter);
-    await tester.tap(tonFilter);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 200));
+    if (tonFilter.evaluate().isEmpty) {
+      await tester.scrollUntilVisible(
+        tonFilter,
+        -200,
+        scrollable: mobileScrollable,
+      );
+    }
+    if (tonFilter.evaluate().isNotEmpty) {
+      await tester.ensureVisible(tonFilter);
+      await tester.pumpAndSettle();
+      final chipScrollable = find.descendant(
+        of: find.byKey(const ValueKey('dashboard-chain-filter-scroll')),
+        matching: find.byType(Scrollable),
+      );
+      if (chipScrollable.evaluate().isNotEmpty) {
+        for (var i = 0; i < 8; i++) {
+          final box = tester.renderObject<RenderBox>(tonFilter);
+          final pos = box.localToGlobal(Offset.zero);
+          if (pos.dx >= 16 && pos.dx + box.size.width <= 464) break;
+          await tester.drag(
+            chipScrollable,
+            Offset(pos.dx < 16 ? 140 : -140, 0),
+          );
+          await tester.pumpAndSettle();
+        }
+      }
+      await tester.tap(tonFilter);
+      await tester.pumpAndSettle();
+    } else {
+      final allChip = find
+          .descendant(
+            of: find.byKey(const ValueKey('dashboard-chain-filter-scroll')),
+            matching: find.byType(ChoiceChip),
+          )
+          .first;
+      await tester.ensureVisible(allChip);
+      await tester.pumpAndSettle();
+      await tester.tap(allChip);
+      await tester.pumpAndSettle();
+    }
 
     final tonQrBtn = find.byKey(const ValueKey('receive-qr-TON'));
+    await tester.scrollUntilVisible(
+      tonQrBtn,
+      200,
+      scrollable: mobileScrollable,
+    );
     await tester.ensureVisible(tonQrBtn);
+    await tester.pumpAndSettle();
     await tester.tap(tonQrBtn);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
@@ -266,6 +331,7 @@ void main() {
 
     final arbUsdtRow = find.byKey(const ValueKey('receive-select-ARB-USDT'));
     await tester.ensureVisible(arbUsdtRow);
+    await tester.pumpAndSettle();
     await tester.tap(arbUsdtRow);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
@@ -281,6 +347,7 @@ void main() {
     // Deliberately change back to picker.
     final changeBtn = find.byKey(const ValueKey('receive-change-coin-btn'));
     await tester.ensureVisible(changeBtn);
+    await tester.pumpAndSettle();
     await tester.tap(changeBtn);
     await tester.pump();
     expect(find.text('Select Asset to Receive'), findsOneWidget);
@@ -315,6 +382,7 @@ void main() {
 
     final btcRow = find.byKey(const ValueKey('multichain-row-BTC-Bitcoin'));
     await tester.ensureVisible(btcRow);
+    await tester.pumpAndSettle();
     await tester.tap(btcRow);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));

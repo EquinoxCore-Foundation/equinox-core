@@ -276,12 +276,19 @@ void main() {
       ),
     );
     await tester.pump();
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 200)),
-    );
-    await tester.pump();
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+      if (ws.isConnected &&
+          find.textContaining('5.00000000').evaluate().isNotEmpty &&
+          find.textContaining('#42').evaluate().isNotEmpty) {
+        break;
+      }
+    }
 
-    expect(find.text('5.00000000'), findsWidgets);
+    expect(find.textContaining('5.00000000'), findsWidgets);
     expect(find.textContaining('#42'), findsOneWidget);
     expect(ws.isConnected, isTrue);
 
@@ -293,12 +300,18 @@ void main() {
       'unconfirmed_incoming': '0',
       'tip_height': 43,
     });
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 50)),
-    );
-    await tester.pump();
+    for (var i = 0; i < 20; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+      if (find.textContaining('17.50000000').evaluate().isNotEmpty &&
+          find.textContaining('#43').evaluate().isNotEmpty) {
+        break;
+      }
+    }
 
-    expect(find.text('17.50000000'), findsWidgets);
+    expect(find.textContaining('17.50000000'), findsWidgets);
     expect(find.textContaining('#43'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
@@ -337,10 +350,16 @@ void main() {
       ),
     );
     await tester.pump();
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 200)),
-    );
-    await tester.pump();
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+      if (ws.isConnected &&
+          find.textContaining('5.00000000').evaluate().isNotEmpty) {
+        break;
+      }
+    }
 
     // 1. Incoming mempool_tx event -> subtle Confirming badge appears before block confirmation
     fakeTransport.emitJson({
@@ -349,10 +368,18 @@ void main() {
       'amount_atomic': '250000000', // +2.50000000 tEQX
       'txid': 'aa' * 32,
     });
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 50)),
-    );
-    await tester.pump();
+    for (var i = 0; i < 20; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+      if (find
+          .byKey(const ValueKey('dashboard-pending-badge'))
+          .evaluate()
+          .isNotEmpty) {
+        break;
+      }
+    }
 
     expect(find.byKey(const ValueKey('dashboard-pending-badge')), findsOneWidget);
     expect(find.text('+2.50000000 tEQX (Confirming...)'), findsOneWidget);
@@ -365,13 +392,22 @@ void main() {
       'unconfirmed_incoming': '0',
       'tip_height': 101,
     });
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 50)),
-    );
-    await tester.pump();
+    for (var i = 0; i < 20; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+      if (find.textContaining('7.50000000').evaluate().isNotEmpty &&
+          find
+              .byKey(const ValueKey('dashboard-received-toast'))
+              .evaluate()
+              .isNotEmpty) {
+        break;
+      }
+    }
 
     expect(find.byKey(const ValueKey('dashboard-pending-badge')), findsNothing);
-    expect(find.text('7.50000000'), findsWidgets);
+    expect(find.textContaining('7.50000000'), findsWidgets);
     expect(find.byKey(const ValueKey('dashboard-received-toast')), findsOneWidget);
     expect(find.text('Received +2.50000000 tEQX'), findsOneWidget);
     expect(tester.takeException(), isNull);

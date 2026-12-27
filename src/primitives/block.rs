@@ -17,6 +17,8 @@ use crate::crypto::hash::{
 };
 use crate::crypto::merkle::{compute_merkle_root, has_duplicate_transactions};
 use crate::primitives::transaction::{Transaction, TxOutput};
+use crate::state::outpoint::OutPoint;
+use crate::state::utxo_set::{compute_utxo_root, UtxoSet};
 use crate::wallet::address::hash160_to_address_for_network;
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +35,7 @@ pub struct BlockHeader {
     pub height: u64,
     pub prev_block_hash: Hash256,
     pub merkle_root: Hash256,
+    pub utxo_root: Hash256,
     pub timestamp: u64,
     pub difficulty_target: u32,
     pub nonce: u64,
@@ -41,11 +44,12 @@ pub struct BlockHeader {
 impl BlockHeader {
     /// ব্লক হেডারের ক্যানোনিকাল বাইট থেকে ডাবল SHA-256 (`sha256d`) হ্যাশ তৈরি করে
     pub fn hash(&self) -> Hash256 {
-        let mut buf = Vec::with_capacity(96);
+        let mut buf = Vec::with_capacity(128);
         buf.extend_from_slice(&self.version.to_le_bytes());
         buf.extend_from_slice(&self.height.to_le_bytes());
         buf.extend_from_slice(&self.prev_block_hash);
         buf.extend_from_slice(&self.merkle_root);
+        buf.extend_from_slice(&self.utxo_root);
         buf.extend_from_slice(&self.timestamp.to_le_bytes());
         buf.extend_from_slice(&self.difficulty_target.to_le_bytes());
         buf.extend_from_slice(&self.nonce.to_le_bytes());
@@ -85,6 +89,25 @@ impl Block {
         difficulty_target: u32,
         timestamp: u64,
     ) -> Self {
+        Self::new_with_utxo_root(
+            height,
+            prev_block_hash,
+            transactions,
+            difficulty_target,
+            timestamp,
+            ZERO_HASH,
+        )
+    }
+
+    /// নতুন ব্লক তৈরি করে এবং Merkle Root ও UTXO Commitment Root উভয়ই হেডারে সেট করে
+    pub fn new_with_utxo_root(
+        height: u64,
+        prev_block_hash: Hash256,
+        transactions: Vec<Transaction>,
+        difficulty_target: u32,
+        timestamp: u64,
+        utxo_root: Hash256,
+    ) -> Self {
         let tx_hashes: Vec<Hash256> = transactions.iter().map(|tx| tx.txid()).collect();
         let merkle_root = compute_merkle_root(&tx_hashes);
 
@@ -93,6 +116,7 @@ impl Block {
             height,
             prev_block_hash,
             merkle_root,
+            utxo_root,
             timestamp,
             difficulty_target,
             nonce: 0,
@@ -102,6 +126,24 @@ impl Block {
             header,
             transactions,
         }
+    }
+
+    /// Applies this block's inputs and outputs onto a cloned `parent_utxos` snapshot and returns
+    /// the deterministic post-block BLAKE3 `utxo_root`.
+    pub fn compute_post_block_utxo_root(&self, parent_utxos: &UtxoSet) -> Result<Hash256, String> {
+        let mut staged = parent_utxos.clone();
+        for (tx_idx, tx) in self.transactions.iter().enumerate() {
+            if tx_idx > 0 {
+                for inp in &tx.inputs {
+                    staged.remove_utxo(&inp.prev_out);
+                }
+            }
+            let txid = tx.txid();
+            for (vout, out) in tx.outputs.iter().enumerate() {
+                staged.add_utxo_checked(OutPoint::new(txid, vout as u32), out.clone())?;
+            }
+        }
+        Ok(compute_utxo_root(&staged))
     }
 
     /// Equinox (EQX) মেইননেটের জেনেসিস ব্লক (`Height #0`) তৈরি করে।
@@ -188,12 +230,20 @@ impl Block {
             fee: 0,
         };
 
-        Self::new(
+        let genesis_txid = genesis_coinbase.txid();
+        let mut genesis_utxo_set = UtxoSet::new();
+        for (vout, out) in genesis_coinbase.outputs.iter().enumerate() {
+            genesis_utxo_set.add_utxo(OutPoint::new(genesis_txid, vout as u32), out.clone());
+        }
+        let genesis_utxo_root = compute_utxo_root(&genesis_utxo_set);
+
+        Self::new_with_utxo_root(
             0,
             ZERO_HASH,
             vec![genesis_coinbase],
             config.initial_difficulty_bits,
             config.genesis_timestamp,
+            genesis_utxo_root,
         )
     }
 
@@ -344,6 +394,14 @@ mod tests {
             .map(|o| o.amount)
             .sum();
         assert_eq!(total_premine, PREMINE_SUPPLY);
+        assert_ne!(genesis.header.utxo_root, ZERO_HASH);
+
+        let mut genesis_utxos = UtxoSet::new();
+        let g_txid = genesis.transactions[0].txid();
+        for (vout, out) in genesis.transactions[0].outputs.iter().enumerate() {
+            genesis_utxos.add_utxo(OutPoint::new(g_txid, vout as u32), out.clone());
+        }
+        assert_eq!(genesis.header.utxo_root, compute_utxo_root(&genesis_utxos));
     }
 
     #[test]
@@ -406,6 +464,18 @@ mod tests {
         );
         assert!(mainnet_genesis.verify_structural_integrity().is_ok());
         assert!(testnet_genesis.verify_structural_integrity().is_ok());
+        assert_eq!(
+            mainnet_genesis.header.utxo_root,
+            mainnet_genesis
+                .compute_post_block_utxo_root(&UtxoSet::new())
+                .unwrap()
+        );
+        assert_eq!(
+            testnet_genesis.header.utxo_root,
+            testnet_genesis
+                .compute_post_block_utxo_root(&UtxoSet::new())
+                .unwrap()
+        );
 
         // Mainnet uses higher initial difficulty and eqx-prefixed vault addresses
         assert!(

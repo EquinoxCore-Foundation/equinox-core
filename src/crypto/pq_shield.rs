@@ -258,10 +258,27 @@ impl HybridKeyPair {
         })
     }
 
+    #[inline]
+    fn bind_script_version(script_version: u8, message: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(1 + message.len());
+        buf.push(script_version);
+        buf.extend_from_slice(message);
+        buf
+    }
+
     pub fn sign_hybrid(&self, message: &[u8]) -> Result<(SignatureBytes, Vec<u8>), String> {
-        let digest = pq_domain_hash(PQ_HYBRID_MSG_DOMAIN, message);
+        self.sign_hybrid_for_script(message, 2)
+    }
+
+    pub fn sign_hybrid_for_script(
+        &self,
+        message: &[u8],
+        script_version: u8,
+    ) -> Result<(SignatureBytes, Vec<u8>), String> {
+        let scoped = Self::bind_script_version(script_version, message);
+        let digest = pq_domain_hash(PQ_HYBRID_MSG_DOMAIN, &scoped);
         let ed_sig = self.ed25519.sign(&digest);
-        let pq_sig = self.mldsa44.sign_domain(PQ_HYBRID_MSG_DOMAIN, message)?;
+        let pq_sig = self.mldsa44.sign_domain(PQ_HYBRID_MSG_DOMAIN, &scoped)?;
         Ok((ed_sig, pq_sig))
     }
 }
@@ -273,9 +290,28 @@ pub fn verify_hybrid_signatures(
     mldsa44_signature: &[u8],
     message: &[u8],
 ) -> bool {
-    let digest = pq_domain_hash(PQ_HYBRID_MSG_DOMAIN, message);
+    verify_hybrid_signatures_for_script(
+        ed25519_pubkey,
+        ed25519_signature,
+        mldsa44_pubkey,
+        mldsa44_signature,
+        message,
+        2,
+    )
+}
+
+pub fn verify_hybrid_signatures_for_script(
+    ed25519_pubkey: &PublicKeyBytes,
+    ed25519_signature: &SignatureBytes,
+    mldsa44_pubkey: &[u8],
+    mldsa44_signature: &[u8],
+    message: &[u8],
+    script_version: u8,
+) -> bool {
+    let scoped = HybridKeyPair::bind_script_version(script_version, message);
+    let digest = pq_domain_hash(PQ_HYBRID_MSG_DOMAIN, &scoped);
     verify_signature(ed25519_pubkey, &digest, ed25519_signature)
-        && verify_mldsa44(mldsa44_pubkey, PQ_HYBRID_MSG_DOMAIN, message, mldsa44_signature)
+        && verify_mldsa44(mldsa44_pubkey, PQ_HYBRID_MSG_DOMAIN, &scoped, mldsa44_signature)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

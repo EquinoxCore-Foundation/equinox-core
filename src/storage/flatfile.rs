@@ -439,7 +439,7 @@ impl FlatFileStorage {
                     break;
                 }
 
-                // পাওয়ার ফেইলর গার্ড ৬: ডিসিরিয়ালাইজেশন ব্যর্থতা
+                // পাওয়ার ফেইলর গার্ড ৬: ডিসিরিয়ালাইজেশন ব্যর্থতা (offset 0-এ চেকসাম মিলে গেলে পুরোনো/অসামঞ্জস্যপূর্ণ ফরম্যাট)
                 let block: Block = match bincode::DefaultOptions::new()
                     .with_fixint_encoding()
                     .reject_trailing_bytes()
@@ -447,7 +447,13 @@ impl FlatFileStorage {
                     .deserialize(&payload)
                 {
                     Ok(b) => b,
-                    Err(_) => {
+                    Err(e) => {
+                        if offset == 0 && file_idx == 0 {
+                            return Err(StorageError::SerializationError(format!(
+                                "Incompatible or legacy block header format/version at blk00000.dat offset 0 ({}); clean resync required",
+                                e
+                            )));
+                        }
                         self.truncate_corrupt_tail(&mut file, file_idx, offset)?;
                         break;
                     }

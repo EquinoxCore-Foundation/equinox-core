@@ -213,6 +213,35 @@ class MultichainWalletService {
   static const String evmDerivationPath = "m/44'/60'/0'/0/0";
   static const String solDerivationPath = "m/44'/501'/0'/0'";
   static const String tonDerivationPath = "m/44'/607'/0'";
+  static const String dotDerivationPath = "m/44'/354'/0'/0'";
+
+  /// Derives a deterministic Polkadot (DOT) SS58 prefix-0 address from [mnemonic]
+  /// using SLIP-0010 Ed25519 (`m/44'/354'/0'/0'`) and Blake2b-512 SS58 checksum.
+  static ({String address, String publicKeyHex}) derivePolkadotAccount(
+    String mnemonic,
+  ) {
+    final normalized = normalizeMnemonic(mnemonic);
+    if (!isValidMnemonic(normalized)) {
+      throw const FormatException('Invalid 12-word BIP-39 recovery phrase');
+    }
+    final masterSeed = bip39.mnemonicToSeed(normalized);
+    final dotKey = deriveSlip0010Ed25519Path(dotDerivationPath, masterSeed);
+    final dotPub = EquinoxEd25519.publicKeyFromSeed(dotKey.key);
+    final payload = Uint8List.fromList([0x00, ...dotPub]);
+    final ss58Pre = Uint8List.fromList([...utf8.encode('SS58PRE'), ...payload]);
+    final digest = Blake2bDigest(digestSize: 64);
+    final hash = Uint8List(64);
+    digest.update(ss58Pre, 0, ss58Pre.length);
+    digest.doFinal(hash, 0);
+    final full = Uint8List.fromList([...payload, hash[0], hash[1]]);
+    final address = base58Encode(full);
+    dotKey.key.fillRange(0, dotKey.key.length, 0);
+    masterSeed.fillRange(0, masterSeed.length, 0);
+    return (
+      address: address,
+      publicKeyHex: dotPub.map((b) => b.toRadixString(16).padLeft(2, '0')).join(),
+    );
+  }
 
   static const String _base58Alphabet =
       '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';

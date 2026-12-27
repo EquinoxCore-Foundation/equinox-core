@@ -13,7 +13,7 @@ use crate::consensus::tokenomics::TokenomicsEngine;
 use crate::crypto::hash::{constant_time_eq, hash160, Hash256, ZERO_HASH};
 use crate::crypto::pq_shield::SessionSpendTracker;
 use crate::primitives::block::{Block, BlockHeader};
-use crate::primitives::transaction::{HybridProofV3, HybridTransactionV3, TxOutput};
+use crate::primitives::transaction::{HybridProofV3, HybridTransactionV3, ScriptVersion, TxOutput};
 use crate::wallet::address::decode_address_payload;
 use crate::state::outpoint::OutPoint;
 use crate::state::utxo_set::UtxoSet;
@@ -290,7 +290,12 @@ impl ConsensusValidator {
                     }
 
                     let prev_utxo = staged_utxos
-                        .verify_utxo_spendable(&inp.prev_out, &inp.public_key, height)?
+                        .verify_utxo_spendable_for_script(
+                            &inp.prev_out,
+                            &inp.public_key,
+                            height,
+                            ScriptVersion::V1Ed25519,
+                        )?
                         .clone();
 
                     staged_utxos.remove_utxo(&inp.prev_out);
@@ -409,6 +414,12 @@ impl ConsensusValidator {
         }
 
         let new_state_merkle_root = staged_utxos.compute_state_root();
+        if !constant_time_eq(&block.header.utxo_root, &new_state_merkle_root) {
+            return Err(
+                "Block header utxo_root commitment does not match deterministic post-block UTXO state root"
+                    .to_string(),
+            );
+        }
         let block_hash = block.hash();
 
         *utxo_set = staged_utxos;
@@ -621,6 +632,7 @@ mod tests {
             genesis.header.difficulty_target,
             genesis.header.timestamp + 15,
         );
+        blk1.header.utxo_root = blk1.compute_post_block_utxo_root(&utxo_set).unwrap();
         blk1.mine(Some(50_000));
 
         let b1_out = ConsensusValidator::validate_and_apply_block(
@@ -734,6 +746,7 @@ mod tests {
             genesis.header.difficulty_target,
             genesis.header.timestamp + 15,
         );
+        blk1.header.utxo_root = blk1.compute_post_block_utxo_root(&utxo_set).unwrap();
         blk1.mine(Some(50_000));
 
         let b1_out = ConsensusValidator::validate_and_apply_block(
@@ -805,6 +818,7 @@ mod tests {
             genesis.header.difficulty_target,
             genesis.header.timestamp + 10,
         );
+        blk1.header.utxo_root = blk1.compute_post_block_utxo_root(&utxo_set).unwrap();
         blk1.mine(Some(50_000));
 
         let b1_out = ConsensusValidator::validate_and_apply_block(
@@ -833,6 +847,7 @@ mod tests {
         let cb2 = Transaction::new_coinbase(2, miner_addr, 20_000, blk1.header.timestamp + 10);
         let blk2_diff = ProofOfWorkEngine::calculate_next_difficulty(&blk1.header, Some(&genesis.header));
         let mut blk2 = Block::new(2, blk1.hash(), vec![cb2, tx2], blk2_diff, blk1.header.timestamp + 10);
+        blk2.header.utxo_root = blk2.compute_post_block_utxo_root(&utxo_set).unwrap();
         blk2.mine(Some(50_000));
 
         let b2_out = ConsensusValidator::validate_and_apply_block_with_context(
@@ -1272,5 +1287,106 @@ mod tests {
             .verify_utxo_spendable(&op_max, &alice.public_key(), u64::MAX - 1)
             .is_err());
         let _ = TxInput::new(op_exact, alice.public_key());
+    }
+
+    #[test]
+    fn test_century_safe_validator_utxo_root_and_script_version_isolation() {
+        use crate::crypto::pq_shield::HybridKeyPair;
+
+        let alice = HybridKeyPair::generate().unwrap();
+        let alice_addr = pubkey_to_address(&alice.ed25519.public_key());
+        let mut utxo_set = UtxoSet::new();
+        let mut spent_images = HashSet::new();
+
+        let mut genesis = Block::genesis(&alice_addr, &alice_addr, &alice_addr, &alice_addr);
+        genesis.mine(Some(50_000));
+
+        // 1. Tampering genesis.header.utxo_root must be rejected
+        let mut bad_gen = genesis.clone();
+        bad_gen.header.utxo_root[0] ^= 0xFF;
+        bad_gen.mine(Some(50_000));
+        assert!(ConsensusValidator::validate_and_apply_block(
+            &bad_gen,
+            None,
+            &mut utxo_set.clone(),
+            &mut spent_images.clone(),
+            0
+        )
+        .is_err());
+
+        let gen_out = ConsensusValidator::validate_and_apply_block(
+            &genesis,
+            None,
+            &mut utxo_set,
+            &mut spent_images,
+            0,
+        )
+        .unwrap();
+
+        // 2. V1 Transaction CANNOT spend a V2HybridPq UTXO
+        let v2_op = OutPoint::new([0xDDu8; 32], 0);
+        let mut utxo_with_v2 = utxo_set.clone();
+        utxo_with_v2
+            .add_utxo_checked(v2_op.clone(), TxOutput::new_hybrid_pq(10 * COIN, alice_addr.clone()))
+            .unwrap();
+        let mut v1_spend_v2 = Transaction::new(
+            vec![TxInput::new(v2_op.clone(), alice.ed25519.public_key())],
+            vec![TxOutput::new(10 * COIN - 10_000, alice_addr.clone())],
+            genesis.header.timestamp + 15,
+            10_000,
+        );
+        v1_spend_v2.sign_input(0, &alice.ed25519).unwrap();
+
+        let cb1 = Transaction::new_coinbase(1, alice_addr.clone(), 10_000, genesis.header.timestamp + 15);
+        let mut blk1 = Block::new(
+            1,
+            genesis.hash(),
+            vec![cb1, v1_spend_v2],
+            genesis.header.difficulty_target,
+            genesis.header.timestamp + 15,
+        );
+        blk1.mine(Some(50_000));
+        assert!(ConsensusValidator::validate_and_apply_block(
+            &blk1,
+            Some(&genesis.header),
+            &mut utxo_with_v2,
+            &mut spent_images,
+            gen_out.new_total_supply_atomic + 10 * COIN,
+        )
+        .is_err());
+
+        // 3. Reject unsupported ScriptVersion (0, 3, 255) & V2->V1 cross-version signature replay
+        for bad_sv in [0u8, 3u8, 255u8] {
+            let mut bad_out = TxOutput::new(10 * COIN - 10_000, alice_addr.clone());
+            bad_out.script_version = bad_sv;
+            let mut bad_tx = Transaction::new(
+                vec![TxInput::new(OutPoint::new([0xAAu8; 32], 0), alice.ed25519.public_key())],
+                vec![bad_out],
+                genesis.header.timestamp + 15,
+                10_000,
+            );
+            bad_tx.sign_input(0, &alice.ed25519).unwrap();
+            assert!(bad_tx.total_output_amount().is_err());
+        }
+        assert!(utxo_with_v2
+            .verify_utxo_spendable_for_script(
+                &v2_op,
+                &alice.ed25519.public_key(),
+                1,
+                ScriptVersion::V1Ed25519
+            )
+            .is_err());
+        let v1_op = OutPoint::new([0xCCu8; 32], 0);
+        utxo_with_v2
+            .add_utxo_checked(v1_op.clone(), TxOutput::new(10 * COIN, alice_addr))
+            .unwrap();
+        assert!(utxo_with_v2
+            .verify_utxo_spendable_for_script(
+                &v1_op,
+                &alice.ed25519.public_key(),
+                1,
+                ScriptVersion::V2HybridPq
+            )
+            .is_err());
     }
 }

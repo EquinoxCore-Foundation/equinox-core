@@ -4,6 +4,7 @@ mod bip39_english;
 pub mod hardware;
 pub mod mnemonic;
 pub mod slip10;
+pub mod tx_builder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalletError {
@@ -20,6 +21,10 @@ pub enum WalletError {
     HardwareWrongApp,
     HardwareUnsupportedInstruction,
     HardwareDeviceError(u16),
+    InsufficientFunds,
+    DustOutputRejected,
+    UnsupportedScriptVersion,
+    ArithmeticOverflow,
 }
 
 #[cfg(test)]
@@ -91,5 +96,78 @@ mod tests {
         assert_eq!(parse_apdu_response(&[0x01, 0x02, 0x90, 0x00]).unwrap(), vec![0x01, 0x02]);
         assert_eq!(parse_apdu_response(&[0x69, 0x85]), Err(WalletError::HardwareUserRejected));
         assert_eq!(parse_apdu_response(&[0x6E, 0x00]), Err(WalletError::HardwareWrongApp));
+    }
+
+    #[test]
+    fn test_wallet_builder_folds_sub_dust_change_into_miner_fee_and_conserves_supply() {
+        use crate::tx_builder::{build_transfer_plan, WalletUtxo};
+        use equinox_consensus::{ScriptVersion, MIN_UTXO_DUST_EQI};
+
+        let utxos = vec![WalletUtxo {
+            txid: [0x11u8; 32],
+            vout: 0,
+            value_atomic: 10_500,
+            script_hash160: [0xAAu8; 20],
+            script_version: ScriptVersion::V1Ed25519 as u8,
+        }];
+        let base_fee = 1_000u128;
+        // Remaining raw change is 10_500 - 9_000 - 1_000 = 500 (< MIN_UTXO_DUST_EQI = 1_000)
+        // Must NOT create a dust UTXO; instead folds 500 eqi into miner fee (1_500 total)
+        let plan = build_transfer_plan(
+            &utxos,
+            [0xBBu8; 20],
+            ScriptVersion::V2HybridPq as u8,
+            9_000,
+            [0xCCu8; 20],
+            ScriptVersion::V1Ed25519 as u8,
+            base_fee,
+        )
+        .unwrap();
+        assert_eq!(plan.outputs.len(), 1);
+        assert_eq!(plan.outputs[0].value_atomic, 9_000);
+        assert_eq!(plan.absorbed_dust_change, 500);
+        assert_eq!(plan.fee_atomic, 1_500);
+        let out_sum: u128 = plan.outputs.iter().map(|o| o.value_atomic).sum();
+        assert_eq!(out_sum + plan.fee_atomic, plan.total_input);
+
+        // Recipient output below dust must be rejected
+        assert_eq!(
+            build_transfer_plan(
+                &utxos,
+                [0xBBu8; 20],
+                ScriptVersion::V1Ed25519 as u8,
+                MIN_UTXO_DUST_EQI - 1,
+                [0xCCu8; 20],
+                ScriptVersion::V1Ed25519 as u8,
+                base_fee,
+            ),
+            Err(WalletError::DustOutputRejected)
+        );
+
+        // Unsupported script_version (0 or 3) must fail-closed
+        assert_eq!(
+            build_transfer_plan(
+                &utxos,
+                [0xBBu8; 20],
+                0,
+                MIN_UTXO_DUST_EQI,
+                [0xCCu8; 20],
+                1,
+                base_fee,
+            ),
+            Err(WalletError::UnsupportedScriptVersion)
+        );
+        assert_eq!(
+            build_transfer_plan(
+                &utxos,
+                [0xBBu8; 20],
+                3,
+                MIN_UTXO_DUST_EQI,
+                [0xCCu8; 20],
+                1,
+                base_fee,
+            ),
+            Err(WalletError::UnsupportedScriptVersion)
+        );
     }
 }

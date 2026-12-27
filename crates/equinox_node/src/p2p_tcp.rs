@@ -463,9 +463,14 @@ fn run_peer_sync_loop_with_timeouts(
                         }
                         Err(err) => {
                             eprintln!("[SYNC REJECT] Invalid block from {}: {}", peer_addr, err);
+                            let offense = if err.contains("utxo_root") {
+                                Misbehavior::InvalidUtxoRoot
+                            } else {
+                                Misbehavior::InvalidBlockPoW
+                            };
                             node.lock().unwrap().banlist.record_offense(
                                 peer_addr.ip(),
-                                Misbehavior::InvalidBlockPoW,
+                                offense,
                                 now_secs(),
                             );
                             break;
@@ -1197,11 +1202,23 @@ mod tests {
                 let prev = st.storage.tip_hash();
                 let root = st.storage.compute_state_root();
                 let merkle = crate::block::compute_tx_merkle_root(&[]);
+                let miner_h160 = st.miner_h160;
+                let u_root = st
+                    .compute_candidate_post_block_utxo_root(
+                        h,
+                        &prev,
+                        &root,
+                        &merkle,
+                        miner_h160,
+                        &[],
+                    )
+                    .unwrap();
                 let ts = st.next_valid_block_timestamp();
                 let mut blk = FullBlock {
                     height: h,
                     prev_hash: prev,
                     state_root: root,
+                    utxo_root: u_root,
                     merkle_root: merkle,
                     miner_h160: st.miner_h160,
                     timestamp: ts,
@@ -1211,7 +1228,7 @@ mod tests {
                 while !equinox_consensus::U256::meets_target(blk.pow_hash(), st.current_target) {
                     blk.nonce = blk.nonce.wrapping_add(1);
                 }
-                st.commit_mined_block(h, prev, root, merkle, blk.nonce, ts, vec![])
+                st.commit_mined_block(h, prev, root, u_root, merkle, blk.nonce, ts, vec![])
                     .unwrap();
             }
         }
@@ -1222,6 +1239,113 @@ mod tests {
         assert!(!out_bucket.try_consume(1_500_000, 1_000)); // 4.5 MB > 4 MiB burst rejected!
         let _ = chain_id;
 
+        shutdown.store(true, Ordering::Relaxed);
+        cleanup_wal(&wal);
+    }
+
+    #[test]
+    fn test_p2p_tampered_utxo_root_block_rejected_peer_penalized_and_state_unchanged() {
+        let wal = temp_wal("tampered_utxo_root_p2p");
+        let state = NodeState::bootstrap(NetworkMode::Testnet, &wal, None).unwrap();
+        let initial_utxo_root = state.storage.compute_utxo_root();
+        let prologue = state.mode.noise_prologue();
+        let chain_id = state.mode.chain_id();
+
+        let mut bad_blk = {
+            let mut st_tmp = state;
+            let prev = st_tmp.storage.tip_hash();
+            let sr = st_tmp.storage.compute_state_root();
+            let mr = crate::block::compute_tx_merkle_root(&[]);
+            let miner_h160 = st_tmp.miner_h160;
+            let mut ur = st_tmp
+                .compute_candidate_post_block_utxo_root(1, &prev, &sr, &mr, miner_h160, &[])
+                .unwrap();
+            ur[0] ^= 0x01; // 1-byte tamper
+            let mut blk = FullBlock {
+                height: 1,
+                prev_hash: prev,
+                state_root: sr,
+                utxo_root: ur,
+                merkle_root: mr,
+                miner_h160,
+                timestamp: st_tmp.next_valid_block_timestamp(),
+                nonce: 0,
+                txs: vec![],
+            };
+            while !equinox_consensus::U256::meets_target(blk.pow_hash(), st_tmp.current_target) {
+                blk.nonce = blk.nonce.wrapping_add(1);
+            }
+            (st_tmp, blk)
+        };
+
+        let node = Arc::new(Mutex::new(bad_blk.0));
+        let bc = PeerBroadcaster::new();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let n_srv = Arc::clone(&node);
+        let bc_srv = Arc::clone(&bc);
+        let sd_srv = Arc::clone(&shutdown);
+        let srv_handle = thread::spawn(move || {
+            let (stream, peer_addr) = listener.accept().unwrap();
+            handle_inbound_peer_with_timeouts(
+                stream,
+                peer_addr,
+                n_srv,
+                bc_srv,
+                sd_srv,
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+            );
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let client_key = NodeStaticKey::generate().unwrap();
+        let mut hs = NoiseHandshake::new_initiator(&client_key, prologue).unwrap();
+        let m1 = hs.write_step(b"").unwrap();
+        write_framed(&mut client, &m1).unwrap();
+        let m2 = read_framed_blocking(&mut client).unwrap();
+        hs.read_step(&m2).unwrap();
+        let m3 = hs.write_step(b"EQX_INITIATOR_V1").unwrap();
+        write_framed(&mut client, &m3).unwrap();
+        let mut ch = hs.into_transport().unwrap();
+
+        let _srv_ver = read_framed_blocking(&mut client).unwrap();
+        send_encrypted(
+            &mut client,
+            &mut ch,
+            &WireMessage::Version {
+                protocol_version: PROTOCOL_VERSION,
+                chain_id,
+                best_height: 1,
+                nonce: 42,
+            },
+        )
+        .unwrap();
+        let _verack = read_framed_blocking(&mut client).unwrap();
+
+        // Send 1-byte tampered utxo_root block
+        send_encrypted(
+            &mut client,
+            &mut ch,
+            &WireMessage::BlockData(bad_blk.1.encode_bytes()),
+        )
+        .unwrap();
+
+        srv_handle.join().unwrap();
+        let peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        {
+            let mut st = node.lock().unwrap();
+            assert!(
+                st.banlist.is_banned(peer_ip, now_secs()),
+                "Peer sending tampered utxo_root block must receive 100 penalty and be banned"
+            );
+            assert_eq!(st.storage.tip_height(), 0);
+            assert_eq!(st.storage.compute_utxo_root(), initial_utxo_root);
+        }
+
+        let _ = &mut bad_blk.1;
         shutdown.store(true, Ordering::Relaxed);
         cleanup_wal(&wal);
     }

@@ -3,6 +3,7 @@
 
 use crate::config::{
     calculate_block_reward, is_timelock_expired, Network, CHAIN_ID, MAX_SUPPLY, MIN_RELAY_TX_FEE,
+    MIN_UTXO_DUST_EQI,
 };
 use crate::crypto::hash::{sha256d, sha256d_tagged, Hash256};
 use crate::crypto::keys::{
@@ -10,8 +11,8 @@ use crate::crypto::keys::{
     SignatureVerificationTask,
 };
 use crate::crypto::pq_shield::{
-    verify_hybrid_signatures, verify_mldsa44, HybridKeyPair, MlDsa44KeyPair, SessionKeyGrant,
-    ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES,
+    verify_hybrid_signatures_for_script, verify_mldsa44, HybridKeyPair, MlDsa44KeyPair,
+    SessionKeyGrant, ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES,
 };
 use crate::state::outpoint::OutPoint;
 use crate::wallet::address::{is_valid_address, is_valid_address_for_network};
@@ -20,6 +21,33 @@ use std::collections::HashSet;
 
 const TX_SIGNING_DOMAIN: &[u8] = b"EQX_MAINNET_TX_SIGNING_V2";
 const KEY_IMAGE_DOMAIN: &[u8] = b"EQX_KEY_IMAGE_NULLIFIER_V2";
+
+/// Crypto-agility versioning for transaction outputs and spend validation.
+/// Versions `0` and `3..=255` are strictly reserved / rejected fail-closed.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum ScriptVersion {
+    /// Classical Ed25519 P2PKH / Multisig / Timelock
+    V1Ed25519 = 1,
+    /// Post-Quantum Hybrid Ed25519 + ML-DSA-44 (NIST FIPS 204)
+    V2HybridPq = 2,
+}
+
+impl ScriptVersion {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Result<Self, &'static str> {
+        match raw {
+            1 => Ok(Self::V1Ed25519),
+            2 => Ok(Self::V2HybridPq),
+            _ => Err("Unsupported ScriptVersion: fail-closed reject (0 and 3..=255 disallowed)"),
+        }
+    }
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
 
 mod sig64_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -79,6 +107,7 @@ pub struct TxOutput {
     pub amount: u64,
     pub recipient_address: String,
     pub unlock_height: u64,
+    pub script_version: u8,
 }
 
 impl TxOutput {
@@ -88,6 +117,7 @@ impl TxOutput {
             amount,
             recipient_address,
             unlock_height: 0,
+            script_version: ScriptVersion::V1Ed25519.as_u8(),
         }
     }
 
@@ -101,7 +131,45 @@ impl TxOutput {
             amount,
             recipient_address,
             unlock_height,
+            script_version: ScriptVersion::V1Ed25519.as_u8(),
         }
+    }
+
+    #[inline]
+    pub const fn new_hybrid_pq(amount: u64, recipient_address: String) -> Self {
+        Self {
+            amount,
+            recipient_address,
+            unlock_height: 0,
+            script_version: ScriptVersion::V2HybridPq.as_u8(),
+        }
+    }
+
+    #[inline]
+    pub const fn new_with_script_version(
+        amount: u64,
+        recipient_address: String,
+        unlock_height: u64,
+        script_version: u8,
+    ) -> Self {
+        Self {
+            amount,
+            recipient_address,
+            unlock_height,
+            script_version,
+        }
+    }
+
+    /// Canonical byte serialization for deterministic UTXO state commitment.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let addr_bytes = self.recipient_address.as_bytes();
+        let mut buf = Vec::with_capacity(21 + addr_bytes.len());
+        buf.extend_from_slice(&self.amount.to_le_bytes());
+        buf.extend_from_slice(&self.unlock_height.to_le_bytes());
+        buf.push(self.script_version);
+        buf.extend_from_slice(&(addr_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(addr_bytes);
+        buf
     }
 
     #[inline]
@@ -196,6 +264,7 @@ impl Transaction {
     pub fn signing_message_for_chain(&self, chain_id: u64) -> Vec<u8> {
         let mut buf = Vec::with_capacity(280);
         buf.extend_from_slice(TX_SIGNING_DOMAIN);
+        buf.push(ScriptVersion::V1Ed25519.as_u8());
         buf.extend_from_slice(&chain_id.to_le_bytes());
         buf.extend_from_slice(&self.version.to_le_bytes());
         match self.block_height {
@@ -221,6 +290,7 @@ impl Transaction {
         for out in &self.outputs {
             buf.extend_from_slice(&out.amount.to_le_bytes());
             buf.extend_from_slice(&out.unlock_height.to_le_bytes());
+            buf.push(out.script_version);
             let addr_bytes = out.recipient_address.as_bytes();
             buf.extend_from_slice(&(addr_bytes.len() as u32).to_le_bytes());
             buf.extend_from_slice(addr_bytes);
@@ -313,8 +383,17 @@ impl Transaction {
 
         let mut total: u64 = 0;
         for out in &self.outputs {
-            if out.amount == 0 || out.amount > MAX_SUPPLY {
-                return Err(format!("Invalid output amount: {}", out.amount));
+            ScriptVersion::from_u8(out.script_version).map_err(|_| {
+                format!(
+                    "Unsupported TxOutput script_version {} (fail-closed reject)",
+                    out.script_version
+                )
+            })?;
+            if (out.amount as u128) < MIN_UTXO_DUST_EQI || out.amount > MAX_SUPPLY {
+                return Err(format!(
+                    "Invalid output amount: {} (must be within MIN_UTXO_DUST_EQI {}..={})",
+                    out.amount, MIN_UTXO_DUST_EQI, MAX_SUPPLY
+                ));
             }
             let addr_ok = match network {
                 Some(net) => is_valid_address_for_network(&out.recipient_address, net),
@@ -427,6 +506,39 @@ mod tests {
         assert_ne!(cb_h1.signing_message(), cb_h2.signing_message());
         assert_ne!(cb_h1.txid(), cb_h2.txid());
     }
+
+    #[test]
+    fn test_script_version_fail_closed_and_dust_limit_enforced() {
+        let kp = KeyPair::generate();
+        let addr = pubkey_to_address(&kp.public_key());
+        let op = OutPoint::new([0x88u8; 32], 0);
+
+        assert_eq!(ScriptVersion::from_u8(1), Ok(ScriptVersion::V1Ed25519));
+        assert_eq!(ScriptVersion::from_u8(2), Ok(ScriptVersion::V2HybridPq));
+        assert!(ScriptVersion::from_u8(0).is_err());
+        assert!(ScriptVersion::from_u8(3).is_err());
+        assert!(ScriptVersion::from_u8(255).is_err());
+
+        // Sub-dust output (< MIN_UTXO_DUST_EQI) must be rejected
+        let dust_tx = Transaction::new(
+            vec![TxInput::new(op.clone(), kp.public_key())],
+            vec![TxOutput::new((MIN_UTXO_DUST_EQI - 1) as u64, addr.clone())],
+            1_729_468_815,
+            10_000,
+        );
+        assert!(dust_tx.total_output_amount().is_err());
+
+        // Unknown script_version (0 and >= 3) must fail closed
+        for bad_ver in [0u8, 3u8, 255u8] {
+            let bad_tx = Transaction::new(
+                vec![TxInput::new(op.clone(), kp.public_key())],
+                vec![TxOutput::new_with_script_version(10 * COIN, addr.clone(), 0, bad_ver)],
+                1_729_468_815,
+                10_000,
+            );
+            assert!(bad_tx.total_output_amount().is_err());
+        }
+    }
 }
 
 pub const TX_VERSION_V3: u32 = 3;
@@ -499,6 +611,7 @@ impl HybridTransactionV3 {
     ) -> Vec<u8> {
         let mut buf = Vec::with_capacity(256);
         buf.extend_from_slice(TX_V3_SIGNING_DOMAIN);
+        buf.push(ScriptVersion::V2HybridPq.as_u8());
         buf.extend_from_slice(&chain_id.to_le_bytes());
         buf.extend_from_slice(&TX_VERSION_V3.to_le_bytes());
         buf.extend_from_slice(&timestamp.to_le_bytes());
@@ -512,6 +625,7 @@ impl HybridTransactionV3 {
         for out in outputs {
             buf.extend_from_slice(&out.amount.to_le_bytes());
             buf.extend_from_slice(&out.unlock_height.to_le_bytes());
+            buf.push(out.script_version);
             let addr = out.recipient_address.as_bytes();
             buf.extend_from_slice(&(addr.len() as u32).to_le_bytes());
             buf.extend_from_slice(addr);
@@ -663,12 +777,13 @@ impl HybridTransactionV3 {
                     {
                         return Err("Invalid ML-DSA-44 key or signature size".to_string());
                     }
-                    if !verify_hybrid_signatures(
+                    if !verify_hybrid_signatures_for_script(
                         ed25519_pubkey,
                         ed25519_signature,
                         mldsa44_pubkey,
                         mldsa44_signature,
                         &msg,
+                        ScriptVersion::V2HybridPq.as_u8(),
                     ) {
                         return Err(
                             "Post-Quantum Hybrid signature verification failed (Ed25519 + ML-DSA-44 required)"
@@ -708,8 +823,17 @@ impl HybridTransactionV3 {
         }
         let mut total: u64 = 0;
         for out in &self.outputs {
-            if out.amount == 0 || out.amount > MAX_SUPPLY {
-                return Err(format!("Invalid output amount: {}", out.amount));
+            ScriptVersion::from_u8(out.script_version).map_err(|_| {
+                format!(
+                    "Unsupported v3 TxOutput script_version {} (fail-closed reject)",
+                    out.script_version
+                )
+            })?;
+            if (out.amount as u128) < MIN_UTXO_DUST_EQI || out.amount > MAX_SUPPLY {
+                return Err(format!(
+                    "Invalid v3 output amount: {} (must be within MIN_UTXO_DUST_EQI {}..={})",
+                    out.amount, MIN_UTXO_DUST_EQI, MAX_SUPPLY
+                ));
             }
             let addr_ok = match network {
                 Some(net) => is_valid_address_for_network(&out.recipient_address, net),

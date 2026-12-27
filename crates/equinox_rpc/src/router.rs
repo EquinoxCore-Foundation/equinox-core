@@ -1,8 +1,9 @@
 ﻿#![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 
+use equinox_consensus::{ScriptVersion, MIN_UTXO_DUST_EQI};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -65,11 +66,24 @@ fn is_valid_eqx_addr_format(addr: &str) -> bool {
     trimmed.starts_with('E') && trimmed.len() == 34
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockHeaderInfo {
+    pub height: u64,
+    pub hash: String,
+    pub prev_block_hash: String,
+    pub merkle_root: String,
+    pub utxo_root: String,
+    pub timestamp: u64,
+    pub nonce: u64,
+    pub tx_count: u32,
+}
+
 pub struct RpcRouter {
     pub guard: RpcSecurityGuard,
     pub metrics: ExplorerMetrics,
     pub subscriptions: SubscriptionHub,
     pub balances: HashMap<String, u128>,
+    pub headers_by_height: BTreeMap<u64, BlockHeaderInfo>,
     pub mining_enabled: bool,
 }
 
@@ -80,8 +94,27 @@ impl RpcRouter {
             metrics: ExplorerMetrics::default(),
             subscriptions: SubscriptionHub::new(512, 64),
             balances: HashMap::new(),
+            headers_by_height: BTreeMap::new(),
             mining_enabled: false,
         }
+    }
+
+    /// Read-only `/health` payload exposing tip `utxo_root` and consensus parameters for explorers & wallets.
+    pub fn health_json(&self) -> Value {
+        json!({
+            "status": "ok",
+            "chain_id": self.metrics.chain_id,
+            "height": self.metrics.block_height,
+            "tip_height": self.metrics.block_height,
+            "utxo_root": self.metrics.utxo_root,
+            "min_utxo_dust_eqi": MIN_UTXO_DUST_EQI as u64,
+            "script_versions": [
+                ScriptVersion::V1Ed25519.as_u8(),
+                ScriptVersion::V2HybridPq.as_u8()
+            ],
+            "active_peers": self.metrics.active_peers,
+            "pending_txns": self.metrics.pending_txns
+        })
     }
 
     /// Processes raw JSON-RPC 2.0 HTTP/WS text with full anti-DoS, batch, and auth enforcement.
@@ -173,8 +206,56 @@ impl RpcRouter {
         match req.method.as_str() {
             "eqx_chainId" => JsonRpcResponse::ok(req.id, json!(self.metrics.chain_id)),
             "eqx_blockNumber" => JsonRpcResponse::ok(req.id, json!(self.metrics.block_height)),
-            "eqx_getExplorerStats" => {
+            "eqx_getExplorerStats" | "eqx_getChainInfo" | "eqx_getMetrics" => {
                 JsonRpcResponse::ok(req.id, serde_json::to_value(&self.metrics).unwrap())
+            }
+            "getblockheader" | "eqx_getBlockHeader" | "eqx_getBlockByHeight" => {
+                let target_height = req
+                    .params
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| req.params.get("height").and_then(|v| v.as_u64()))
+                    .unwrap_or(self.metrics.block_height);
+                if let Some(hdr) = self.headers_by_height.get(&target_height) {
+                    JsonRpcResponse::ok(
+                        req.id,
+                        json!({
+                            "height": hdr.height,
+                            "hash": hdr.hash,
+                            "prev_block_hash": hdr.prev_block_hash,
+                            "merkle_root": hdr.merkle_root,
+                            "utxo_root": hdr.utxo_root,
+                            "timestamp": hdr.timestamp,
+                            "nonce": hdr.nonce,
+                            "tx_count": hdr.tx_count,
+                            "min_utxo_dust_eqi": MIN_UTXO_DUST_EQI as u64,
+                            "script_versions": [
+                                ScriptVersion::V1Ed25519.as_u8(),
+                                ScriptVersion::V2HybridPq.as_u8()
+                            ]
+                        }),
+                    )
+                } else if target_height == self.metrics.block_height {
+                    JsonRpcResponse::ok(
+                        req.id,
+                        json!({
+                            "height": self.metrics.block_height,
+                            "utxo_root": self.metrics.utxo_root,
+                            "min_utxo_dust_eqi": MIN_UTXO_DUST_EQI as u64,
+                            "script_versions": [
+                                ScriptVersion::V1Ed25519.as_u8(),
+                                ScriptVersion::V2HybridPq.as_u8()
+                            ]
+                        }),
+                    )
+                } else {
+                    JsonRpcResponse::err(
+                        req.id,
+                        ERR_INVALID_PARAMS,
+                        format!("Block header #{} not found", target_height),
+                    )
+                }
             }
             "eqx_getBalance" => {
                 let addr = req

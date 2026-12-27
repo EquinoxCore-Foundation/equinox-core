@@ -147,7 +147,7 @@ fn run_end_to_end_verification() -> Result<(), String> {
     )?;
     let decoded_tx = SignedTransaction::decode_bytes(&sample_tx.encode_bytes())?;
     let sh = decoded_tx.sighash();
-    decoded_tx.verify_input_proof(0, &sh, hash160(&pubkey), 1)?;
+    decoded_tx.verify_input_proof(0, &sh, hash160(&pubkey), 1, 1)?;
 
     let ks = EncryptedKeystore::encrypt(
         ephemeral.as_bytes(),

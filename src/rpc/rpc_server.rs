@@ -3,7 +3,7 @@
 
 use crate::config::{
     atomic_unit_symbol, Network, NetworkConfig, COIN, EQI_PER_EQX, MAX_SUPPLY, MAX_SUPPLY_EQI,
-    MIN_RELAY_TX_FEE, SYMBOL, TOKEN_DECIMALS, TOKEN_NAME,
+    MIN_RELAY_TX_FEE, MIN_UTXO_DUST_EQI, SYMBOL, TOKEN_DECIMALS, TOKEN_NAME,
 };
 use crate::consensus::tokenomics::TokenomicsEngine;
 use crate::consensus::validator::BlockUndoData;
@@ -15,7 +15,7 @@ use crate::evm_engine::EquinoxEvmEngine;
 use crate::mempool::fee_estimator::FeeEstimator;
 use crate::mempool::pool::Mempool;
 use crate::primitives::block::Block;
-use crate::primitives::transaction::{HybridTransactionV3, Transaction, TxOutput};
+use crate::primitives::transaction::{HybridTransactionV3, ScriptVersion, Transaction, TxOutput};
 use crate::state::outpoint::OutPoint;
 use crate::state::utxo_set::UtxoSet;
 use crate::storage::flatfile::FlatFileStorage;
@@ -810,7 +810,13 @@ impl RpcServer {
                     "network": state.network_config.network.as_str(),
                     "chain_id": state.network_config.chain_id,
                     "faucet_enabled": state.network_config.is_faucet_enabled(),
-                    "height": state.best_height
+                    "height": state.best_height,
+                    "utxo_root": hex::encode(state.utxo_set.compute_state_root()),
+                    "min_utxo_dust_eqi": MIN_UTXO_DUST_EQI as u64,
+                    "script_versions": [
+                        ScriptVersion::V1Ed25519.as_u8(),
+                        ScriptVersion::V2HybridPq.as_u8()
+                    ]
                 })
                 .to_string(),
                 "application/json; charset=utf-8",
@@ -917,6 +923,9 @@ Connection: close\r\n\r\n{}",
         }
         if normalized_method == "eqx_getBlockByHeight" {
             return Self::handle_get_block_by_height_unlocked(req_id, &req.params, shared_state);
+        }
+        if matches!(normalized_method, "getblockheader" | "eqx_getBlockHeader") {
+            return Self::handle_get_block_header_unlocked(req_id, &req.params, shared_state);
         }
 
         let Ok(mut state) = shared_state.lock() else {
@@ -1552,6 +1561,7 @@ Connection: close\r\n\r\n{}",
 
             "eqx_getNodeStatus" | "eqx_getChainInfo" | "eqx_getMetrics" | "eqx_getExplorerStats" | "getblockchaininfo" => {
                 let pending = state.mempool.len();
+                let utxo_root_hex = hex::encode(state.utxo_set.compute_state_root());
                 JsonRpcResponse::success(
                     req_id,
                     json!({
@@ -1565,6 +1575,11 @@ Connection: close\r\n\r\n{}",
                         "decimals": TOKEN_DECIMALS,
                         "max_supply_atomic": MAX_SUPPLY,
                         "max_supply_eqi": MAX_SUPPLY_EQI.to_string(),
+                        "min_utxo_dust_eqi": MIN_UTXO_DUST_EQI as u64,
+                        "script_versions": [
+                            ScriptVersion::V1Ed25519.as_u8(),
+                            ScriptVersion::V2HybridPq.as_u8()
+                        ],
                         "tip_height": state.best_height,
                         "best_height": state.best_height,
                         "finalized_height": state.finalized_height,
@@ -1573,7 +1588,8 @@ Connection: close\r\n\r\n{}",
                         "utxo_count": state.utxo_set.len(),
                         "connected_peers": state.peer_count,
                         "active_peers": state.peer_count,
-                        "state_root": hex::encode(state.utxo_set.compute_state_root())
+                        "utxo_root": utxo_root_hex,
+                        "state_root": utxo_root_hex
                     }),
                 )
             }
@@ -1862,10 +1878,16 @@ Connection: close\r\n\r\n{}",
                     "hash": hex::encode(block.hash()),
                     "prev_block_hash": hex::encode(block.header.prev_block_hash),
                     "merkle_root": hex::encode(block.header.merkle_root),
+                    "utxo_root": hex::encode(block.header.utxo_root),
                     "timestamp": block.header.timestamp,
                     "difficulty_target": block.header.difficulty_target,
                     "nonce": block.header.nonce,
-                    "tx_count": block.transactions.len()
+                    "tx_count": block.transactions.len(),
+                    "min_utxo_dust_eqi": MIN_UTXO_DUST_EQI as u64,
+                    "script_versions": [
+                        ScriptVersion::V1Ed25519.as_u8(),
+                        ScriptVersion::V2HybridPq.as_u8()
+                    ]
                 }),
             ),
             Err(e) => JsonRpcResponse::error(
@@ -1873,6 +1895,74 @@ Connection: close\r\n\r\n{}",
                 -32004,
                 format!("Block #{} not found: {}", height, e),
             ),
+        }
+    }
+
+    fn handle_get_block_header_unlocked(
+        req_id: Value,
+        params: &Value,
+        shared_state: &Arc<Mutex<RpcSharedState>>,
+    ) -> JsonRpcResponse {
+        let lookup = {
+            let Ok(state) = shared_state.lock() else {
+                return JsonRpcResponse::error(req_id, -32603, "Internal node state lock error");
+            };
+            let Some(storage) = &state.storage else {
+                return JsonRpcResponse::error(req_id, -32001, "Block disk storage not attached");
+            };
+            let loc_opt = if let Some(h) = Self::extract_first_u64_param(params) {
+                storage.get_block_location_by_height(h)
+            } else if let Some(hash_str) = Self::extract_first_string_param(params) {
+                let clean = hash_str
+                    .trim()
+                    .strip_prefix("0x")
+                    .or_else(|| hash_str.trim().strip_prefix("0X"))
+                    .unwrap_or(hash_str.trim());
+                let Ok(bytes) = hex::decode(clean) else {
+                    return JsonRpcResponse::error(req_id, -32602, "Invalid block hash hex");
+                };
+                let Ok(hash_arr) = <[u8; 32]>::try_from(bytes.as_slice()) else {
+                    return JsonRpcResponse::error(req_id, -32602, "Block hash must be 32 bytes");
+                };
+                storage.get_block_location_by_hash(&hash_arr)
+            } else {
+                storage.get_block_location_by_height(state.best_height)
+            };
+            (
+                state.best_height,
+                loc_opt,
+                storage.data_dir().to_path_buf(),
+                storage.magic_bytes(),
+            )
+        };
+
+        let (best_height, loc_opt, data_dir, magic_bytes) = lookup;
+        let Some(loc) = loc_opt else {
+            return JsonRpcResponse::error(req_id, -32004, "Block header not found");
+        };
+        match FlatFileStorage::read_block_from_dir(&data_dir, magic_bytes, &loc) {
+            Ok(block) => JsonRpcResponse::success(
+                req_id,
+                json!({
+                    "version": block.header.version,
+                    "height": block.header.height,
+                    "hash": hex::encode(block.hash()),
+                    "prev_block_hash": hex::encode(block.header.prev_block_hash),
+                    "merkle_root": hex::encode(block.header.merkle_root),
+                    "utxo_root": hex::encode(block.header.utxo_root),
+                    "timestamp": block.header.timestamp,
+                    "difficulty_target": block.header.difficulty_target,
+                    "nonce": block.header.nonce,
+                    "tx_count": block.transactions.len(),
+                    "confirmations": best_height.saturating_sub(block.header.height).saturating_add(1),
+                    "min_utxo_dust_eqi": MIN_UTXO_DUST_EQI as u64,
+                    "script_versions": [
+                        ScriptVersion::V1Ed25519.as_u8(),
+                        ScriptVersion::V2HybridPq.as_u8()
+                    ]
+                }),
+            ),
+            Err(e) => JsonRpcResponse::error(req_id, -32004, format!("Block header error: {}", e)),
         }
     }
 
@@ -2185,7 +2275,7 @@ Connection: close\r\n\r\n{}",
                     staged_utxo.remove_utxo(&op);
                 }
                 let change = accum - debit_u64;
-                if change > 0 {
+                if (change as u128) >= crate::config::MIN_UTXO_DUST_EQI {
                     state.dex_utxo_nonce = state.dex_utxo_nonce.wrapping_add(1);
                     let txid = sha256d_tagged(
                         b"EQX_ROOT_DEX_CHG_V1",
@@ -2248,7 +2338,8 @@ Connection: close\r\n\r\n{}",
                 for op in esc_spent {
                     staged_utxo.remove_utxo(&op);
                 }
-                if esc_accum > credit_u64 {
+                let esc_remainder = esc_accum.saturating_sub(credit_u64);
+                if (esc_remainder as u128) >= crate::config::MIN_UTXO_DUST_EQI {
                     state.dex_utxo_nonce = state.dex_utxo_nonce.wrapping_add(1);
                     let esc_txid = sha256d_tagged(
                         b"EQX_ROOT_DEX_ECHG_V1",
@@ -2256,7 +2347,7 @@ Connection: close\r\n\r\n{}",
                     );
                     staged_utxo.add_utxo_checked(
                         OutPoint::new(esc_txid, 0),
-                        TxOutput::new(esc_accum - credit_u64, escrow_addr.clone()),
+                        TxOutput::new(esc_remainder, escrow_addr.clone()),
                     )?;
                 } else if esc_accum < credit_u64 {
                     let shortfall = credit_u64 - esc_accum;
@@ -3031,6 +3122,58 @@ mod tests {
         let deep_payload = format!("{}{}", "[".repeat(200), "]".repeat(200));
         let deep_resp = RpcServer::process_json_rpc_payload(&deep_payload, &shared);
         assert!(deep_resp.error.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_root_rpc_health_and_getblockheader_expose_utxo_root_and_consensus_params() {
+        let cfg = NetworkConfig::testnet();
+        let dir = std::env::temp_dir().join("eqx_root_rpc_consensus_params");
+        let _ = std::fs::remove_dir_all(&dir);
+        let genesis = cfg.build_genesis_block();
+        let expected_utxo_root = hex::encode(genesis.header.utxo_root);
+
+        let mut storage = FlatFileStorage::open_with_network(&dir, &cfg).unwrap();
+        storage.append_block(&genesis).unwrap();
+
+        let mut utxos = UtxoSet::new();
+        for (vout, out) in genesis.transactions[0].outputs.iter().enumerate() {
+            utxos
+                .add_utxo_checked(OutPoint::new(genesis.transactions[0].txid(), vout as u32), out.clone())
+                .unwrap();
+        }
+        let mut rpc_state = RpcSharedState::new_with_network(
+            utxos,
+            Mempool::with_network(&cfg),
+            Some(storage),
+            10,
+            0,
+            1,
+            cfg,
+            dir.clone(),
+        );
+        rpc_state.best_height = 0;
+        let shared = Arc::new(Mutex::new(rpc_state));
+
+        let health_resp = RpcServer::evaluate_raw_http_request(
+            "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            &shared,
+        );
+        assert_eq!(health_resp.status_code, 200);
+        let h_json: Value = serde_json::from_str(&health_resp.body).unwrap();
+        assert_eq!(h_json["utxo_root"], expected_utxo_root);
+        assert_eq!(h_json["min_utxo_dust_eqi"], MIN_UTXO_DUST_EQI as u64);
+        assert_eq!(h_json["script_versions"], json!([1, 2]));
+
+        for method in ["getblockheader", "eqx_getBlockHeader", "eqx_getBlockByHeight", "getblockchaininfo"] {
+            let req = json!({"jsonrpc":"2.0","method":method,"params":[0],"id":1}).to_string();
+            let resp = RpcServer::process_json_rpc_payload(&req, &shared);
+            let res = resp.result.expect("expected result");
+            assert_eq!(res["utxo_root"], expected_utxo_root);
+            assert_eq!(res["min_utxo_dust_eqi"], MIN_UTXO_DUST_EQI as u64);
+            assert_eq!(res["script_versions"], json!([1, 2]));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

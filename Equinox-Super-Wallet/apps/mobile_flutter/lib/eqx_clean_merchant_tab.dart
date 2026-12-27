@@ -139,6 +139,15 @@ class ReceiveAssetCatalog {
         accentColor: Color(0xFF0098EA),
       ),
       const ReceiveAssetSpec(
+        code: 'DOT',
+        symbol: 'DOT',
+        title: 'Polkadot (DOT)',
+        networkLabel: 'Polkadot Network',
+        addressFamily: 'Polkadot SS58',
+        accentColor: Color(0xFFE6007A),
+        supportsAmountAndMemoUri: false,
+      ),
+      const ReceiveAssetSpec(
         code: 'ARB-USDT',
         symbol: 'USDT',
         title: 'Arbitrum One USDT',
@@ -200,6 +209,9 @@ class ReceiveAssetCatalog {
     final sym = symbol.trim().toUpperCase();
     if (name == 'bitcoin' || sym == 'BTC') return 'BTC';
     if (name == 'solana' || sym == 'SOL') return 'SOL';
+    if (name.contains('polkadot') || name.contains('polka') || sym == 'DOT') {
+      return 'DOT';
+    }
     if (name == 'ton' || sym == 'TON') return 'TON';
     if (name.contains('equinox') || sym == 'EQX' || sym == 'TEQX') return 'EQX';
     if (name.contains('arbitrum') && sym == 'USDT') return 'ARB-USDT';
@@ -243,6 +255,8 @@ class ReceiveAssetCatalog {
         return addrs.solanaAddress;
       case 'TON':
         return addrs.tonAddress;
+      case 'DOT':
+        return addrs.polkadotAddress;
       default:
         return addrs.evmAddress;
     }
@@ -258,6 +272,8 @@ class ReceiveAssetCatalog {
         return addrs.solanaPublicKeyHex;
       case 'TON':
         return addrs.tonPublicKeyHex;
+      case 'DOT':
+        return addrs.polkadotPublicKeyHex;
       default:
         return addrs.evmPublicKeyHex;
     }
@@ -282,6 +298,8 @@ class ReceiveAssetCatalog {
         return a.length >= 32 && a.length <= 44 && !a.startsWith('0x');
       case 'TON':
         return (a.startsWith('UQ') || a.startsWith('EQ')) && a.length >= 40;
+      case 'DOT':
+        return a.startsWith('1') && a.length >= 44 && a.length <= 50;
       default:
         return RegExp(r'^0x[0-9a-fA-F]{40}$').hasMatch(a);
     }
@@ -452,6 +470,8 @@ class _EqxCleanMerchantTabState extends State<EqxCleanMerchantTab> {
           if (memo.isNotEmpty) 'text=$memo',
         ].join('&');
         return 'ton://transfer/$addr?$params';
+      case 'DOT':
+        return 'polkadot:$addr';
       default:
         final chainId = asset.evmChainId ?? 1;
         return chainId == 1 ? 'ethereum:$addr' : 'ethereum:$addr@$chainId';

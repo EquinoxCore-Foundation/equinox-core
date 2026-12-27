@@ -6,6 +6,7 @@ use std::net::IpAddr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Misbehavior {
     InvalidBlockPoW,
+    InvalidUtxoRoot,
     InvalidSignature,
     MalformedFrame,
     RateLimitExceeded,
@@ -17,6 +18,7 @@ impl Misbehavior {
     pub fn penalty_score(self) -> u32 {
         match self {
             Misbehavior::InvalidBlockPoW => 100,
+            Misbehavior::InvalidUtxoRoot => 100,
             Misbehavior::InvalidSignature => 50,
             Misbehavior::MalformedFrame => 35,
             Misbehavior::ProtocolViolation => 40,

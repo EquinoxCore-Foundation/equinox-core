@@ -1,0 +1,90 @@
+# Equinox Core Testnet v0.4 Edge Reverse Proxy (Official caddy:2-alpine, built-in directives only)
+# Automatic HTTPS/WSS via {$EQUINOX_DOMAIN} (Let's Encrypt / ZeroSSL)
+
+{$EQUINOX_DOMAIN} {
+	# Block oversized payload DoS attacks (matches gateway MAX_BODY_BYTES=2097152)
+	request_body {
+		max_size 2MB
+	}
+
+	# Defense-in-depth HTTP security headers (strip Server fingerprint)
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Allow Web Wallet (https://, localhost, 127.0.0.1, tauri://) and Chrome/Firefox Extensions
+	@allowed_cors_origin header_regexp allowed_origin Origin ^(https://[a-zA-Z0-9.-]+(:[0-9]+)?|chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+|tauri://localhost|https?://(localhost|127\.0\.0\.1)(:[0-9]+)?)$
+
+	# Reject explicit disallowed cross-site Origins (e.g., Origin: null or file://) on API/RPC routes
+	@disallowed_origin {
+		header Origin *
+		not header_regexp allowed_origin Origin ^(https://[a-zA-Z0-9.-]+(:[0-9]+)?|chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+|tauri://localhost|https?://(localhost|127\.0\.0\.1)(:[0-9]+)?)$
+	}
+
+	# CORS preflight (OPTIONS) for Web Wallet & Chrome Extension
+	@cors_preflight {
+		method OPTIONS
+		path /rpc /rpc/* /health /api/* /bridge/* /swap/*
+	}
+
+	handle @disallowed_origin {
+		respond `{"error":"Forbidden: Origin not allowlisted"}` 403
+	}
+
+	handle @cors_preflight {
+		header @allowed_cors_origin {
+			Access-Control-Allow-Origin {http.request.header.Origin}
+			Access-Control-Allow-Methods "GET, POST, OPTIONS"
+			Access-Control-Allow-Headers "Content-Type, Authorization, X-Api-Key"
+			Access-Control-Max-Age "600"
+			Vary "Origin"
+		}
+		respond 204
+	}
+
+	# JSON-RPC 2.0 & Health endpoints -> equinox-gateway
+	@rpc_and_health {
+		path /rpc /rpc/* /health /ready /api/* /bridge/* /swap/*
+	}
+	handle @rpc_and_health {
+		header @allowed_cors_origin {
+			Access-Control-Allow-Origin {http.request.header.Origin}
+			Access-Control-Allow-Methods "GET, POST, OPTIONS"
+			Access-Control-Allow-Headers "Content-Type, Authorization, X-Api-Key"
+			Vary "Origin"
+		}
+		reverse_proxy equinox-gateway:8080 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Api-Key {$GATEWAY_INTERNAL_API_KEY}
+			# Strip Origin after edge CORS check so gateway does not emit duplicate ACAO headers
+			header_up -Origin
+		}
+	}
+
+	# Real-Time WebSocket Push Proxy (/ws -> equinox-gateway:8080)
+	handle /ws {
+		reverse_proxy equinox-gateway:8080 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Api-Key {$GATEWAY_INTERNAL_API_KEY}
+			header_up -Origin
+		}
+	}
+
+	# Root status / EquinoxScan Gateway Status (/ -> /api/v1/status)
+	handle / {
+		rewrite * /api/v1/status
+		reverse_proxy equinox-gateway:8080 {
+			header_up X-Real-IP {remote_host}
+			header_up -Origin
+		}
+	}
+
+	# Deny internal /metrics or unmapped routes from public internet
+	handle {
+		respond "Not Found" 404
+	}
+}

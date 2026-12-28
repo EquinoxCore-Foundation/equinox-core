@@ -1,14 +1,36 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-22T12:00:00Z",
+  "network": "equinox-testnet",
+  "chain_id": 9333,
+  "consensus_version": "0.4",
+  "updated_at": "2026-12-28T13:00:00Z",
   "labels": [
     {
       "address": "teqxmpskAehwhVSGFFCcieHmDLPAyhgkE7GcaB",
       "label": "Testnet Faucet",
       "category": "faucet",
+      "role": "faucet",
       "network": "testnet",
       "verified": true,
       "description": "Official Equinox Testnet public faucet dispenser (50 tEQX per 24h cooldown). Public placeholder address with no embedded private key."
+    },
+    {
+      "address": "teqxmtwTs8Ca6QLtzkK5di8mLZSGnNQ255qvEu",
+      "label": "Testnet Protocol Treasury",
+      "category": "vault",
+      "role": "treasury",
+      "network": "testnet",
+      "verified": true,
+      "description": "Equinox Testnet v0.4 public protocol treasury vault address (deterministic public constant, no embedded private key)."
+    },
+    {
+      "address": "teqxmu36z8TtQjTDfur2XM89nx6a8xuLP6Krcb",
+      "label": "Testnet Validator Genesis",
+      "category": "ecosystem",
+      "role": "validator_genesis",
+      "network": "testnet",
+      "verified": true,
+      "description": "Equinox Testnet v0.4 genesis validator / auto-sealer public identity address (deterministic public constant, no embedded private key)."
     },
     {
       "address": "eqxEfxpiDJhdnLg5Srpf8wkHDW5W89KUbmPGw",

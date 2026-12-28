@@ -6,6 +6,8 @@
 *.db-shm
 *.db-wal
 .env
+.env.*
+!.env.example
 .vs/
 equinox_l1_final_audit.txt
 equinox_wallet_final_audit.txt
@@ -13,6 +15,7 @@ equinox_short_audit.txt
 equinox_master_audit.txt
 equinox-ipfs-deploy/
 
+old_wal_backup/
 equinox_mainnet_data/
 equinox_testnet_data/
 Equinox-v0.2.0-Windows-x64/

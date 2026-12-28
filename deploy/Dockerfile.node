@@ -1,0 +1,42 @@
+# Multi-stage Linux production image for Equinox Core Testnet v0.4 Node
+# Build from repository root:
+#   docker build -f deploy/Dockerfile.node -t equinox-node:testnet-v0.4 .
+
+FROM rust:1.84-bookworm AS builder
+
+WORKDIR /build
+
+COPY crates/equinox_consensus ./crates/equinox_consensus
+COPY crates/equinox_crypto ./crates/equinox_crypto
+COPY crates/equinox_storage ./crates/equinox_storage
+COPY crates/equinox_network ./crates/equinox_network
+COPY crates/equinox_wallet ./crates/equinox_wallet
+COPY crates/equinox_node ./crates/equinox_node
+
+WORKDIR /build/crates/equinox_node
+ARG CARGO_BUILD_JOBS=2
+RUN cargo build --release --jobs "${CARGO_BUILD_JOBS}" --locked 2>/dev/null \
+    || cargo build --release --jobs "${CARGO_BUILD_JOBS}"
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 equinox \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/sh equinox \
+    && mkdir -p /data \
+    && chown -R 10001:10001 /data
+
+COPY --from=builder /build/crates/equinox_node/target/release/equinox_node /usr/local/bin/equinox_node
+
+WORKDIR /data
+USER 10001:10001
+
+EXPOSE 19333 18545
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:18545/health" || exit 1
+
+ENTRYPOINT ["equinox_node"]
+CMD ["run", "--testnet", "--auto-seal", "--p2p-port", "19333", "--rpc-host", "0.0.0.0", "--rpc-port", "18545", "--wal", "/data/equinox_testnet_utxo.wal"]

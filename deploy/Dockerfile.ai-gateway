@@ -1,0 +1,42 @@
+# Multi-stage, multi-arch (linux/amd64 + linux/arm64) Dockerfile for equinox-ai-gateway
+FROM --platform=$BUILDPLATFORM rust:1-bookworm AS chef
+WORKDIR /build
+
+FROM rust:1-bookworm AS builder
+WORKDIR /build
+
+# Copy workspace manifest, lockfile, root crate stub sources, and AI gateway crate
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY crates/equinox-ai-gateway ./crates/equinox-ai-gateway
+
+RUN cargo build --release --locked -p equinox-ai-gateway --bin equinox-ai-gateway \
+    && strip /build/target/release/equinox-ai-gateway
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 equinox \
+    && useradd --uid 10001 --gid 10001 --shell /usr/sbin/nologin --create-home equinox \
+    && mkdir -p /data /app/config \
+    && chown -R 10001:10001 /data /app
+
+COPY --from=builder /build/target/release/equinox-ai-gateway /usr/local/bin/equinox-ai-gateway
+COPY --chown=10001:10001 config/ai_providers.example.json /app/config/ai_providers.json
+
+USER equinox
+WORKDIR /app
+
+ENV AI_GATEWAY_BIND=0.0.0.0:8090 \
+    DATABASE_PATH=/data/ai_gateway.db \
+    PROVIDER_CONFIG_PATH=/app/config/ai_providers.json \
+    RUST_LOG=info
+
+EXPOSE 8090
+
+HEALTHCHECK --interval=15s --timeout=5s --retries=3 --start-period=10s \
+    CMD curl -fsS http://127.0.0.1:8090/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/equinox-ai-gateway"]

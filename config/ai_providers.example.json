@@ -1,0 +1,34 @@
+{
+  "providers": [
+    {
+      "provider_id": "ollama-testnet-1",
+      "name": "Equinox Community Ollama Node",
+      "base_url": "http://127.0.0.1:11434",
+      "payout_address": "eqx1qprovider0000000000000000000000001",
+      "bond_txid": "0000000000000000000000000000000000000000000000000000000000000001",
+      "bond_eqi": 1000000000,
+      "models": [
+        "llama3.2:3b",
+        "qwen2.5:7b-instruct"
+      ],
+      "price_input_eqi_per_1m": 50000,
+      "price_output_eqi_per_1m": 150000,
+      "status": "active"
+    },
+    {
+      "provider_id": "vllm-testnet-gpu-1",
+      "name": "Equinox Testnet vLLM Cluster",
+      "base_url": "https://vllm-testnet.equinox.example/v1",
+      "payout_address": "eqx1qprovider0000000000000000000000002",
+      "bond_txid": "0000000000000000000000000000000000000000000000000000000000000002",
+      "bond_eqi": 5000000000,
+      "models": [
+        "deepseek-r1:8b",
+        "qwen2.5:7b-instruct"
+      ],
+      "price_input_eqi_per_1m": 80000,
+      "price_output_eqi_per_1m": 240000,
+      "status": "active"
+    }
+  ]
+}

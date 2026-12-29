@@ -7,6 +7,7 @@ description = "Equinox (EQX) Audit-Grade Layer-1 PoW UTXO Blockchain Core (10-Bl
 
 # কার্গো যাতে E:\ ড্রাইভের বাইরে গিয়ে ভুল Cargo.toml না খোঁজে (Screenshot 71 ফিক্স)
 [workspace]
+members = ["crates/equinox-ai-gateway"]
 
 # মেইন বাইনারি ফাইলটির সুনির্দিষ্ট পাথ (Screenshot 72 ফিক্স)
 [[bin]]

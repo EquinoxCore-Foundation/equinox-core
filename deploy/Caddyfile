@@ -28,7 +28,7 @@
 	# CORS preflight (OPTIONS) for Web Wallet & Chrome Extension
 	@cors_preflight {
 		method OPTIONS
-		path /rpc /rpc/* /health /api/* /bridge/* /swap/*
+		path /rpc /rpc/* /health /api/* /bridge/* /swap/* /ai/*
 	}
 
 	handle @disallowed_origin {
@@ -39,7 +39,7 @@
 		header @allowed_cors_origin {
 			Access-Control-Allow-Origin {http.request.header.Origin}
 			Access-Control-Allow-Methods "GET, POST, OPTIONS"
-			Access-Control-Allow-Headers "Content-Type, Authorization, X-Api-Key"
+			Access-Control-Allow-Headers "Content-Type, Authorization, X-Api-Key, X-Equinox-App-Address, X-Equinox-App-Fee-Bps, X-Equinox-Payment"
 			Access-Control-Max-Age "600"
 			Vary "Origin"
 		}
@@ -70,6 +70,22 @@
 		reverse_proxy equinox-gateway:8080 {
 			header_up X-Real-IP {remote_host}
 			header_up X-Api-Key {$GATEWAY_INTERNAL_API_KEY}
+			header_up -Origin
+		}
+	}
+
+	# Equinox AI Gateway (/ai/* -> equinox-ai-gateway:8090, requires `--profile ai`)
+	# Strips /ai prefix and disables proxy buffering (flush_interval -1) for SSE streaming.
+	handle_path /ai/* {
+		header @allowed_cors_origin {
+			Access-Control-Allow-Origin {http.request.header.Origin}
+			Access-Control-Allow-Methods "GET, POST, OPTIONS"
+			Access-Control-Allow-Headers "Content-Type, Authorization, X-Equinox-App-Address, X-Equinox-App-Fee-Bps, X-Equinox-Payment"
+			Vary "Origin"
+		}
+		reverse_proxy equinox-ai-gateway:8090 {
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
 			header_up -Origin
 		}
 	}
